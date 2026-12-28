@@ -1,0 +1,18 @@
+st_add_library(st_math
+    SOURCES
+        src/descriptive.cpp
+        src/distributions.cpp
+        src/linalg.cpp
+        src/nonparametric.cpp
+        src/optimize.cpp
+    HEADERS
+        include/st/math/descriptive.hpp
+        include/st/math/distributions.hpp
+        include/st/math/linalg.hpp
+        include/st/math/nonparametric.hpp
+        include/st/math/optimize.hpp
+    DEPS
+        st_core
+        Eigen3::Eigen
+        Boost::math
+)

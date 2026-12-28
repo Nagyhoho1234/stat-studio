@@ -1,0 +1,14 @@
+st_add_library(st_model
+    SOURCES
+        src/datasheet.cpp
+        src/session.cpp
+    HEADERS
+        include/st/model/ids.hpp
+        include/st/model/column.hpp
+        include/st/model/datasheet.hpp
+        include/st/model/preferences.hpp
+        include/st/model/session.hpp
+    DEPS
+        st_core
+        nlohmann_json::nlohmann_json
+)

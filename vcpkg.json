@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "stat-studio",
+  "version-string": "0.1.0",
+  "description": "StatStudio statistical analysis and data visualization suite (fusion-compatible with Geostatistics Workbench)",
+  "dependencies": [
+    "boost-math",
+    "catch2",
+    "eigen3",
+    "fast-float",
+    "libzip",
+    "nlohmann-json",
+    "sqlite3",
+    "tinyxml2"
+  ],
+  "builtin-baseline": "d7d5eee2611cd25a114e65ac4d148738f206be81"
+}

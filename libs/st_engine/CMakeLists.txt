@@ -1,0 +1,14 @@
+st_add_library(st_engine
+    SOURCES
+        src/output.cpp
+        src/registry.cpp
+    HEADERS
+        include/st/engine/schema.hpp
+        include/st/engine/output.hpp
+        include/st/engine/procedure.hpp
+        include/st/engine/registry.hpp
+    DEPS
+        st_core
+        st_model
+        nlohmann_json::nlohmann_json
+)

@@ -1,0 +1,106 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "$env{ST_BUILD_ROOT}/${presetName}",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "ON"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "Windows MSVC RelWithDebInfo",
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "$env{ST_VCPKG_INSTALLED}",
+        "CMAKE_PREFIX_PATH": "$env{ST_QT_DIR}"
+      }
+    },
+    {
+      "name": "msvc-local",
+      "displayName": "Windows MSVC, prebuilt vcpkg tree (no manifest install)",
+      "inherits": "msvc-release",
+      "cacheVariables": {
+        "VCPKG_MANIFEST_INSTALL": "OFF"
+      }
+    },
+    {
+      "name": "msvc-debug",
+      "displayName": "Windows MSVC Debug",
+      "inherits": "msvc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VCPKG_MANIFEST_INSTALL": "OFF"
+      }
+    },
+    {
+      "name": "linux-gcc",
+      "displayName": "Linux GCC RelWithDebInfo",
+      "generator": "Ninja",
+      "binaryDir": "$env{ST_BUILD_ROOT}/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_COMPILER": "g++"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "Linux GCC ASan+UBSan",
+      "inherits": "linux-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "macos-clang",
+      "displayName": "macOS AppleClang RelWithDebInfo",
+      "generator": "Ninja",
+      "binaryDir": "$env{ST_BUILD_ROOT}/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "msvc-local", "configurePreset": "msvc-local", "jobs": 10 },
+    { "name": "msvc-release", "configurePreset": "msvc-release", "jobs": 10 },
+    { "name": "msvc-debug", "configurePreset": "msvc-debug", "jobs": 10 },
+    { "name": "linux-gcc", "configurePreset": "linux-gcc", "jobs": 10 },
+    { "name": "macos-clang", "configurePreset": "macos-clang" }
+  ],
+  "testPresets": [
+    { "name": "msvc-local", "configurePreset": "msvc-local", "execution": { "jobs": 8 } },
+    { "name": "msvc-release", "configurePreset": "msvc-release", "execution": { "jobs": 8 } },
+    { "name": "msvc-debug", "configurePreset": "msvc-debug", "execution": { "jobs": 8 } },
+    { "name": "linux-gcc", "configurePreset": "linux-gcc", "execution": { "jobs": 8 } }
+  ]
+}

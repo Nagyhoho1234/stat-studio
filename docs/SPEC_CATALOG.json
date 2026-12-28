@@ -1,0 +1,3120 @@
+{
+  "source_dir": "C:\\statistics\\md\\.original_md",
+  "total_specs": 290,
+  "domain_counts": {
+    "platform": 30,
+    "proc_compare": 25,
+    "proc_describe": 23,
+    "proc_doe": 28,
+    "proc_forecast_life": 20,
+    "proc_plots_snapstats": 81,
+    "proc_relate": 34,
+    "proc_spc": 49
+  },
+  "unique_procedure_ids": [
+    "ANOVA",
+    "ARIMACHART",
+    "ATTCAPABILITY1",
+    "ATTCAPABILITY2",
+    "BASELINEPLOT",
+    "BIGDATA",
+    "BOXCOXREG",
+    "CALIBRATE",
+    "CANONICAL",
+    "CAPABILITY1",
+    "CAPABILITY2",
+    "CAPABILITYMVNEW",
+    "CAPCHARTA",
+    "CAPCHARTV",
+    "CART",
+    "CAUSEEFFECT",
+    "CCHART",
+    "CENSORED",
+    "CENSOREDONEVAR",
+    "CHERNOFF",
+    "CLUSTER",
+    "COMPAREPROPORTIONS",
+    "COMPARERATES",
+    "COMPAREREG",
+    "COMPONENTLINE",
+    "CONTINGENCY",
+    "COQ",
+    "CORRESP",
+    "COXPH",
+    "CROSSTABS",
+    "CTRLDESIGN",
+    "CUBICSPLINE",
+    "CUSCORECHART",
+    "CUSTOMCHART",
+    "CUSUMCHART",
+    "DATATABLE",
+    "DIAMONDPLOT",
+    "DISCRIM",
+    "DISTFIT",
+    "DOEAUGMENT",
+    "DOECREATE",
+    "DOEFIT",
+    "DOEMULTRESPONSE",
+    "DOEOPTIMIZE",
+    "DOEWIZARD",
+    "DOEWIZ_ALIAS_OPTIMAL_DESIGNS",
+    "DOEWIZ_COMPUTER_GENERATED_DESIGNS",
+    "DOEWIZ_DEFINITIVE_SCREENING_DESIGNS",
+    "DOEWIZ_INNER_OUTER_ARRAYS",
+    "DOEWIZ_MIXTURE_DESIGNS",
+    "DOEWIZ_MULTILEVEL_FACTORIAL_DESIGNS",
+    "DOEWIZ_MULTI_FACTOR_CATEGORICAL_DESIGNS",
+    "DOEWIZ_PROCESS_AND_MIXTURE_FACTORS",
+    "DOEWIZ_QUANTITATIVE_AND_CATEGORICAL_FACTORS",
+    "DOEWIZ_RESPONSE_SURFACE_DESIGNS",
+    "DOEWIZ_ROBUST_PARAMETER_DESIGNS",
+    "DOEWIZ_SCREENING_DESIGNS",
+    "DOEWIZ_SINGLE_FACTOR_CATEGORICAL_DESIGNS",
+    "DOEWIZ_VARIANCE_COMPONENT_DESIGNS",
+    "DOE_INNEROUTER",
+    "DOE_MIXTURE",
+    "DOE_MULTICAT",
+    "DOE_MULTILEVEL",
+    "DOE_RSM",
+    "DOE_SCREENING",
+    "DOE_SINGLECAT",
+    "DOE_VARCOMP",
+    "DOTDIAGRAM",
+    "EQUIVCROSSED",
+    "EQUIVONE",
+    "EQUIVPAIRED",
+    "EQUIVTWO",
+    "EQUIVVAR1",
+    "EQUIVVAR2",
+    "EWMA",
+    "FACTOR",
+    "FACTORMEANS",
+    "FOREST",
+    "FTABLE",
+    "GAGELINEARITY",
+    "GAGESETUP",
+    "GAGE_ANALYTIC",
+    "GAGE_ANOVA",
+    "GAGE_AVGRANGE",
+    "GAGE_GLM",
+    "GAGE_RANGE",
+    "GAGE_RISK",
+    "GAGE_SIGNAL",
+    "GCHART",
+    "GLM",
+    "HEATMAP",
+    "HIGHLOWCLOSE",
+    "HISTOGRAM",
+    "HYPTEST1",
+    "HYPTEST2",
+    "ITEMRELIABILITY",
+    "KMEANS",
+    "KRIGING",
+    "LIFEREG",
+    "LIFETABLE_INT",
+    "LIFETABLE_TIME",
+    "LIKERT",
+    "LOGISTIC",
+    "MACHART",
+    "MATRIXPLOT",
+    "MBARCHART",
+    "MBOXPLOT",
+    "MCORRESP",
+    "MC_ARIMA",
+    "MC_GENERAL",
+    "MC_RNG",
+    "MDIAMONDPLOT",
+    "MDOTDIAGRAM",
+    "MDS",
+    "MEDIANPOLISH",
+    "MEDIANRCHART",
+    "MEWMA",
+    "MILSTD105E",
+    "MILSTD1916_ATTR",
+    "MILSTD1916_VAR",
+    "MILSTD414",
+    "MIXTURE_BIV",
+    "MIXTURE_NONNORM",
+    "MIXTURE_UNIV",
+    "MREG",
+    "MULTILOGISTIC",
+    "MULTIVARI",
+    "MULTSAM",
+    "MULTVAR",
+    "MVNORM",
+    "MVNORM_RNG",
+    "MVTOLERANCE",
+    "MXYPLOT",
+    "MXYZPLOT",
+    "NEGBINREG",
+    "NNCLASS",
+    "NONLINREG",
+    "NORMALPLOT",
+    "NPCHART",
+    "ONEVAR",
+    "ONEWAY",
+    "ORDINALREG",
+    "ORTHOREG",
+    "OUTLIERS",
+    "PAIRED",
+    "PARALLELCOORDS",
+    "PARETO",
+    "PCA",
+    "PCHART",
+    "PIECEWISE",
+    "PIECHART",
+    "PLS",
+    "POINTPROC",
+    "POISSONREG",
+    "POLARPLOT",
+    "POLYREG",
+    "POPPYRAMID",
+    "POWERTRANS",
+    "PPRIMECHART",
+    "PROBDIST",
+    "PROBIT",
+    "PROBPLOT",
+    "PROCESSMAP",
+    "PYTHON_EXCHANGE",
+    "PYTHON_EXEC",
+    "QFD",
+    "QUANTILEPLOT",
+    "QUANTILEREG",
+    "RADARPLOT",
+    "REGSELECT",
+    "RELDEMO",
+    "REPAIRABLE_INT",
+    "REPAIRABLE_TIME",
+    "RIDGEREG",
+    "RM_FACTORIAL",
+    "RM_ONEWAY",
+    "ROWSTATS",
+    "RUNCHART",
+    "R_EXCHANGE",
+    "R_EXEC",
+    "SAMPDIST",
+    "SAMSIZE1",
+    "SAMSIZE2",
+    "SAMSIZECAP",
+    "SAMSIZETOL",
+    "SCREENINGSELECT",
+    "SEQSAMPLING",
+    "SIXSIGMA",
+    "SNAPCAPABILITY",
+    "SNAPCURVEFIT",
+    "SNAPGAGERR",
+    "SNAPMULTSAM",
+    "SNAPONESAM",
+    "SNAPPAIREDSAM",
+    "SNAPTWOSAM",
+    "SPHERICALPLOT",
+    "SREG",
+    "STABILITY",
+    "STARGLYPHS",
+    "STATLETBIVARIATE",
+    "STATLETCAPABILITY",
+    "STATLETCONTROL",
+    "STATLETFRACTAL",
+    "STATLETHISTOGRAM",
+    "STATLETKRIGING",
+    "STATLETMVIOLIN",
+    "STATLETOHLC",
+    "STATLETREGRESSION",
+    "STATLETSAMSIZE",
+    "STATLETSMOOTHING",
+    "STATLETSPIRAL",
+    "STATLETSURFACE",
+    "STATLETTRANSFORM",
+    "STATLETTRIVARIATE",
+    "STATLETUSMAP",
+    "STATLETVISUALIZE1D",
+    "STATLETVISUALIZE2D",
+    "STATLETVISUALIZE3D",
+    "STATLETVISUALIZEMV",
+    "STATLETVISUALIZEUS",
+    "STATLETVISUALIZEUS2",
+    "STATLETWINDROSE",
+    "SUBSET",
+    "SUNFLOWERPLOT",
+    "SURFACEPLOT",
+    "SVM",
+    "TABULARCUSUM",
+    "TABULATION",
+    "TCHART",
+    "TERNARYPLOT",
+    "TEXTMINING",
+    "TOLERANCE",
+    "TOLERANCELIMS",
+    "TOOLWEARCHART",
+    "TORNADOPLOT",
+    "TRELLIS",
+    "TSDECOMP",
+    "TSDESCRIBE",
+    "TSFORECAST",
+    "TSQUARED",
+    "TSSMOOTH",
+    "TWOSAM",
+    "UCHART",
+    "UPRIMECHART",
+    "USMAP",
+    "VARCOMPS",
+    "VENNEULER",
+    "VIOLINPLOT",
+    "WATERFALL_3D",
+    "WATERFALL_ORD",
+    "WATERFALL_SEQ",
+    "WEIBULL",
+    "X13ARIMASEATS",
+    "XBARRCHART",
+    "XBARSCHART",
+    "XBARSSCHART",
+    "XCHART",
+    "XPLOT",
+    "XYPLOT",
+    "ZINB"
+  ],
+  "specs": [
+    {
+      "file": "Analysis Procedures.md",
+      "title": "Analysis Procedures",
+      "size_bytes": 18540,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "ARIMA Charts.md",
+      "title": "ARIMA Charts",
+      "size_bytes": 24826,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "ARIMACHART"
+      ]
+    },
+    {
+      "file": "Big Data.md",
+      "title": "Big Data",
+      "size_bytes": 15222,
+      "domain": "proc_plots_snapstats",
+      "menu": "Tools",
+      "procedure_ids": [
+        "BIGDATA"
+      ]
+    },
+    {
+      "file": "Bivariate Density Statlet.md",
+      "title": "Bivariate Density Statlet",
+      "size_bytes": 6499,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETBIVARIATE"
+      ]
+    },
+    {
+      "file": "Box-Cox Transformations.md",
+      "title": "Box-Cox Transformations",
+      "size_bytes": 24552,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "BOXCOXREG"
+      ]
+    },
+    {
+      "file": "C Chart.md",
+      "title": "C Chart",
+      "size_bytes": 9923,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CCHART"
+      ]
+    },
+    {
+      "file": "Calibration Models.md",
+      "title": "Calibration Models",
+      "size_bytes": 28764,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "CALIBRATE"
+      ]
+    },
+    {
+      "file": "Canonical Correlations.md",
+      "title": "Canonical Correlations",
+      "size_bytes": 10747,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "CANONICAL"
+      ]
+    },
+    {
+      "file": "Capability Analysis (Defects Per Unit).md",
+      "title": "Capability Analysis (Defects Per Unit)",
+      "size_bytes": 15618,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "ATTCAPABILITY2"
+      ]
+    },
+    {
+      "file": "Capability Analysis (Percent Defective).md",
+      "title": "Capability Analysis (Percent Defective)",
+      "size_bytes": 16888,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "ATTCAPABILITY1"
+      ]
+    },
+    {
+      "file": "Capability Analysis (Variable Data).md",
+      "title": "Capability Analysis (Variable Data)",
+      "size_bytes": 45523,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CAPABILITY1",
+        "CAPABILITY2"
+      ]
+    },
+    {
+      "file": "Capability Assessment SnapStat.md",
+      "title": "Capability Assessment SnapStat",
+      "size_bytes": 13937,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPCAPABILITY"
+      ]
+    },
+    {
+      "file": "Capability Control Chart Design Statlet.md",
+      "title": "Capability Control Chart Design Statlet",
+      "size_bytes": 7355,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETCONTROL"
+      ]
+    },
+    {
+      "file": "Capability Control Chart for Attributes.md",
+      "title": "Capability Control Chart for Attributes",
+      "size_bytes": 11215,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CAPCHARTA"
+      ]
+    },
+    {
+      "file": "Capability Control Chart for Variables.md",
+      "title": "Capability Control Chart for Variables",
+      "size_bytes": 12490,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CAPCHARTV"
+      ]
+    },
+    {
+      "file": "Cause-and-Effect Diagram.md",
+      "title": "Cause-and-Effect Diagram",
+      "size_bytes": 5708,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CAUSEEFFECT"
+      ]
+    },
+    {
+      "file": "Chernoff Faces.md",
+      "title": "Chernoff Faces",
+      "size_bytes": 10530,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "CHERNOFF"
+      ]
+    },
+    {
+      "file": "Classification and Regression Trees.md",
+      "title": "Classification and Regression Trees",
+      "size_bytes": 25966,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "CART"
+      ]
+    },
+    {
+      "file": "Cluster Analysis.md",
+      "title": "Cluster Analysis",
+      "size_bytes": 19333,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "CLUSTER"
+      ]
+    },
+    {
+      "file": "Comparison of Proportions.md",
+      "title": "Comparison of Proportions",
+      "size_bytes": 5583,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "COMPAREPROPORTIONS"
+      ]
+    },
+    {
+      "file": "Comparison of Rates.md",
+      "title": "Comparison of Rates",
+      "size_bytes": 5269,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "COMPARERATES"
+      ]
+    },
+    {
+      "file": "Comparison of Regression Lines.md",
+      "title": "Comparison of Regression Lines",
+      "size_bytes": 22011,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "COMPAREREG"
+      ]
+    },
+    {
+      "file": "Component Line Chart.md",
+      "title": "Component Line Chart",
+      "size_bytes": 3800,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "COMPONENTLINE"
+      ]
+    },
+    {
+      "file": "Contingency Tables.md",
+      "title": "Contingency Tables",
+      "size_bytes": 30817,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "CONTINGENCY"
+      ]
+    },
+    {
+      "file": "Control Chart Design.md",
+      "title": "Control Chart Design",
+      "size_bytes": 8118,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CTRLDESIGN"
+      ]
+    },
+    {
+      "file": "Correspondence Analysis.md",
+      "title": "Correspondence Analysis",
+      "size_bytes": 25468,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "CORRESP"
+      ]
+    },
+    {
+      "file": "Cost-of-Quality Trend Analysis.md",
+      "title": "Cost-of-Quality Trend Analysis",
+      "size_bytes": 6427,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "COQ"
+      ]
+    },
+    {
+      "file": "Cox Proportional Hazards.md",
+      "title": "Cox Proportional Hazards",
+      "size_bytes": 22992,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "COXPH"
+      ]
+    },
+    {
+      "file": "Crosstabulation.md",
+      "title": "Crosstabulation",
+      "size_bytes": 16647,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "CROSSTABS"
+      ]
+    },
+    {
+      "file": "Cubic Spline.md",
+      "title": "Cubic Spline",
+      "size_bytes": 3305,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "CUBICSPLINE"
+      ]
+    },
+    {
+      "file": "Curve Fitting SnapStat.md",
+      "title": "Curve Fitting SnapStat",
+      "size_bytes": 14798,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPCURVEFIT"
+      ]
+    },
+    {
+      "file": "Curve-Fitting Statlet.md",
+      "title": "Curve-Fitting Statlet",
+      "size_bytes": 6581,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETREGRESSION"
+      ]
+    },
+    {
+      "file": "Cuscore Charts.md",
+      "title": "Cuscore Charts",
+      "size_bytes": 21908,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CUSCORECHART"
+      ]
+    },
+    {
+      "file": "Custom Chart.md",
+      "title": "Custom Chart",
+      "size_bytes": 3429,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "CUSTOMCHART"
+      ]
+    },
+    {
+      "file": "Customer Support.md",
+      "title": "Customer Support",
+      "size_bytes": 5186,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Cusum Charts (Tabular).md",
+      "title": "Cusum Charts (Tabular)",
+      "size_bytes": 20131,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "TABULARCUSUM"
+      ]
+    },
+    {
+      "file": "Cusum Charts (V-Mask).md",
+      "title": "Cusum Charts (V-Mask)",
+      "size_bytes": 16950,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CUSUMCHART"
+      ]
+    },
+    {
+      "file": "Dashboard Gage.md",
+      "title": "Dashboard Gage",
+      "size_bytes": 2820,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Dashboard.md",
+      "title": "Dashboard",
+      "size_bytes": 6995,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Data Files and StatLink.md",
+      "title": "Data Files and StatLink",
+      "size_bytes": 30672,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Data Viewer.md",
+      "title": "Data Viewer",
+      "size_bytes": 5661,
+      "domain": "proc_plots_snapstats",
+      "menu": "Tools",
+      "procedure_ids": [
+        "DATATABLE"
+      ]
+    },
+    {
+      "file": "Decision Forests.md",
+      "title": "Decision Forests",
+      "size_bytes": 22072,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "FOREST"
+      ]
+    },
+    {
+      "file": "Demographic Map Brushing.md",
+      "title": "Demographic Map Brushing",
+      "size_bytes": 9254,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETUSMAP"
+      ]
+    },
+    {
+      "file": "Demographic Map Visualizer (Locations).md",
+      "title": "Demographic Map Visualizer (Locations)",
+      "size_bytes": 26931,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZEUS2"
+      ]
+    },
+    {
+      "file": "Demographic Map Visualizer (Regions).md",
+      "title": "Demographic Map Visualizer (Regions)",
+      "size_bytes": 22394,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZEUS"
+      ]
+    },
+    {
+      "file": "Demographic Map.md",
+      "title": "Demographic Map",
+      "size_bytes": 13772,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "USMAP"
+      ]
+    },
+    {
+      "file": "Design of Experiments Wizard.md",
+      "title": "Design of Experiments Wizard",
+      "size_bytes": 93861,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZARD"
+      ]
+    },
+    {
+      "file": "Design of Experiments.md",
+      "title": "Design of Experiments",
+      "size_bytes": 8651,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOECREATE",
+        "DOEFIT"
+      ]
+    },
+    {
+      "file": "Deviation Dashboard.md",
+      "title": "Deviation Dashboard",
+      "size_bytes": 8386,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Diamond Plot.md",
+      "title": "Diamond Plot",
+      "size_bytes": 3799,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "DIAMONDPLOT"
+      ]
+    },
+    {
+      "file": "Discriminant Analysis.md",
+      "title": "Discriminant Analysis",
+      "size_bytes": 23013,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "DISCRIM"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Arbitrarily Censored Data).md",
+      "title": "Distribution Fitting (Arbitrarily Censored Data)",
+      "size_bytes": 18781,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "CENSOREDONEVAR"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Bivariate Mixture Distributions).md",
+      "title": "Distribution Fitting (Bivariate Mixture Distributions)",
+      "size_bytes": 18406,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "MIXTURE_BIV"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Censored Data).md",
+      "title": "Distribution Fitting (Censored Data)",
+      "size_bytes": 27165,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "CENSORED"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Non-Normal Mixture Distributions).md",
+      "title": "Distribution Fitting (Non-Normal Mixture Distributions)",
+      "size_bytes": 29961,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "MIXTURE_NONNORM"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Uncensored Data).md",
+      "title": "Distribution Fitting (Uncensored Data)",
+      "size_bytes": 42412,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "DISTFIT"
+      ]
+    },
+    {
+      "file": "Distribution Fitting (Univariate Mixture Distributions).md",
+      "title": "Distribution Fitting (Univariate Mixture Distributions)",
+      "size_bytes": 27934,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "MIXTURE_UNIV"
+      ]
+    },
+    {
+      "file": "DOE - Augment Design.md",
+      "title": "DOE - Augment Design",
+      "size_bytes": 7031,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEAUGMENT"
+      ]
+    },
+    {
+      "file": "DOE - Inner-Outer Arrays.md",
+      "title": "DOE - Inner-Outer Arrays",
+      "size_bytes": 20203,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_INNEROUTER"
+      ]
+    },
+    {
+      "file": "DOE - Mixture Designs.md",
+      "title": "DOE - Mixture Designs",
+      "size_bytes": 51898,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_MIXTURE"
+      ]
+    },
+    {
+      "file": "DOE - Multi-Factor Categorical Designs.md",
+      "title": "DOE - Multi-Factor Categorical Designs",
+      "size_bytes": 8929,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_MULTICAT"
+      ]
+    },
+    {
+      "file": "DOE - Multilevel Factorial Designs.md",
+      "title": "DOE - Multilevel Factorial Designs",
+      "size_bytes": 6594,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_MULTILEVEL"
+      ]
+    },
+    {
+      "file": "DOE - Multiple Response Optimization.md",
+      "title": "DOE - Multiple Response Optimization",
+      "size_bytes": 19722,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEMULTRESPONSE"
+      ]
+    },
+    {
+      "file": "DOE - Optimize Design.md",
+      "title": "DOE - Optimize Design",
+      "size_bytes": 19787,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEOPTIMIZE"
+      ]
+    },
+    {
+      "file": "DOE - Response Surface Designs.md",
+      "title": "DOE - Response Surface Designs",
+      "size_bytes": 23042,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_RSM"
+      ]
+    },
+    {
+      "file": "DOE - Screening Designs.md",
+      "title": "DOE - Screening Designs",
+      "size_bytes": 84444,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_SCREENING"
+      ]
+    },
+    {
+      "file": "DOE - Single Factor Categorical Designs.md",
+      "title": "DOE - Single Factor Categorical Designs",
+      "size_bytes": 12513,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_SINGLECAT"
+      ]
+    },
+    {
+      "file": "DOE - Variance Component Designs.md",
+      "title": "DOE - Variance Component Designs",
+      "size_bytes": 9116,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOE_VARCOMP"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Alias-Optimal Designs.md",
+      "title": "DOE Wizard - Alias-Optimal Designs",
+      "size_bytes": 22063,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_ALIAS_OPTIMAL_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Computer Generated Designs.md",
+      "title": "DOE Wizard - Computer Generated Designs",
+      "size_bytes": 33241,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_COMPUTER_GENERATED_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Definitive Screening Designs.md",
+      "title": "DOE Wizard - Definitive Screening Designs",
+      "size_bytes": 14669,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_DEFINITIVE_SCREENING_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Inner-Outer Arrays.md",
+      "title": "DOE Wizard - Inner-Outer Arrays",
+      "size_bytes": 30017,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_INNER_OUTER_ARRAYS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Mixture Designs.md",
+      "title": "DOE Wizard - Mixture Designs",
+      "size_bytes": 49514,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_MIXTURE_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Multi-Factor Categorical Designs.md",
+      "title": "DOE Wizard - Multi-Factor Categorical Designs",
+      "size_bytes": 20540,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_MULTI_FACTOR_CATEGORICAL_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Multilevel Factorial Designs.md",
+      "title": "DOE Wizard - Multilevel Factorial Designs",
+      "size_bytes": 11948,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_MULTILEVEL_FACTORIAL_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Process and Mixture Factors.md",
+      "title": "DOE Wizard - Process and Mixture Factors",
+      "size_bytes": 58696,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_PROCESS_AND_MIXTURE_FACTORS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Quantitative and Categorical Factors.md",
+      "title": "DOE Wizard - Quantitative and Categorical Factors",
+      "size_bytes": 57706,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_QUANTITATIVE_AND_CATEGORICAL_FACTORS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Response Surface Designs.md",
+      "title": "DOE Wizard - Response Surface Designs",
+      "size_bytes": 29764,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_RESPONSE_SURFACE_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Robust Parameter Designs.md",
+      "title": "DOE Wizard - Robust Parameter Designs",
+      "size_bytes": 21312,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_ROBUST_PARAMETER_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Screening Designs.md",
+      "title": "DOE Wizard - Screening Designs",
+      "size_bytes": 79985,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_SCREENING_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Single Factor Categorical Designs.md",
+      "title": "DOE Wizard - Single Factor Categorical Designs",
+      "size_bytes": 21646,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_SINGLE_FACTOR_CATEGORICAL_DESIGNS"
+      ]
+    },
+    {
+      "file": "DOE Wizard - Variance Component Designs.md",
+      "title": "DOE Wizard - Variance Component Designs",
+      "size_bytes": 13201,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "DOEWIZ_VARIANCE_COMPONENT_DESIGNS"
+      ]
+    },
+    {
+      "file": "Dot Diagram.md",
+      "title": "Dot Diagram",
+      "size_bytes": 3372,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "DOTDIAGRAM"
+      ]
+    },
+    {
+      "file": "Dynamic Data Processing and Analysis.md",
+      "title": "Dynamic Data Processing and Analysis",
+      "size_bytes": 11091,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Dynamic Pareto Chart.md",
+      "title": "Dynamic Pareto Chart",
+      "size_bytes": 10531,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "PARETO"
+      ]
+    },
+    {
+      "file": "Dynamic Radar-Spider Plot.md",
+      "title": "Dynamic Radar-Spider Plot",
+      "size_bytes": 10357,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "RADARPLOT"
+      ]
+    },
+    {
+      "file": "Edit Menu.md",
+      "title": "Edit Menu",
+      "size_bytes": 23732,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (2x2 Crossover Study).md",
+      "title": "Equivalence & Noninferiority Tests (2x2 Crossover Study)",
+      "size_bytes": 23166,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVCROSSED"
+      ]
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (Comparing Mean to Target).md",
+      "title": "Equivalence & Noninferiority Tests (Comparing Mean to Target)",
+      "size_bytes": 15284,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVONE"
+      ]
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (Comparing Paired Samples).md",
+      "title": "Equivalence & Noninferiority Tests (Comparing Paired Samples)",
+      "size_bytes": 13487,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVPAIRED"
+      ]
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (Comparing Two Means).md",
+      "title": "Equivalence & Noninferiority Tests (Comparing Two Means)",
+      "size_bytes": 15904,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVTWO"
+      ]
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (Comparing Two Variances).md",
+      "title": "Equivalence & Noninferiority Tests (Comparing Two Variances)",
+      "size_bytes": 15130,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVVAR2"
+      ]
+    },
+    {
+      "file": "Equivalence & Noninferiority Tests (Comparing Variance to Target).md",
+      "title": "Equivalence & Noninferiority Tests (Comparing Variance to Target)",
+      "size_bytes": 15504,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "EQUIVVAR1"
+      ]
+    },
+    {
+      "file": "EWMA Charts.md",
+      "title": "EWMA Charts",
+      "size_bytes": 18567,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "EWMA"
+      ]
+    },
+    {
+      "file": "Exponential Smoothing Statlet.md",
+      "title": "Exponential Smoothing Statlet",
+      "size_bytes": 10762,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETSMOOTHING"
+      ]
+    },
+    {
+      "file": "Expression Evaluator.md",
+      "title": "Expression Evaluator",
+      "size_bytes": 2482,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Factor Analysis.md",
+      "title": "Factor Analysis",
+      "size_bytes": 23379,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "FACTOR"
+      ]
+    },
+    {
+      "file": "Factor Means Plot.md",
+      "title": "Factor Means Plot",
+      "size_bytes": 5250,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "FACTORMEANS"
+      ]
+    },
+    {
+      "file": "Factorial Repeated Measures ANOVA.md",
+      "title": "Factorial Repeated Measures ANOVA",
+      "size_bytes": 37213,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "RM_FACTORIAL"
+      ]
+    },
+    {
+      "file": "File Menu.md",
+      "title": "File Menu",
+      "size_bytes": 27547,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Forecasting.md",
+      "title": "Forecasting",
+      "size_bytes": 56440,
+      "domain": "proc_forecast_life",
+      "menu": "Forecast",
+      "procedure_ids": [
+        "TSFORECAST"
+      ]
+    },
+    {
+      "file": "Frequency Histogram.md",
+      "title": "Frequency Histogram",
+      "size_bytes": 9064,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "HISTOGRAM"
+      ]
+    },
+    {
+      "file": "Frequency Tables.md",
+      "title": "Frequency Tables",
+      "size_bytes": 8625,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "FTABLE"
+      ]
+    },
+    {
+      "file": "G Chart.md",
+      "title": "G Chart",
+      "size_bytes": 14102,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GCHART"
+      ]
+    },
+    {
+      "file": "Gage Linearity and Accuracy.md",
+      "title": "Gage Linearity and Accuracy",
+      "size_bytes": 13805,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGELINEARITY"
+      ]
+    },
+    {
+      "file": "Gage R&R SnapStat.md",
+      "title": "Gage R&R SnapStat",
+      "size_bytes": 16119,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPGAGERR"
+      ]
+    },
+    {
+      "file": "Gage Studies - Analytic Method.md",
+      "title": "Gage Studies - Analytic Method",
+      "size_bytes": 9424,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_ANALYTIC"
+      ]
+    },
+    {
+      "file": "Gage Studies - ANOVA Method.md",
+      "title": "Gage Studies - ANOVA Method",
+      "size_bytes": 22628,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_ANOVA"
+      ]
+    },
+    {
+      "file": "Gage Studies - Average and Range Method.md",
+      "title": "Gage Studies - Average and Range Method",
+      "size_bytes": 22745,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_AVGRANGE"
+      ]
+    },
+    {
+      "file": "Gage Studies - GLM Method.md",
+      "title": "Gage Studies - GLM Method",
+      "size_bytes": 19597,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_GLM"
+      ]
+    },
+    {
+      "file": "Gage Studies - Range Method.md",
+      "title": "Gage Studies - Range Method",
+      "size_bytes": 10177,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_RANGE"
+      ]
+    },
+    {
+      "file": "Gage Studies - Risk Analysis Method.md",
+      "title": "Gage Studies - Risk Analysis Method",
+      "size_bytes": 14720,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_RISK"
+      ]
+    },
+    {
+      "file": "Gage Studies - Signal Theory Method.md",
+      "title": "Gage Studies - Signal Theory Method",
+      "size_bytes": 9915,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGE_SIGNAL"
+      ]
+    },
+    {
+      "file": "Gage Study Setup.md",
+      "title": "Gage Study Setup",
+      "size_bytes": 5056,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "GAGESETUP"
+      ]
+    },
+    {
+      "file": "General Linear Models.md",
+      "title": "General Linear Models",
+      "size_bytes": 68268,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "GLM"
+      ]
+    },
+    {
+      "file": "Graphics Options.md",
+      "title": "Graphics Options",
+      "size_bytes": 47796,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Graphics Profile Designer.md",
+      "title": "Graphics Profile Designer",
+      "size_bytes": 1900,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Heat Map.md",
+      "title": "Heat Map",
+      "size_bytes": 12113,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "HEATMAP"
+      ]
+    },
+    {
+      "file": "High-Low-Close Plot.md",
+      "title": "High-Low-Close Plot",
+      "size_bytes": 4299,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "HIGHLOWCLOSE"
+      ]
+    },
+    {
+      "file": "Home Menu.md",
+      "title": "Home Menu",
+      "size_bytes": 10553,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Hypothesis Tests (One Sample).md",
+      "title": "Hypothesis Tests (One Sample)",
+      "size_bytes": 7889,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "HYPTEST1"
+      ]
+    },
+    {
+      "file": "Hypothesis Tests (Two Samples).md",
+      "title": "Hypothesis Tests (Two Samples)",
+      "size_bytes": 9931,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "HYPTEST2"
+      ]
+    },
+    {
+      "file": "Individuals Control Charts.md",
+      "title": "Individuals Control Charts",
+      "size_bytes": 26211,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "XCHART"
+      ]
+    },
+    {
+      "file": "Interactive Histogram (Statlet).md",
+      "title": "Interactive Histogram (Statlet)",
+      "size_bytes": 3733,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETHISTOGRAM"
+      ]
+    },
+    {
+      "file": "Interface to Python - Exchange Data.md",
+      "title": "Interface to Python - Exchange Data",
+      "size_bytes": 10510,
+      "domain": "proc_plots_snapstats",
+      "menu": "Interfaces",
+      "procedure_ids": [
+        "PYTHON_EXCHANGE"
+      ]
+    },
+    {
+      "file": "Interface to Python - Execute Script.md",
+      "title": "Interface to Python - Execute Script",
+      "size_bytes": 9358,
+      "domain": "proc_plots_snapstats",
+      "menu": "Interfaces",
+      "procedure_ids": [
+        "PYTHON_EXEC"
+      ]
+    },
+    {
+      "file": "Interface to R - Exchange Data.md",
+      "title": "Interface to R - Exchange Data",
+      "size_bytes": 13062,
+      "domain": "proc_plots_snapstats",
+      "menu": "Interfaces",
+      "procedure_ids": [
+        "R_EXCHANGE"
+      ]
+    },
+    {
+      "file": "Interface to R - Execute Script.md",
+      "title": "Interface to R - Execute Script",
+      "size_bytes": 14140,
+      "domain": "proc_plots_snapstats",
+      "menu": "Interfaces",
+      "procedure_ids": [
+        "R_EXEC"
+      ]
+    },
+    {
+      "file": "Item Reliability Analysis.md",
+      "title": "Item Reliability Analysis",
+      "size_bytes": 12020,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "ITEMRELIABILITY"
+      ]
+    },
+    {
+      "file": "K-Means Clustering.md",
+      "title": "K-Means Clustering",
+      "size_bytes": 19695,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "KMEANS"
+      ]
+    },
+    {
+      "file": "Kriging Statlet.md",
+      "title": "Kriging Statlet",
+      "size_bytes": 8308,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETKRIGING"
+      ]
+    },
+    {
+      "file": "Kriging.md",
+      "title": "Kriging",
+      "size_bytes": 16488,
+      "domain": "proc_forecast_life",
+      "menu": "Tools",
+      "procedure_ids": [
+        "KRIGING"
+      ]
+    },
+    {
+      "file": "Life Data Regression.md",
+      "title": "Life Data Regression",
+      "size_bytes": 27315,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "LIFEREG"
+      ]
+    },
+    {
+      "file": "Life Tables (Intervals).md",
+      "title": "Life Tables (Intervals)",
+      "size_bytes": 13796,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "LIFETABLE_INT"
+      ]
+    },
+    {
+      "file": "Life Tables (Times).md",
+      "title": "Life Tables (Times)",
+      "size_bytes": 11175,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "LIFETABLE_TIME"
+      ]
+    },
+    {
+      "file": "Likert Plot.md",
+      "title": "Likert Plot",
+      "size_bytes": 8117,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "LIKERT"
+      ]
+    },
+    {
+      "file": "Logistic Regression.md",
+      "title": "Logistic Regression",
+      "size_bytes": 41085,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "LOGISTIC"
+      ]
+    },
+    {
+      "file": "main.md",
+      "title": "main",
+      "size_bytes": 338326,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Matrix Plot.md",
+      "title": "Matrix Plot",
+      "size_bytes": 6829,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MATRIXPLOT"
+      ]
+    },
+    {
+      "file": "Median and Range Charts.md",
+      "title": "Median and Range Charts",
+      "size_bytes": 16504,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MEDIANRCHART"
+      ]
+    },
+    {
+      "file": "Median Polish.md",
+      "title": "Median Polish",
+      "size_bytes": 8309,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "MEDIANPOLISH"
+      ]
+    },
+    {
+      "file": "MIL-STD-105E (Acceptance Sampling for Attributes).md",
+      "title": "MIL-STD-105E (Acceptance Sampling for Attributes)",
+      "size_bytes": 7451,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MILSTD105E"
+      ]
+    },
+    {
+      "file": "MIL-STD-1916 (Acceptance Sampling for Attributes).md",
+      "title": "MIL-STD-1916 (Acceptance Sampling for Attributes)",
+      "size_bytes": 6691,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MILSTD1916_ATTR"
+      ]
+    },
+    {
+      "file": "MIL-STD-1916 (Acceptance Sampling for Variables).md",
+      "title": "MIL-STD-1916 (Acceptance Sampling for Variables)",
+      "size_bytes": 9252,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MILSTD1916_VAR"
+      ]
+    },
+    {
+      "file": "MIL-STD-414 (Acceptance Sampling for Variables).md",
+      "title": "MIL-STD-414 (Acceptance Sampling for Variables)",
+      "size_bytes": 10397,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MILSTD414"
+      ]
+    },
+    {
+      "file": "Monte Carlo Simulation (ARIMA Time Series Models).md",
+      "title": "Monte Carlo Simulation (ARIMA Time Series Models)",
+      "size_bytes": 22982,
+      "domain": "proc_forecast_life",
+      "menu": "Tools",
+      "procedure_ids": [
+        "MC_ARIMA"
+      ]
+    },
+    {
+      "file": "Monte Carlo Simulation (General Simulation Models).md",
+      "title": "Monte Carlo Simulation (General Simulation Models)",
+      "size_bytes": 14935,
+      "domain": "proc_forecast_life",
+      "menu": "Tools",
+      "procedure_ids": [
+        "MC_GENERAL"
+      ]
+    },
+    {
+      "file": "Monte Carlo Simulation (Random Number Generation).md",
+      "title": "Monte Carlo Simulation (Random Number Generation)",
+      "size_bytes": 10539,
+      "domain": "proc_forecast_life",
+      "menu": "Tools",
+      "procedure_ids": [
+        "MC_RNG"
+      ]
+    },
+    {
+      "file": "Moving Average (MA) Charts.md",
+      "title": "Moving Average (MA) Charts",
+      "size_bytes": 19088,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MACHART"
+      ]
+    },
+    {
+      "file": "Multi-Vari Chart.md",
+      "title": "Multi-Vari Chart",
+      "size_bytes": 4068,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MULTIVARI"
+      ]
+    },
+    {
+      "file": "Multidimensional Scaling.md",
+      "title": "Multidimensional Scaling",
+      "size_bytes": 17928,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "MDS"
+      ]
+    },
+    {
+      "file": "Multifactor ANOVA.md",
+      "title": "Multifactor ANOVA",
+      "size_bytes": 29698,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "ANOVA"
+      ]
+    },
+    {
+      "file": "Multinomial Logistic Regression.md",
+      "title": "Multinomial Logistic Regression",
+      "size_bytes": 24140,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "MULTILOGISTIC"
+      ]
+    },
+    {
+      "file": "Multiple Barchart.md",
+      "title": "Multiple Barchart",
+      "size_bytes": 5668,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MBARCHART"
+      ]
+    },
+    {
+      "file": "Multiple Box-and-Whisker Plot.md",
+      "title": "Multiple Box-and-Whisker Plot",
+      "size_bytes": 6304,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MBOXPLOT"
+      ]
+    },
+    {
+      "file": "Multiple Correspondence Analysis.md",
+      "title": "Multiple Correspondence Analysis",
+      "size_bytes": 21083,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "MCORRESP"
+      ]
+    },
+    {
+      "file": "Multiple Diamond Plot.md",
+      "title": "Multiple Diamond Plot",
+      "size_bytes": 5249,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MDIAMONDPLOT"
+      ]
+    },
+    {
+      "file": "Multiple Dot Diagram.md",
+      "title": "Multiple Dot Diagram",
+      "size_bytes": 4916,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MDOTDIAGRAM"
+      ]
+    },
+    {
+      "file": "Multiple Regression.md",
+      "title": "Multiple Regression",
+      "size_bytes": 46705,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "MREG"
+      ]
+    },
+    {
+      "file": "Multiple Sample Comparison SnapStat.md",
+      "title": "Multiple Sample Comparison SnapStat",
+      "size_bytes": 13607,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPMULTSAM"
+      ]
+    },
+    {
+      "file": "Multiple Sample Comparison.md",
+      "title": "Multiple Sample Comparison",
+      "size_bytes": 50415,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "MULTSAM"
+      ]
+    },
+    {
+      "file": "Multiple Variable Analysis.md",
+      "title": "Multiple Variable Analysis",
+      "size_bytes": 24725,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "MULTVAR"
+      ]
+    },
+    {
+      "file": "Multiple Violin Plot Statlet.md",
+      "title": "Multiple Violin Plot Statlet",
+      "size_bytes": 5752,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETMVIOLIN"
+      ]
+    },
+    {
+      "file": "Multiple X-Y Plot.md",
+      "title": "Multiple X-Y Plot",
+      "size_bytes": 2758,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MXYPLOT"
+      ]
+    },
+    {
+      "file": "Multiple X-Y-Z Plot.md",
+      "title": "Multiple X-Y-Z Plot",
+      "size_bytes": 3182,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "MXYZPLOT"
+      ]
+    },
+    {
+      "file": "Multivariate Capability Analysis.md",
+      "title": "Multivariate Capability Analysis",
+      "size_bytes": 23366,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "CAPABILITYMVNEW"
+      ]
+    },
+    {
+      "file": "Multivariate EWMA Control Chart.md",
+      "title": "Multivariate EWMA Control Chart",
+      "size_bytes": 18303,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MEWMA"
+      ]
+    },
+    {
+      "file": "Multivariate Normal Random Numbers.md",
+      "title": "Multivariate Normal Random Numbers",
+      "size_bytes": 6956,
+      "domain": "proc_forecast_life",
+      "menu": "Tools",
+      "procedure_ids": [
+        "MVNORM_RNG"
+      ]
+    },
+    {
+      "file": "Multivariate Normality Test.md",
+      "title": "Multivariate Normality Test",
+      "size_bytes": 11451,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "MVNORM"
+      ]
+    },
+    {
+      "file": "Multivariate T-Squared Control Chart.md",
+      "title": "Multivariate T-Squared Control Chart",
+      "size_bytes": 17859,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "TSQUARED"
+      ]
+    },
+    {
+      "file": "Multivariate Tolerance Limits.md",
+      "title": "Multivariate Tolerance Limits",
+      "size_bytes": 12090,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "MVTOLERANCE"
+      ]
+    },
+    {
+      "file": "Multivariate Visualizer.md",
+      "title": "Multivariate Visualizer",
+      "size_bytes": 17154,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZEMV"
+      ]
+    },
+    {
+      "file": "Negative Binomial Regression.md",
+      "title": "Negative Binomial Regression",
+      "size_bytes": 24230,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "NEGBINREG"
+      ]
+    },
+    {
+      "file": "Neural Network Classifier.md",
+      "title": "Neural Network Classifier",
+      "size_bytes": 22291,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "NNCLASS"
+      ]
+    },
+    {
+      "file": "Nonlinear Regression.md",
+      "title": "Nonlinear Regression",
+      "size_bytes": 27779,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "NONLINREG"
+      ]
+    },
+    {
+      "file": "Normal Probability Plot.md",
+      "title": "Normal Probability Plot",
+      "size_bytes": 5201,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "NORMALPLOT"
+      ]
+    },
+    {
+      "file": "NP Chart.md",
+      "title": "NP Chart",
+      "size_bytes": 12199,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "NPCHART"
+      ]
+    },
+    {
+      "file": "One Sample Analysis SnapStat.md",
+      "title": "One Sample Analysis SnapStat",
+      "size_bytes": 10963,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPONESAM"
+      ]
+    },
+    {
+      "file": "One Variable Analysis.md",
+      "title": "One Variable Analysis",
+      "size_bytes": 47894,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "ONEVAR"
+      ]
+    },
+    {
+      "file": "One-Dimensional Visualizer.md",
+      "title": "One-Dimensional Visualizer",
+      "size_bytes": 13221,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZE1D"
+      ]
+    },
+    {
+      "file": "One-Way ANOVA.md",
+      "title": "One-Way ANOVA",
+      "size_bytes": 42915,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "ONEWAY"
+      ]
+    },
+    {
+      "file": "One-Way Repeated Measures ANOVA.md",
+      "title": "One-Way Repeated Measures ANOVA",
+      "size_bytes": 33159,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "RM_ONEWAY"
+      ]
+    },
+    {
+      "file": "Open-High-Low-Close Candlestick Plot (Statlet).md",
+      "title": "Open-High-Low-Close Candlestick Plot (Statlet)",
+      "size_bytes": 7122,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETOHLC"
+      ]
+    },
+    {
+      "file": "Ordered Waterfall Plots.md",
+      "title": "Ordered Waterfall Plots",
+      "size_bytes": 5775,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "WATERFALL_ORD"
+      ]
+    },
+    {
+      "file": "Ordinal Regression.md",
+      "title": "Ordinal Regression",
+      "size_bytes": 36219,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "ORDINALREG"
+      ]
+    },
+    {
+      "file": "Orthogonal Regression.md",
+      "title": "Orthogonal Regression",
+      "size_bytes": 29167,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "ORTHOREG"
+      ]
+    },
+    {
+      "file": "Outlier Identification.md",
+      "title": "Outlier Identification",
+      "size_bytes": 24277,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "OUTLIERS"
+      ]
+    },
+    {
+      "file": "P Chart.md",
+      "title": "P Chart",
+      "size_bytes": 22772,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "PCHART"
+      ]
+    },
+    {
+      "file": "P-Prime Chart.md",
+      "title": "P-Prime Chart",
+      "size_bytes": 17249,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "PPRIMECHART"
+      ]
+    },
+    {
+      "file": "Paired Sample Comparison SnapStat.md",
+      "title": "Paired Sample Comparison SnapStat",
+      "size_bytes": 11289,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPPAIREDSAM"
+      ]
+    },
+    {
+      "file": "Paired Sample Comparison.md",
+      "title": "Paired Sample Comparison",
+      "size_bytes": 34466,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "PAIRED"
+      ]
+    },
+    {
+      "file": "Parallel Coordinates Plot.md",
+      "title": "Parallel Coordinates Plot",
+      "size_bytes": 5045,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "PARALLELCOORDS"
+      ]
+    },
+    {
+      "file": "Pareto Analysis.md",
+      "title": "Pareto Analysis",
+      "size_bytes": 8973,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "PARETO"
+      ]
+    },
+    {
+      "file": "Partial Least Squares.md",
+      "title": "Partial Least Squares",
+      "size_bytes": 26120,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "PLS"
+      ]
+    },
+    {
+      "file": "Piecewise Linear Regression.md",
+      "title": "Piecewise Linear Regression",
+      "size_bytes": 26726,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "PIECEWISE"
+      ]
+    },
+    {
+      "file": "Piechart.md",
+      "title": "Piechart",
+      "size_bytes": 2957,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "PIECHART"
+      ]
+    },
+    {
+      "file": "Point Processes (One Dimensional).md",
+      "title": "Point Processes (One Dimensional)",
+      "size_bytes": 33759,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "POINTPROC"
+      ]
+    },
+    {
+      "file": "Poisson Regression.md",
+      "title": "Poisson Regression",
+      "size_bytes": 28664,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "POISSONREG"
+      ]
+    },
+    {
+      "file": "Polar Coordinates Plot.md",
+      "title": "Polar Coordinates Plot",
+      "size_bytes": 3966,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "POLARPLOT"
+      ]
+    },
+    {
+      "file": "Polynomial Regression.md",
+      "title": "Polynomial Regression",
+      "size_bytes": 27014,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "POLYREG"
+      ]
+    },
+    {
+      "file": "Population Pyramid.md",
+      "title": "Population Pyramid",
+      "size_bytes": 9580,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "POPPYRAMID"
+      ]
+    },
+    {
+      "file": "Power Transformations Statlet.md",
+      "title": "Power Transformations Statlet",
+      "size_bytes": 3748,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETTRANSFORM"
+      ]
+    },
+    {
+      "file": "Power Transformations.md",
+      "title": "Power Transformations",
+      "size_bytes": 11818,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "POWERTRANS"
+      ]
+    },
+    {
+      "file": "Preferences.md",
+      "title": "Preferences",
+      "size_bytes": 34780,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Principal Components.md",
+      "title": "Principal Components",
+      "size_bytes": 17796,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "PCA"
+      ]
+    },
+    {
+      "file": "Probabilistic Fractal (Statlet).md",
+      "title": "Probabilistic Fractal (Statlet)",
+      "size_bytes": 1973,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETFRACTAL"
+      ]
+    },
+    {
+      "file": "Probability Distributions.md",
+      "title": "Probability Distributions",
+      "size_bytes": 31199,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "PROBDIST"
+      ]
+    },
+    {
+      "file": "Probability Plots.md",
+      "title": "Probability Plots",
+      "size_bytes": 8403,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "PROBPLOT"
+      ]
+    },
+    {
+      "file": "Probit Analysis.md",
+      "title": "Probit Analysis",
+      "size_bytes": 8978,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "PROBIT"
+      ]
+    },
+    {
+      "file": "Process Capability Analysis Statlet.md",
+      "title": "Process Capability Analysis Statlet",
+      "size_bytes": 10286,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETCAPABILITY"
+      ]
+    },
+    {
+      "file": "Process Mapping.md",
+      "title": "Process Mapping",
+      "size_bytes": 4421,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "PROCESSMAP"
+      ]
+    },
+    {
+      "file": "Python - Installation and Configuration.md",
+      "title": "Python - Installation and Configuration",
+      "size_bytes": 5951,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "QFD Matrix.md",
+      "title": "QFD Matrix",
+      "size_bytes": 13598,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "QFD"
+      ]
+    },
+    {
+      "file": "Quantile Plot.md",
+      "title": "Quantile Plot",
+      "size_bytes": 4166,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "QUANTILEPLOT"
+      ]
+    },
+    {
+      "file": "Quantile Regression.md",
+      "title": "Quantile Regression",
+      "size_bytes": 16682,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "QUANTILEREG"
+      ]
+    },
+    {
+      "file": "R - Installation and Configuration.md",
+      "title": "R - Installation and Configuration",
+      "size_bytes": 5031,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Radar-Spider Plot.md",
+      "title": "Radar-Spider Plot",
+      "size_bytes": 4729,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "RADARPLOT"
+      ]
+    },
+    {
+      "file": "References.md",
+      "title": "References",
+      "size_bytes": 34836,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Regression Model Selection.md",
+      "title": "Regression Model Selection",
+      "size_bytes": 20324,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "REGSELECT"
+      ]
+    },
+    {
+      "file": "Reliability DemonstrationTest Plan.md",
+      "title": "Reliability DemonstrationTest Plan",
+      "size_bytes": 10434,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "RELDEMO"
+      ]
+    },
+    {
+      "file": "Repairable Systems (Intervals).md",
+      "title": "Repairable Systems (Intervals)",
+      "size_bytes": 19844,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "REPAIRABLE_INT"
+      ]
+    },
+    {
+      "file": "Repairable Systems (Times).md",
+      "title": "Repairable Systems (Times)",
+      "size_bytes": 32160,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "REPAIRABLE_TIME"
+      ]
+    },
+    {
+      "file": "Ridge Regression.md",
+      "title": "Ridge Regression",
+      "size_bytes": 21028,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "RIDGEREG"
+      ]
+    },
+    {
+      "file": "Rowwise Statistics.md",
+      "title": "Rowwise Statistics",
+      "size_bytes": 11350,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "ROWSTATS"
+      ]
+    },
+    {
+      "file": "Run Chart.md",
+      "title": "Run Chart",
+      "size_bytes": 11115,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "RUNCHART"
+      ]
+    },
+    {
+      "file": "Sample Size Determination (Capability Indices).md",
+      "title": "Sample Size Determination (Capability Indices)",
+      "size_bytes": 6162,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "SAMSIZECAP"
+      ]
+    },
+    {
+      "file": "Sample Size Determination (One Sample).md",
+      "title": "Sample Size Determination (One Sample)",
+      "size_bytes": 9944,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "SAMSIZE1"
+      ]
+    },
+    {
+      "file": "Sample Size Determination (Tolerance Limits).md",
+      "title": "Sample Size Determination (Tolerance Limits)",
+      "size_bytes": 6216,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "SAMSIZETOL"
+      ]
+    },
+    {
+      "file": "Sample Size Determination (Two Samples).md",
+      "title": "Sample Size Determination (Two Samples)",
+      "size_bytes": 11986,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "SAMSIZE2"
+      ]
+    },
+    {
+      "file": "Sample Size Determination Statlet.md",
+      "title": "Sample Size Determination Statlet",
+      "size_bytes": 9117,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETSAMSIZE"
+      ]
+    },
+    {
+      "file": "Sampling Distributions.md",
+      "title": "Sampling Distributions",
+      "size_bytes": 2566,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "SAMPDIST"
+      ]
+    },
+    {
+      "file": "Screening Design Selection.md",
+      "title": "Screening Design Selection",
+      "size_bytes": 13759,
+      "domain": "proc_doe",
+      "menu": "DOE",
+      "procedure_ids": [
+        "SCREENINGSELECT"
+      ]
+    },
+    {
+      "file": "Seasonal Adjustment using X-13ARIMA-SEATS.md",
+      "title": "Seasonal Adjustment using X-13ARIMA-SEATS",
+      "size_bytes": 18486,
+      "domain": "proc_forecast_life",
+      "menu": "Forecast",
+      "procedure_ids": [
+        "X13ARIMASEATS"
+      ]
+    },
+    {
+      "file": "Seasonal Decomposition.md",
+      "title": "Seasonal Decomposition",
+      "size_bytes": 16049,
+      "domain": "proc_forecast_life",
+      "menu": "Forecast",
+      "procedure_ids": [
+        "TSDECOMP"
+      ]
+    },
+    {
+      "file": "Sequential Sampling.md",
+      "title": "Sequential Sampling",
+      "size_bytes": 16420,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "SEQSAMPLING"
+      ]
+    },
+    {
+      "file": "Sequential Waterfall Plots.md",
+      "title": "Sequential Waterfall Plots",
+      "size_bytes": 5275,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "WATERFALL_SEQ"
+      ]
+    },
+    {
+      "file": "Settings.md",
+      "title": "Settings",
+      "size_bytes": 4831,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Simple Regression.md",
+      "title": "Simple Regression",
+      "size_bytes": 34903,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "SREG"
+      ]
+    },
+    {
+      "file": "Six Sigma Calculator.md",
+      "title": "Six Sigma Calculator",
+      "size_bytes": 4479,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "SIXSIGMA"
+      ]
+    },
+    {
+      "file": "Spherical Coordinates Plot.md",
+      "title": "Spherical Coordinates Plot",
+      "size_bytes": 4004,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "SPHERICALPLOT"
+      ]
+    },
+    {
+      "file": "Spiral Plot Statlet.md",
+      "title": "Spiral Plot Statlet",
+      "size_bytes": 7522,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETSPIRAL"
+      ]
+    },
+    {
+      "file": "Stability Study.md",
+      "title": "Stability Study",
+      "size_bytes": 25506,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "STABILITY"
+      ]
+    },
+    {
+      "file": "Star Glyphs and Sunray Plots.md",
+      "title": "Star Glyphs and Sunray Plots",
+      "size_bytes": 5962,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "STARGLYPHS"
+      ]
+    },
+    {
+      "file": "StatFolio Alerts.md",
+      "title": "StatFolio Alerts",
+      "size_bytes": 6172,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "StatFolios.md",
+      "title": "StatFolios",
+      "size_bytes": 10295,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "StatGallery.md",
+      "title": "StatGallery",
+      "size_bytes": 9772,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "STATGRAPHICS Operators.md",
+      "title": "STATGRAPHICS Operators",
+      "size_bytes": 35788,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Statgraphics Stratus.md",
+      "title": "Statgraphics Stratus",
+      "size_bytes": 42463,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Statistical Tolerance Limits (Observations).md",
+      "title": "Statistical Tolerance Limits (Observations)",
+      "size_bytes": 23484,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "TOLERANCE"
+      ]
+    },
+    {
+      "file": "Statistical Tolerance Limits.md",
+      "title": "Statistical Tolerance Limits",
+      "size_bytes": 7305,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "TOLERANCELIMS"
+      ]
+    },
+    {
+      "file": "StatPublish.md",
+      "title": "StatPublish",
+      "size_bytes": 5590,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "StatReporter.md",
+      "title": "StatReporter",
+      "size_bytes": 7705,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "StatWizard.md",
+      "title": "StatWizard",
+      "size_bytes": 12417,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Subset Analysis.md",
+      "title": "Subset Analysis",
+      "size_bytes": 14532,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "SUBSET"
+      ]
+    },
+    {
+      "file": "Sunflower Plot.md",
+      "title": "Sunflower Plot",
+      "size_bytes": 6080,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "SUNFLOWERPLOT"
+      ]
+    },
+    {
+      "file": "Support Vector Machines.md",
+      "title": "Support Vector Machines",
+      "size_bytes": 25057,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "SVM"
+      ]
+    },
+    {
+      "file": "Surface and Contour Plots.md",
+      "title": "Surface and Contour Plots",
+      "size_bytes": 7378,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "SURFACEPLOT"
+      ]
+    },
+    {
+      "file": "Surface-Fitting Statlet.md",
+      "title": "Surface-Fitting Statlet",
+      "size_bytes": 6177,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETSURFACE"
+      ]
+    },
+    {
+      "file": "T Chart.md",
+      "title": "T Chart",
+      "size_bytes": 13547,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "TCHART"
+      ]
+    },
+    {
+      "file": "Tabular Options.md",
+      "title": "Tabular Options",
+      "size_bytes": 5653,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Tabulation.md",
+      "title": "Tabulation",
+      "size_bytes": 6200,
+      "domain": "proc_describe",
+      "menu": "Describe",
+      "procedure_ids": [
+        "TABULATION"
+      ]
+    },
+    {
+      "file": "Ternary Plot.md",
+      "title": "Ternary Plot",
+      "size_bytes": 4518,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "TERNARYPLOT"
+      ]
+    },
+    {
+      "file": "Text Mining.md",
+      "title": "Text Mining",
+      "size_bytes": 27874,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "TEXTMINING"
+      ]
+    },
+    {
+      "file": "Three Dimensional Waterfall Plots.md",
+      "title": "Three Dimensional Waterfall Plots",
+      "size_bytes": 6745,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "WATERFALL_3D"
+      ]
+    },
+    {
+      "file": "Three-Dimensional Visualizer.md",
+      "title": "Three-Dimensional Visualizer",
+      "size_bytes": 12185,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZE3D"
+      ]
+    },
+    {
+      "file": "Time Series - Descriptive Methods.md",
+      "title": "Time Series - Descriptive Methods",
+      "size_bytes": 33278,
+      "domain": "proc_forecast_life",
+      "menu": "Forecast",
+      "procedure_ids": [
+        "TSDESCRIBE"
+      ]
+    },
+    {
+      "file": "Time Series - Smoothing.md",
+      "title": "Time Series - Smoothing",
+      "size_bytes": 11961,
+      "domain": "proc_forecast_life",
+      "menu": "Forecast",
+      "procedure_ids": [
+        "TSSMOOTH"
+      ]
+    },
+    {
+      "file": "Time Series Baseline Plot.md",
+      "title": "Time Series Baseline Plot",
+      "size_bytes": 6159,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "BASELINEPLOT"
+      ]
+    },
+    {
+      "file": "Toolbar Shortcuts.md",
+      "title": "Toolbar Shortcuts",
+      "size_bytes": 1340,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Toolwear Charts.md",
+      "title": "Toolwear Charts",
+      "size_bytes": 17654,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "TOOLWEARCHART"
+      ]
+    },
+    {
+      "file": "Tornado and Butterfly Plots.md",
+      "title": "Tornado and Butterfly Plots",
+      "size_bytes": 4669,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "TORNADOPLOT"
+      ]
+    },
+    {
+      "file": "Trellis Plots.md",
+      "title": "Trellis Plots",
+      "size_bytes": 21206,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "TRELLIS"
+      ]
+    },
+    {
+      "file": "Trivariate Density Statlet.md",
+      "title": "Trivariate Density Statlet",
+      "size_bytes": 4505,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETTRIVARIATE"
+      ]
+    },
+    {
+      "file": "Two Sample Comparison SnapStat.md",
+      "title": "Two Sample Comparison SnapStat",
+      "size_bytes": 11837,
+      "domain": "proc_plots_snapstats",
+      "menu": "SnapStats",
+      "procedure_ids": [
+        "SNAPTWOSAM"
+      ]
+    },
+    {
+      "file": "Two Sample Comparison.md",
+      "title": "Two Sample Comparison",
+      "size_bytes": 33468,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "TWOSAM"
+      ]
+    },
+    {
+      "file": "Two-Dimensional Visualizer.md",
+      "title": "Two-Dimensional Visualizer",
+      "size_bytes": 13409,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETVISUALIZE2D"
+      ]
+    },
+    {
+      "file": "U Chart.md",
+      "title": "U Chart",
+      "size_bytes": 14428,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "UCHART"
+      ]
+    },
+    {
+      "file": "U-Prime Chart.md",
+      "title": "U-Prime Chart",
+      "size_bytes": 12617,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "UPRIMECHART"
+      ]
+    },
+    {
+      "file": "Variance Components Analysis.md",
+      "title": "Variance Components Analysis",
+      "size_bytes": 15210,
+      "domain": "proc_compare",
+      "menu": "Compare",
+      "procedure_ids": [
+        "VARCOMPS"
+      ]
+    },
+    {
+      "file": "Venn and Euler Diagrams.md",
+      "title": "Venn and Euler Diagrams",
+      "size_bytes": 7939,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "VENNEULER"
+      ]
+    },
+    {
+      "file": "Violin Plot Statlet.md",
+      "title": "Violin Plot Statlet",
+      "size_bytes": 4318,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "VIOLINPLOT"
+      ]
+    },
+    {
+      "file": "Weibull Analysis.md",
+      "title": "Weibull Analysis",
+      "size_bytes": 18449,
+      "domain": "proc_forecast_life",
+      "menu": "Describe",
+      "procedure_ids": [
+        "WEIBULL"
+      ]
+    },
+    {
+      "file": "Wind Rose Statlet.md",
+      "title": "Wind Rose Statlet",
+      "size_bytes": 7163,
+      "domain": "proc_plots_snapstats",
+      "menu": "Statlets",
+      "procedure_ids": [
+        "STATLETWINDROSE"
+      ]
+    },
+    {
+      "file": "X Plot.md",
+      "title": "X Plot",
+      "size_bytes": 3307,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "XPLOT"
+      ]
+    },
+    {
+      "file": "X-Bar and R Charts.md",
+      "title": "X-Bar and R Charts",
+      "size_bytes": 30968,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "XBARRCHART"
+      ]
+    },
+    {
+      "file": "X-Bar and S Charts.md",
+      "title": "X-Bar and S Charts",
+      "size_bytes": 18639,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "XBARSCHART"
+      ]
+    },
+    {
+      "file": "X-Bar and S-Squared Charts.md",
+      "title": "X-Bar and S-Squared Charts",
+      "size_bytes": 19017,
+      "domain": "proc_spc",
+      "menu": "SPC",
+      "procedure_ids": [
+        "XBARSSCHART"
+      ]
+    },
+    {
+      "file": "X-Y Plot.md",
+      "title": "X-Y Plot",
+      "size_bytes": 5226,
+      "domain": "proc_plots_snapstats",
+      "menu": "Plot",
+      "procedure_ids": [
+        "XYPLOT"
+      ]
+    },
+    {
+      "file": "XML Scripting Language.md",
+      "title": "XML Scripting Language",
+      "size_bytes": 290245,
+      "domain": "platform",
+      "menu": "platform",
+      "procedure_ids": []
+    },
+    {
+      "file": "Zero Inflated Count Regression.md",
+      "title": "Zero Inflated Count Regression",
+      "size_bytes": 35068,
+      "domain": "proc_relate",
+      "menu": "Relate",
+      "procedure_ids": [
+        "ZINB"
+      ]
+    }
+  ]
+}

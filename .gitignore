@@ -1,0 +1,26 @@
+# Build directories
+/build/
+build-*/
+out/
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.exe
+*.dll
+
+# IDE / editors
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Temporary test outputs
+*.tmp
+__pycache__/
+*.pyc

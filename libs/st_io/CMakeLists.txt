@@ -1,0 +1,16 @@
+st_add_library(st_io
+    SOURCES
+        src/tabular_io.cpp
+        src/html_publish.cpp
+        src/sample_datasets.cpp
+    HEADERS
+        include/st/io/tabular_io.hpp
+        include/st/io/html_publish.hpp
+        include/st/io/sample_datasets.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        nlohmann_json::nlohmann_json
+        FastFloat::fast_float
+)
