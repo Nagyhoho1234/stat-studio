@@ -33,6 +33,7 @@ private:
     std::vector<st::engine::InputFieldSpec> fields_;
     QListWidget* varList_{nullptr};
     std::map<std::string, QLineEdit*> fieldEdits_;
+    QLineEdit* lastFocusedEdit_{nullptr};
     QLineEdit* selectEdit_{nullptr};
 };
 

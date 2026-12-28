@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -80,6 +81,12 @@ public:
     // Session project persistence (.stproj JSON)
     st::core::Result<void> open_project(const std::filesystem::path& path);
     [[nodiscard]] st::core::Result<void> save_project(const std::filesystem::path& path) const;
+
+    // Undoable datasheet mutation helper (pushes ICommand onto Session undo stack).
+    st::core::Result<void> apply_sheet_edit(
+        std::size_t sheet_index,
+        std::string label,
+        std::function<void(st::model::Datasheet&)> mutator);
 
     // Expression evaluation & computed columns
     [[nodiscard]] st::core::Result<st::expr::EvalResult> eval_expression(

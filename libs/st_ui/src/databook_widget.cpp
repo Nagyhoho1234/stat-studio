@@ -163,37 +163,40 @@ void DataBookWidget::onTabChanged(int idx) {
 
 void DataBookWidget::onCellChanged(std::size_t sheetIndex, int row, int col) {
     if (updating_) return;
-    auto& ds = app_.session().databook.sheet(sheetIndex);
-    if (col < 0 || static_cast<std::size_t>(col) >= ds.columns.size()) return;
-    if (row < 0) return;
-
-    auto& column = ds.columns[static_cast<std::size_t>(col)];
-    const auto ur = static_cast<std::size_t>(row);
-    if (ur >= column.size()) {
-        column.resize(ur + 1);
-    }
+    if (row < 0 || col < 0) return;
+    const auto& curDs = app_.session().databook.sheet(sheetIndex);
+    if (static_cast<std::size_t>(col) >= curDs.columns.size()) return;
 
     auto* item = tables_[sheetIndex]->item(row, col);
     const QString text = item ? item->text().trimmed() : QString();
 
-    if (column.type == st::model::ColumnType::Numeric ||
-        column.type == st::model::ColumnType::DateTime) {
-        auto& vec = (column.type == st::model::ColumnType::Numeric) ? column.numeric : column.datetime;
-        if (text.isEmpty()) {
-            vec[ur] = std::numeric_limits<double>::quiet_NaN();
-        } else {
-            bool ok = false;
-            const double val = text.toDouble(&ok);
-            vec[ur] = ok ? val : std::numeric_limits<double>::quiet_NaN();
-        }
-    } else {
-        column.text[ur] = text.toStdString();
+    auto res = app_.apply_sheet_edit(
+        sheetIndex, "Edit Cell",
+        [row, col, text](st::model::Datasheet& ds) {
+            if (static_cast<std::size_t>(col) >= ds.columns.size()) return;
+            auto& column = ds.columns[static_cast<std::size_t>(col)];
+            const auto ur = static_cast<std::size_t>(row);
+            if (ur >= column.size()) {
+                column.resize(ur + 1);
+            }
+            if (column.type == st::model::ColumnType::Numeric ||
+                column.type == st::model::ColumnType::DateTime) {
+                auto& vec = (column.type == st::model::ColumnType::Numeric) ? column.numeric : column.datetime;
+                if (text.isEmpty()) {
+                    vec[ur] = std::numeric_limits<double>::quiet_NaN();
+                } else {
+                    bool ok = false;
+                    const double val = text.toDouble(&ok);
+                    vec[ur] = ok ? val : std::numeric_limits<double>::quiet_NaN();
+                }
+            } else {
+                column.text[ur] = text.toStdString();
+            }
+            ds.pad_columns_to_max_rows();
+        });
+    if (res) {
+        emit sheetModified(sheetIndex);
     }
-
-    ds.pad_columns_to_max_rows();
-    ds.bump_revision();
-    app_.session().mark_sheet_changed(sheetIndex);
-    emit sheetModified(sheetIndex);
 }
 
 void DataBookWidget::onAddColumn() {
@@ -209,21 +212,26 @@ void DataBookWidget::onAddColumn() {
     if (!ok) return;
 
     const std::size_t idx = activeSheetIndex();
-    auto& ds = app_.session().databook.sheet(idx);
-    const std::size_t nRows = std::max<std::size_t>(ds.row_count(), 10);
+    const bool isText = (type == QStringLiteral("Text"));
+    const std::string colName = name.toStdString();
 
-    if (type == QStringLiteral("Text")) {
-        ds.add_column(st::model::Column::make_text(name.toStdString(), std::vector<std::string>(nRows)));
-    } else {
-        ds.add_column(st::model::Column::make_numeric(
-            name.toStdString(),
-            std::vector<double>(nRows, std::numeric_limits<double>::quiet_NaN())));
+    auto res = app_.apply_sheet_edit(
+        idx, "Add Column " + colName,
+        [colName, isText](st::model::Datasheet& ds) {
+            const std::size_t nRows = std::max<std::size_t>(ds.row_count(), 10);
+            if (isText) {
+                ds.add_column(st::model::Column::make_text(colName, std::vector<std::string>(nRows)));
+            } else {
+                ds.add_column(st::model::Column::make_numeric(
+                    colName,
+                    std::vector<double>(nRows, std::numeric_limits<double>::quiet_NaN())));
+            }
+            ds.pad_columns_to_max_rows();
+        });
+    if (res) {
+        syncTableFromSheet(idx);
+        emit sheetModified(idx);
     }
-    ds.pad_columns_to_max_rows();
-    ds.bump_revision();
-    app_.session().mark_sheet_changed(idx);
-    syncTableFromSheet(idx);
-    emit sheetModified(idx);
 }
 
 void DataBookWidget::onTransformColumn() {
@@ -252,62 +260,66 @@ void DataBookWidget::onTransformColumn() {
 
 void DataBookWidget::onSortColumn() {
     const std::size_t idx = activeSheetIndex();
-    auto& ds = app_.session().databook.sheet(idx);
-    if (ds.columns.empty() || ds.row_count() < 2) return;
+    const auto& curDs = app_.session().databook.sheet(idx);
+    if (curDs.columns.empty() || curDs.row_count() < 2) return;
 
     QStringList names;
-    for (const auto& c : ds.columns) names.push_back(QString::fromStdString(c.name));
+    for (const auto& c : curDs.columns) names.push_back(QString::fromStdString(c.name));
     bool ok = false;
     const QString colName = QInputDialog::getItem(this, QStringLiteral("Sort Sheet"),
                                                   QStringLiteral("Sort by column:"), names, 0, false, &ok);
     if (!ok) return;
 
-    const auto colIdxOpt = ds.column_index(colName.toStdString());
-    if (!colIdxOpt.has_value()) return;
-    const auto& keyCol = ds.columns[*colIdxOpt];
+    const std::string sortColName = colName.toStdString();
+    auto res = app_.apply_sheet_edit(
+        idx, "Sort by " + sortColName,
+        [sortColName](st::model::Datasheet& ds) {
+            const auto colIdxOpt = ds.column_index(sortColName);
+            if (!colIdxOpt.has_value()) return;
+            const auto& keyCol = ds.columns[*colIdxOpt];
 
-    const std::size_t n = ds.row_count();
-    std::vector<std::size_t> perm(n);
-    std::iota(perm.begin(), perm.end(), 0);
+            const std::size_t n = ds.row_count();
+            std::vector<std::size_t> perm(n);
+            std::iota(perm.begin(), perm.end(), 0);
 
-    std::stable_sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
-        const bool ma = keyCol.is_missing(a);
-        const bool mb = keyCol.is_missing(b);
-        if (ma != mb) return !ma;
-        if (ma && mb) return false;
-        if (keyCol.type == st::model::ColumnType::Text) {
-            return keyCol.text[a] < keyCol.text[b];
-        }
-        return keyCol.as_double(a) < keyCol.as_double(b);
-    });
+            std::stable_sort(perm.begin(), perm.end(), [&](std::size_t a, std::size_t b) {
+                const bool ma = keyCol.is_missing(a);
+                const bool mb = keyCol.is_missing(b);
+                if (ma != mb) return !ma;
+                if (ma && mb) return false;
+                if (keyCol.type == st::model::ColumnType::Text) {
+                    return keyCol.text[a] < keyCol.text[b];
+                }
+                return keyCol.as_double(a) < keyCol.as_double(b);
+            });
 
-    for (auto& col : ds.columns) {
-        if (col.type == st::model::ColumnType::Numeric) {
-            std::vector<double> sorted(n, std::numeric_limits<double>::quiet_NaN());
-            for (std::size_t i = 0; i < n; ++i) {
-                if (perm[i] < col.numeric.size()) sorted[i] = col.numeric[perm[i]];
+            for (auto& col : ds.columns) {
+                if (col.type == st::model::ColumnType::Numeric) {
+                    std::vector<double> sorted(n, std::numeric_limits<double>::quiet_NaN());
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (perm[i] < col.numeric.size()) sorted[i] = col.numeric[perm[i]];
+                    }
+                    col.numeric = std::move(sorted);
+                } else if (col.type == st::model::ColumnType::DateTime) {
+                    std::vector<double> sorted(n, std::numeric_limits<double>::quiet_NaN());
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (perm[i] < col.datetime.size()) sorted[i] = col.datetime[perm[i]];
+                    }
+                    col.datetime = std::move(sorted);
+                } else {
+                    std::vector<std::string> sorted(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (perm[i] < col.text.size()) sorted[i] = std::move(col.text[perm[i]]);
+                    }
+                    col.text = std::move(sorted);
+                }
             }
-            col.numeric = std::move(sorted);
-        } else if (col.type == st::model::ColumnType::DateTime) {
-            std::vector<double> sorted(n, std::numeric_limits<double>::quiet_NaN());
-            for (std::size_t i = 0; i < n; ++i) {
-                if (perm[i] < col.datetime.size()) sorted[i] = col.datetime[perm[i]];
-            }
-            col.datetime = std::move(sorted);
-        } else {
-            std::vector<std::string> sorted(n);
-            for (std::size_t i = 0; i < n; ++i) {
-                if (perm[i] < col.text.size()) sorted[i] = std::move(col.text[perm[i]]);
-            }
-            col.text = std::move(sorted);
-        }
+        });
+    if (res) {
+        syncTableFromSheet(idx);
+        emit sheetModified(idx);
+        emit statusMessage(QStringLiteral("Sorted sheet by '%1'").arg(colName));
     }
-
-    ds.bump_revision();
-    app_.session().mark_sheet_changed(idx);
-    syncTableFromSheet(idx);
-    emit sheetModified(idx);
-    emit statusMessage(QStringLiteral("Sorted sheet by '%1'").arg(colName));
 }
 
 void DataBookWidget::onLoadSample() {

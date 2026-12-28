@@ -317,6 +317,22 @@ void StatStudioUiTests::testMainWindowAndSelfTest() {
                                 .arg(expected, actualMenus.join(QStringLiteral(", ")))));
     }
 
+    // Verify Tools and Interfaces menus include their registered procedures
+    int toolsActionCount = 0;
+    int ifaceActionCount = 0;
+    for (QAction* act : mb->actions()) {
+        if (!act || !act->menu()) continue;
+        QString title = act->text();
+        title.remove(QLatin1Char('&'));
+        if (title == QStringLiteral("Tools")) {
+            toolsActionCount = static_cast<int>(act->menu()->actions().size());
+        } else if (title == QStringLiteral("Interfaces")) {
+            ifaceActionCount = static_cast<int>(act->menu()->actions().size());
+        }
+    }
+    QVERIFY2(toolsActionCount >= 8, qPrintable(QStringLiteral("Tools menu too small: %1").arg(toolsActionCount)));
+    QVERIFY2(ifaceActionCount >= 6, qPrintable(QStringLiteral("Interfaces menu too small: %1").arg(ifaceActionCount)));
+
     QString report;
     const bool ok = win.runSelfTest(&report);
     QVERIFY2(ok, qPrintable(report));
@@ -358,6 +374,9 @@ void StatStudioUiTests::testDataBookWidgetSync() {
     QSignalSpy modifiedSpy(&widget, &st::ui::DataBookWidget::sheetModified);
     auto* item = tbl->item(0, numCol);
     QVERIFY(item != nullptr);
+    const double originalValue = app.session().databook.sheet(0)
+                                     .columns[static_cast<std::size_t>(numCol)]
+                                     .numeric[0];
     const double targetValue = (item->text() == QStringLiteral("101.25")) ? 102.5 : 101.25;
     item->setText(QString::number(targetValue, 'g', 10));
 
@@ -369,6 +388,20 @@ void StatStudioUiTests::testDataBookWidgetSync() {
              qPrintable(QStringLiteral("Expected synced value %1, got %2")
                             .arg(targetValue)
                             .arg(synced)));
+
+    // Verify edit is undoable and redoable via Session command stack
+    QVERIFY(app.session().can_undo());
+    QVERIFY(app.session().undo().has_value());
+    const double undone = app.session().databook.sheet(0)
+                              .columns[static_cast<std::size_t>(numCol)]
+                              .numeric[0];
+    QVERIFY2(std::abs(undone - originalValue) < 1e-9, "Undo did not restore original cell value");
+    QVERIFY(app.session().can_redo());
+    QVERIFY(app.session().redo().has_value());
+    const double redone = app.session().databook.sheet(0)
+                              .columns[static_cast<std::size_t>(numCol)]
+                              .numeric[0];
+    QVERIFY2(std::abs(redone - targetValue) < 1e-9, "Redo did not restore edited cell value");
 }
 
 void StatStudioUiTests::testProcedureDialogs() {

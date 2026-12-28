@@ -346,3 +346,18 @@ TEST_CASE("st_expr missing value propagation and error handling", "[expr]") {
     const auto ops = list_builtin_operators();
     REQUIRE(ops.size() >= 40);
 }
+
+TEST_CASE("st_expr supports AND/OR boolean keywords", "[expr]") {
+    const auto db = make_sample_databook();
+    auto r_sym = evaluate_select(db, "weight < 3500 & make = \"Acura\"", 5);
+    auto r_and = evaluate_select(db, "weight < 3500 AND make = \"Acura\"", 5);
+    REQUIRE(r_sym.has_value());
+    REQUIRE(r_and.has_value());
+    REQUIRE(*r_and == *r_sym);
+
+    auto r_pipe = evaluate_select(db, "make = \"Acura\" | make = \"BMW\"", 5);
+    auto r_or = evaluate_select(db, "make = \"Acura\" or make = \"BMW\"", 5);
+    REQUIRE(r_pipe.has_value());
+    REQUIRE(r_or.has_value());
+    REQUIRE(*r_or == *r_pipe);
+}

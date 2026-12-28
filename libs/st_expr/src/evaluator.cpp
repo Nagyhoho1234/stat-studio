@@ -349,10 +349,18 @@ struct Token {
             continue;
         }
 
-        // Identifier
+        // Identifier (or boolean keywords AND / OR)
         if (is_ident_start(ch)) {
             while (i < n && is_ident_part(src[i])) ++i;
-            tokens.push_back(Token{TokKind::Ident, std::string(src.substr(start, i - start)), 0.0, start});
+            std::string ident(src.substr(start, i - start));
+            const std::string up = to_upper_ascii(ident);
+            if (up == "AND") {
+                tokens.push_back(Token{TokKind::Amp, std::move(ident), 0.0, start});
+            } else if (up == "OR") {
+                tokens.push_back(Token{TokKind::Pipe, std::move(ident), 0.0, start});
+            } else {
+                tokens.push_back(Token{TokKind::Ident, std::move(ident), 0.0, start});
+            }
             continue;
         }
 

@@ -532,6 +532,7 @@ void execute_proc_element(
     st::model::Session& session,
     const st::engine::ProcedureRegistry& registry,
     st::core::JobContext& job,
+    const ProcedureRunnerCallback& proc_runner,
     ScriptExecutionResult& result,
     bool& cancelled) {
     cancelled = false;
@@ -672,8 +673,9 @@ void execute_proc_element(
         }
     }
 
-    st::engine::AnalysisRunner runner(registry);
-    auto run_res = runner.run(session, proc_name, request, job, true);
+    st::core::Result<st::engine::ProcedureOutput> run_res = proc_runner
+        ? proc_runner(proc_name, request, job)
+        : st::engine::AnalysisRunner(registry).run(session, proc_name, request, job, true);
     if (!run_res) {
         if (run_res.error().code == st::core::ErrorCode::Cancelled) {
             cancelled = true;
@@ -765,7 +767,8 @@ st::core::Result<ScriptExecutionResult> execute_xml_script(
     st::model::Session& session,
     const st::engine::ProcedureRegistry& registry,
     st::core::JobContext& job,
-    DataLoaderCallback data_loader) {
+    DataLoaderCallback data_loader,
+    ProcedureRunnerCallback proc_runner) {
     if (xml_text.empty()) {
         return st::core::make_error(st::core::ErrorCode::ParseError,
                                     "XML script is empty");
@@ -809,7 +812,7 @@ st::core::Result<ScriptExecutionResult> execute_xml_script(
             apply_data_element(child, session, data_loader, result);
         } else if (tag == "proc") {
             bool cancelled = false;
-            execute_proc_element(child, session, registry, job, result, cancelled);
+            execute_proc_element(child, session, registry, job, proc_runner, result, cancelled);
             if (cancelled) {
                 return st::core::make_error(st::core::ErrorCode::Cancelled,
                                             "XML script execution cancelled");

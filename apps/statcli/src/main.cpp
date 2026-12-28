@@ -476,7 +476,7 @@ void print_usage() {
     run_check("cars", "SREG", {{"Y", "MPG"}, {"X", "Weight"}});
     run_check("process", "XBARRCHART", {{"Data", "Measurement"}, {"Subgroup", "Subgroup"}});
     run_check("airline_ts", "TSFORECAST", {{"Data", "Passengers"}});
-    run_check("reactor_doe", "ANOVADOE", {{"Response", "Yield"}, {"Factors", "Temp,Pressure,Catalyst"}});
+    run_check("reactor_doe", "DOEFIT", {{"Y", "Yield"}, {"Factors", "Temp,Pressure,Catalyst"}});
     run_check("cars", "XYPLOT", {{"Y", "MPG"}, {"X", "Weight"}});
     run_check("bodytemp", "ONEVAR", {{"Data", "Temperature"}}, "Temperature > 97.5");
 

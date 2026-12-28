@@ -1,6 +1,6 @@
 # StatStudio Oracle & Smoke Verification Report
 
-- **Generated:** 2026-12-28 19:50:02
+- **Generated:** 2026-12-28 20:05:52
 - **CLI Binary:** `C:\statistics\build\msvc-local\bin\statcli.exe`
 - **Python Packages:** NumPy 2.4.6, SciPy (installed), Statsmodels installed, scikit-learn installed
 

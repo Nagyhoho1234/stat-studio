@@ -162,3 +162,69 @@ TEST_CASE("AppService runs procedures with Select filter, save_columns, XML, and
         REQUIRE(roundtrip.find("ONEVAR") != std::string::npos);
     }
 }
+
+TEST_CASE("AppService wiring: expr inputs, XML Select, gwcol XML load, undo/redo", "[apps][wiring]") {
+    st::app::AppService app;
+    REQUIRE(app.load_sample("bodytemp").has_value());
+    st::core::JobContext job;
+
+    // 1. On-the-fly expression input (Wrap in Transform...)
+    if (app.registry().contains("ONEVAR")) {
+        st::engine::ProcedureRequest raw_req;
+        raw_req.inputs = {{"Data", "Temperature"}};
+        auto raw_res = app.run_procedure("ONEVAR", raw_req, job);
+        REQUIRE(raw_res.has_value());
+
+        st::engine::ProcedureRequest log_req;
+        log_req.inputs = {{"Data", "LOG(Temperature)"}};
+        auto log_res = app.run_procedure("ONEVAR", log_req, job);
+        REQUIRE(log_res.has_value());
+        REQUIRE(log_res->scalars.at("mean") < raw_res->scalars.at("mean"));
+        REQUIRE(log_res->scalars.at("mean") == Catch::Approx(std::log(raw_res->scalars.at("mean"))).epsilon(0.01));
+
+        // 2. XML <Select> filter executes through AppService::run_procedure
+        const std::string xml =
+            "<statgraphics>\n"
+            "  <data Source=\"sample:bodytemp\" Sheet=\"A\"/>\n"
+            "  <proc Name=\"ONEVAR\">\n"
+            "    <input>\n"
+            "      <Data>Temperature</Data>\n"
+            "      <Select>Gender = \"Female\" AND Temperature > 98.0</Select>\n"
+            "    </input>\n"
+            "  </proc>\n"
+            "</statgraphics>\n";
+        auto xres = app.run_xml_script(xml, job);
+        REQUIRE(xres.has_value());
+        REQUIRE(xres->errors == 0);
+        REQUIRE(xres->procedures_run == 1);
+        REQUIRE(xres->outputs.front().scalars.at("count") < raw_res->scalars.at("count"));
+        REQUIRE(xres->outputs.front().scalars.at("count") > 0.0);
+    }
+
+    // 3. Undo/redo of add_computed_column & save_columns
+    const std::size_t cols_before = app.session().databook.active_sheet().col_count();
+    auto comp = app.add_computed_column("TempF2", "Temperature + 1.0");
+    REQUIRE(comp.has_value());
+    REQUIRE(app.session().databook.active_sheet().col_count() == cols_before + 1);
+    REQUIRE(app.session().can_undo());
+    REQUIRE(app.session().undo().has_value());
+    REQUIRE(app.session().databook.active_sheet().col_count() == cols_before);
+    REQUIRE(app.session().can_redo());
+    REQUIRE(app.session().redo().has_value());
+    REQUIRE(app.session().databook.active_sheet().col_count() == cols_before + 1);
+
+    // 4. XML script loading a .gwcol file
+    const auto tmp_gwcol = std::filesystem::temp_directory_path() / "st_wiring_test.gwcol";
+    REQUIRE(app.export_gwcol(tmp_gwcol).has_value());
+    const std::string gw_xml =
+        "<statgraphics>\n"
+        "  <data Source=\"" + tmp_gwcol.string() + "\" Sheet=\"B\"/>\n"
+        "  <proc Name=\"ONEVAR\"><input><Data>Temperature</Data></input></proc>\n"
+        "</statgraphics>\n";
+    auto gx = app.run_xml_script(gw_xml, job);
+    std::error_code ec;
+    std::filesystem::remove(tmp_gwcol, ec);
+    REQUIRE(gx.has_value());
+    REQUIRE(gx->errors == 0);
+    REQUIRE(gx->procedures_run == 1);
+}

@@ -163,12 +163,16 @@ void MainWindow::buildMenus() {
     toolsMenu->addAction(QStringLiteral("StatWizard..."), this, &MainWindow::onStatWizard);
     toolsMenu->addAction(QStringLiteral("Expression Evaluator..."), this, &MainWindow::onExpressionEvaluator);
     toolsMenu->addAction(QStringLiteral("XML Script Editor (.sgs)..."), this, &MainWindow::onXmlScript);
+    toolsMenu->addSeparator();
+    populateCategoryMenu(toolsMenu, "Tools");
 
     // Interfaces
     auto* ifaceMenu = mb->addMenu(QStringLiteral("&Interfaces"));
     ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Import..."), this, &MainWindow::onImportGeoEas);
     ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Export..."), this, &MainWindow::onExportGeoEas);
     ifaceMenu->addAction(QStringLiteral("Run XML Script (.sgs)..."), this, &MainWindow::onXmlScript);
+    ifaceMenu->addSeparator();
+    populateCategoryMenu(ifaceMenu, "Interfaces");
 
     // Window
     auto* winMenu = mb->addMenu(QStringLiteral("&Window"));
@@ -255,11 +259,18 @@ void MainWindow::launchProcedure(const std::string& procedureId) {
     st::engine::ProcedureRequest req;
     req.preferences = app_.session().preferences;
 
-    ProcedureInputDialog dlg(proc->metadata(), proc->inputs(), app_.session().databook, req, this);
-    if (dlg.exec() != QDialog::Accepted) return;
-
-    req.inputs = dlg.selectedInputs();
-    req.select_expr = dlg.selectExpression();
+    const auto inputSpecs = proc->inputs();
+    const auto optSpecs = proc->options();
+    if (!inputSpecs.empty()) {
+        ProcedureInputDialog dlg(proc->metadata(), inputSpecs, app_.session().databook, req, this);
+        if (dlg.exec() != QDialog::Accepted) return;
+        req.inputs = dlg.selectedInputs();
+        req.select_expr = dlg.selectExpression();
+    } else if (!optSpecs.empty()) {
+        ProcedureOptionsDialog odlg(proc->metadata(), optSpecs, req.options, this);
+        if (odlg.exec() != QDialog::Accepted) return;
+        req.options = odlg.optionsJson();
+    }
 
     st::core::JobContext job;
     auto res = app_.run_procedure(proc->metadata().id, req, job);
@@ -269,6 +280,19 @@ void MainWindow::launchProcedure(const std::string& procedureId) {
         return;
     }
 
+    st::model::AnalysisInstance inst;
+    inst.procedure_id = proc->metadata().id;
+    inst.title = res->title.empty() ? proc->metadata().display_name : res->title;
+    inst.inputs = req.inputs;
+    inst.select_expr = req.select_expr;
+    inst.options = req.options;
+    inst.enabled_outputs = req.enabled_outputs;
+    inst.dependencies.push_back(
+        {static_cast<st::model::ObjectId>(app_.session().databook.active_sheet_index() + 1),
+         app_.session().databook.active_sheet().rev,
+         ""});
+    app_.session().add_analysis(std::move(inst));
+
     openAnalysisWindow(proc->metadata().id, req, *res);
 }
 
@@ -276,16 +300,28 @@ void MainWindow::openAnalysisWindow(const std::string& procId,
                                     const st::engine::ProcedureRequest& req,
                                     const st::engine::ProcedureOutput& out) {
     auto* aw = new AnalysisWindow(app_, procId, req, out, workspace_);
-    connect(aw, &AnalysisWindow::addToReporter, reporterWidget_, &StatReporterWidget::appendEntry);
+    connect(aw, &AnalysisWindow::addToReporter, this,
+            [this](const QString& title, const QString& html, const QString& pid) {
+                reporterWidget_->appendEntry(title, html, pid);
+                app_.session().reporter.push_back(
+                    {title.toStdString(), html.toStdString(), pid.toStdString()});
+            });
     connect(aw, &AnalysisWindow::addToGallery, this,
             [this](const QString& title, const st::engine::PlotSpec& spec) {
                 galleryWidget_->addPlot(title, spec, app_.session().preferences.graphics_profile);
+                const int slotIdx = static_cast<int>(app_.session().gallery.size());
+                app_.session().gallery.push_back(
+                    {0, slotIdx, title.toStdString(), spec.to_json()});
             });
     connect(aw, &AnalysisWindow::addToDashboard, this,
             [this](const QString& title, const QString& status, const QString& summary,
                    const QString& pid, const st::engine::PlotSpec& spec) {
                 dashboardWidget_->addCard(title, status, summary, pid, spec,
                                           app_.session().preferences.graphics_profile);
+                const int cardIdx = static_cast<int>(app_.session().dashboard.size());
+                app_.session().dashboard.push_back(
+                    {cardIdx, title.toStdString(), status.toStdString(),
+                     summary.toStdString(), pid.toStdString(), spec.to_json()});
             });
     connect(aw, &AnalysisWindow::dataBookChanged, databookWidget_, &DataBookWidget::refreshSheet);
     connect(aw, &AnalysisWindow::statusMessage, this,
@@ -317,6 +353,40 @@ void MainWindow::onOpenProject() {
         return;
     }
     databookWidget_->refreshAll();
+    reporterWidget_->clearAll();
+    for (const auto& r : app_.session().reporter) {
+        reporterWidget_->appendEntry(QString::fromStdString(r.title),
+                                     QString::fromStdString(r.html_content),
+                                     QString::fromStdString(r.source_procedure));
+    }
+    galleryWidget_->clearAll();
+    for (const auto& g : app_.session().gallery) {
+        galleryWidget_->addPlot(QString::fromStdString(g.title),
+                                st::engine::PlotSpec::from_json(g.plot_json),
+                                app_.session().preferences.graphics_profile);
+    }
+    dashboardWidget_->clearAll();
+    for (const auto& d : app_.session().dashboard) {
+        dashboardWidget_->addCard(QString::fromStdString(d.title),
+                                  QString::fromStdString(d.alert_status),
+                                  QString::fromStdString(d.summary),
+                                  QString::fromStdString(d.source_procedure),
+                                  st::engine::PlotSpec::from_json(d.plot_json),
+                                  app_.session().preferences.graphics_profile);
+    }
+    st::core::JobContext job;
+    for (const auto& a : app_.session().analyses) {
+        st::engine::ProcedureRequest req;
+        req.inputs = a.inputs;
+        req.select_expr = a.select_expr;
+        req.options = a.options;
+        req.enabled_outputs = a.enabled_outputs;
+        req.preferences = app_.session().preferences;
+        auto ares = app_.run_procedure(a.procedure_id, req, job, false);
+        if (ares) {
+            openAnalysisWindow(a.procedure_id, req, *ares);
+        }
+    }
     statusBar()->showMessage(QStringLiteral("Opened %1").arg(path), 4000);
 }
 

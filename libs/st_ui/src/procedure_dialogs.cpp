@@ -41,7 +41,7 @@ ProcedureInputDialog::ProcedureInputDialog(
     auto* leftCol = new QVBoxLayout();
     leftCol->addWidget(new QLabel(QStringLiteral("Variables (active sheet):"), this));
     varList_ = new QListWidget(this);
-    const auto cols = databook.list_columns(false, true);
+    const auto cols = databook.list_columns(initial.preferences.sort_variable_names, true);
     for (const auto& c : cols) {
         varList_->addItem(QString::fromStdString(c));
     }
@@ -80,8 +80,13 @@ ProcedureInputDialog::ProcedureInputDialog(
         rightForm->addLayout(row);
 
         fieldEdits_[f.key] = edit;
+        if (!lastFocusedEdit_) lastFocusedEdit_ = edit;
+        connect(edit, &QLineEdit::textEdited, this, [this, edit](const QString&) {
+            lastFocusedEdit_ = edit;
+        });
 
         connect(arrowBtn, &QPushButton::clicked, this, [this, edit, isList]() {
+            lastFocusedEdit_ = edit;
             auto* cur = varList_->currentItem();
             if (!cur) return;
             const QString name = cur->text();
@@ -113,9 +118,18 @@ ProcedureInputDialog::ProcedureInputDialog(
         const QString fn = QInputDialog::getItem(this, QStringLiteral("Transform"),
                                                  QStringLiteral("Function:"), funcs, 0, false, &ok);
         if (!ok) return;
-        auto* firstEdit = fieldEdits_.begin()->second;
-        if (!firstEdit->text().trimmed().isEmpty()) {
-            firstEdit->setText(QStringLiteral("%1(%2)").arg(fn, firstEdit->text().trimmed()));
+        QLineEdit* target = lastFocusedEdit_;
+        if (!target || target->text().trimmed().isEmpty()) {
+            for (const auto& [k, ed] : fieldEdits_) {
+                (void)k;
+                if (!ed->text().trimmed().isEmpty()) {
+                    target = ed;
+                    break;
+                }
+            }
+        }
+        if (target && !target->text().trimmed().isEmpty()) {
+            target->setText(QStringLiteral("%1(%2)").arg(fn, target->text().trimmed()));
         }
     });
     rightForm->addWidget(transformBtn);

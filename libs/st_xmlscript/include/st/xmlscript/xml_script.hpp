@@ -29,6 +29,14 @@ struct ScriptExecutionResult {
 using DataLoaderCallback =
     std::function<st::core::Result<st::model::Datasheet>(const std::string& source)>;
 
+// Optional callback for running procedures (e.g. via AppService::run_procedure) so
+// <Select> filters and expression inputs are evaluated consistently.
+using ProcedureRunnerCallback =
+    std::function<st::core::Result<st::engine::ProcedureOutput>(
+        std::string_view procedure_id,
+        const st::engine::ProcedureRequest& request,
+        st::core::JobContext& job)>;
+
 // Parse and execute a STATGRAPHICS-compatible XML script against the given session
 // and procedure registry. Updates session globals, graphics profile, loaded sheets,
 // saved result columns, run log, and analysis instances.
@@ -37,7 +45,8 @@ st::core::Result<ScriptExecutionResult> execute_xml_script(
     st::model::Session& session,
     const st::engine::ProcedureRegistry& registry,
     st::core::JobContext& job,
-    DataLoaderCallback data_loader = {});
+    DataLoaderCallback data_loader = {},
+    ProcedureRunnerCallback proc_runner = {});
 
 // Serialize a Session's globals, graphics profile, data sources, and analyses
 // into STATGRAPHICS-compatible XML script text.

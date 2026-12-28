@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <string>
 
 namespace st::app {
@@ -56,6 +57,49 @@ namespace {
     }
     return base + "_saved";
 }
+
+[[nodiscard]] bool looks_like_expression(std::string_view sv) noexcept {
+    constexpr std::string_view kOps = "()+-*/^&|=<>";
+    for (char ch : sv) {
+        if (kOps.find(ch) != std::string_view::npos) return true;
+    }
+    return false;
+}
+
+class SheetSnapshotCommand final : public st::core::ICommand {
+public:
+    SheetSnapshotCommand(st::model::Session& session,
+                         std::size_t sheet_index,
+                         std::string label,
+                         st::model::Datasheet before,
+                         st::model::Datasheet after)
+        : session_(session),
+          sheet_index_(sheet_index),
+          label_(std::move(label)),
+          before_(std::move(before)),
+          after_(std::move(after)) {}
+
+    [[nodiscard]] std::string label() const override { return label_; }
+
+    st::core::Result<void> execute() override {
+        session_.databook.sheet(sheet_index_) = after_;
+        session_.mark_sheet_changed(sheet_index_);
+        return {};
+    }
+
+    st::core::Result<void> undo() override {
+        session_.databook.sheet(sheet_index_) = before_;
+        session_.mark_sheet_changed(sheet_index_);
+        return {};
+    }
+
+private:
+    st::model::Session& session_;
+    std::size_t sheet_index_;
+    std::string label_;
+    st::model::Datasheet before_;
+    st::model::Datasheet after_;
+};
 
 }  // namespace
 
@@ -231,32 +275,51 @@ st::core::Result<st::expr::EvalResult> AppService::eval_expression(
     return st::expr::evaluate_expression(session_.databook, expr, target_rows);
 }
 
+st::core::Result<void> AppService::apply_sheet_edit(
+    std::size_t sheet_index,
+    std::string label,
+    std::function<void(st::model::Datasheet&)> mutator) {
+    if (sheet_index >= st::model::DataBook::kMaxSheets) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Sheet index out of range (0..25)");
+    }
+    if (!mutator) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Null sheet mutator");
+    }
+    st::model::Datasheet before = session_.databook.sheet(sheet_index);
+    st::model::Datasheet after = before;
+    mutator(after);
+    return session_.execute(std::make_unique<SheetSnapshotCommand>(
+        session_, sheet_index, std::move(label), std::move(before), std::move(after)));
+}
+
 st::core::Result<std::string> AppService::add_computed_column(
     std::string_view col_name,
     std::string_view expr,
     std::optional<std::size_t> sheet_index) {
     const std::size_t target = resolve_sheet_index(sheet_index);
-    auto& sheet = session_.databook.sheet(target);
+    const auto& sheet = session_.databook.sheet(target);
     const std::size_t n_rows = sheet.row_count();
 
     auto res = st::expr::evaluate_expression(session_.databook, expr, n_rows);
     if (!res) return res.error();
 
     st::model::Column col = std::move(res->column);
-    col.name = std::string(col_name);
-    if (col.name.empty()) {
-        col.name = unique_column_name(sheet, "Expr");
-    }
+    col.name = col_name.empty() ? unique_column_name(sheet, "Expr") : std::string(col_name);
+    const std::string final_name = col.name;
 
-    if (auto existing_idx = sheet.column_index(col.name); existing_idx.has_value()) {
-        sheet.columns[*existing_idx] = std::move(col);
-    } else {
-        sheet.add_column(std::move(col));
-    }
-    sheet.pad_columns_to_max_rows();
-    sheet.bump_revision();
-    session_.mark_sheet_changed(target);
-    return col_name.empty() ? sheet.columns.back().name : std::string(col_name);
+    auto edit_res = apply_sheet_edit(target, "Compute " + final_name,
+                                     [col = std::move(col)](st::model::Datasheet& ds) mutable {
+                                         if (auto existing_idx = ds.column_index(col.name); existing_idx.has_value()) {
+                                             ds.columns[*existing_idx] = std::move(col);
+                                         } else {
+                                             ds.add_column(std::move(col));
+                                         }
+                                         ds.pad_columns_to_max_rows();
+                                     });
+    if (!edit_res) return edit_res.error();
+    return final_name;
 }
 
 st::core::Result<st::engine::ProcedureOutput> AppService::run_procedure(
@@ -289,7 +352,70 @@ st::core::Result<st::engine::ProcedureOutput> AppService::run_procedure(
             effective.excluded_rows.end());
     }
 
-    return runner().run(session_, procedure_id, effective, job, record_run);
+    auto proc = registry_.find(procedure_id);
+    if (!proc) {
+        if (record_run) {
+            session_.append_run(std::string(procedure_id), false, "Unknown procedure", 0.0);
+        }
+        return st::core::make_error(st::core::ErrorCode::UnknownProcedure,
+                                    "Unknown procedure: " + std::string(procedure_id));
+    }
+
+    // Evaluate any on-the-fly expression inputs (e.g. "LOG(Temperature)") into a temporary DataBook.
+    const auto input_specs = proc->inputs();
+    bool need_work_book = false;
+    std::vector<std::string> expr_tokens;
+    for (const auto& [k, raw_val] : effective.inputs) {
+        if (raw_val.empty()) continue;
+        bool is_list = false;
+        for (const auto& sp : input_specs) {
+            if (st::model::Datasheet::name_eq(sp.key, k)) {
+                is_list = (sp.kind == st::engine::InputKind::NumericColumnList ||
+                           sp.kind == st::engine::InputKind::AnyColumnList);
+                break;
+            }
+        }
+        const auto tokens = is_list ? st::engine::split_column_list(raw_val)
+                                    : std::vector<std::string>{raw_val};
+        for (const auto& tok : tokens) {
+            if (tok.empty()) continue;
+            if (!session_.databook.resolve_column(tok) && looks_like_expression(tok)) {
+                need_work_book = true;
+                expr_tokens.push_back(tok);
+            }
+        }
+    }
+
+    if (!need_work_book) {
+        return runner().run(session_, procedure_id, effective, job, record_run);
+    }
+
+    st::model::DataBook work_book = session_.databook;
+    const std::size_t n_rows = work_book.active_sheet().row_count();
+    for (const auto& tok : expr_tokens) {
+        if (work_book.resolve_column(tok)) continue;
+        auto eres = st::expr::evaluate_expression(session_.databook, tok, n_rows);
+        if (!eres) {
+            if (record_run) {
+                session_.append_run(proc->metadata().id, false,
+                                    "Input expression error ('" + tok + "'): " + eres.error().message, 0.0);
+            }
+            return eres.error();
+        }
+        st::model::Column col = std::move(eres->column);
+        col.name = tok;
+        work_book.active_sheet().add_column(std::move(col));
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = proc->run(work_book, effective, job);
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (record_run) {
+        session_.append_run(proc->metadata().id, res.has_value(),
+                           res.has_value() ? "OK" : res.error().message, elapsed_ms);
+    }
+    return res;
 }
 
 st::core::Result<std::vector<std::string>> AppService::save_columns(
@@ -301,18 +427,18 @@ st::core::Result<std::vector<std::string>> AppService::save_columns(
     }
 
     const std::size_t target = resolve_sheet_index(sheet_index);
-    auto& sheet = session_.databook.sheet(target);
+    const auto& cur_sheet = session_.databook.sheet(target);
+    std::vector<st::model::Column> to_save;
     std::vector<std::string> saved_names;
 
     for (const auto& item : output.saveable_columns) {
         std::string target_name;
         if (key_to_colname.empty()) {
             target_name = item.column.name.empty() ? item.key : item.column.name;
-            target_name = unique_column_name(sheet, target_name);
+            target_name = unique_column_name(cur_sheet, target_name);
         } else {
             auto it = key_to_colname.find(item.key);
             if (it == key_to_colname.end()) {
-                // Case-insensitive match
                 bool found = false;
                 for (const auto& [k, v] : key_to_colname) {
                     if (st::model::Datasheet::name_eq(k, item.key)) {
@@ -327,24 +453,29 @@ st::core::Result<std::vector<std::string>> AppService::save_columns(
             }
             if (target_name.empty()) {
                 target_name = unique_column_name(
-                    sheet, item.column.name.empty() ? item.key : item.column.name);
+                    cur_sheet, item.column.name.empty() ? item.key : item.column.name);
             }
         }
 
         st::model::Column col = item.column;
         col.name = target_name;
-        if (auto existing = sheet.column_index(col.name); existing.has_value()) {
-            sheet.columns[*existing] = std::move(col);
-        } else {
-            sheet.add_column(std::move(col));
-        }
+        to_save.push_back(std::move(col));
         saved_names.push_back(target_name);
     }
 
-    if (!saved_names.empty()) {
-        sheet.pad_columns_to_max_rows();
-        sheet.bump_revision();
-        session_.mark_sheet_changed(target);
+    if (!to_save.empty()) {
+        auto edit_res = apply_sheet_edit(target, "Save Results (" + output.procedure_id + ")",
+                                         [cols = std::move(to_save)](st::model::Datasheet& ds) mutable {
+                                             for (auto& col : cols) {
+                                                 if (auto existing = ds.column_index(col.name); existing.has_value()) {
+                                                     ds.columns[*existing] = std::move(col);
+                                                 } else {
+                                                     ds.add_column(std::move(col));
+                                                 }
+                                             }
+                                             ds.pad_columns_to_max_rows();
+                                         });
+        if (!edit_res) return edit_res.error();
     }
     return saved_names;
 }
@@ -369,6 +500,9 @@ st::core::Result<st::xmlscript::ScriptExecutionResult> AppService::run_xml_scrip
             if (ext == ".dat" || ext == ".gslib" || ext == ".geoeas") {
                 return st::io::read_geoeas(p);
             }
+            if (ext == ".gwcol") {
+                return st::gw_bridge::read_gwcol(p);
+            }
             return st::io::read_csv(p);
         }
         // Fallback: try built-in sample dataset by bare name
@@ -378,7 +512,13 @@ st::core::Result<st::xmlscript::ScriptExecutionResult> AppService::run_xml_scrip
                                     "Data source not found: " + source);
     };
 
-    return st::xmlscript::execute_xml_script(xml_text, session_, registry_, job, loader);
+    auto proc_runner = [this](std::string_view pid,
+                              const st::engine::ProcedureRequest& req,
+                              st::core::JobContext& j) {
+        return this->run_procedure(pid, req, j, true);
+    };
+
+    return st::xmlscript::execute_xml_script(xml_text, session_, registry_, job, loader, proc_runner);
 }
 
 std::string AppService::serialize_xml(bool include_globals, bool include_profile) const {
@@ -401,5 +541,48 @@ std::string AppService::export_session_html_string(
     const std::string& session_name) const {
     return st::io::export_session_html(outputs, session_name);
 }
+
+[[nodiscard]] bool looks_like_expression(std::string_view sv) noexcept {
+    constexpr std::string_view kOps = "()+-*/^&|=<>";
+    for (char ch : sv) {
+        if (kOps.find(ch) != std::string_view::npos) return true;
+    }
+    return false;
+}
+
+class SheetSnapshotCommand final : public st::core::ICommand {
+public:
+    SheetSnapshotCommand(st::model::Session& session,
+                         std::size_t sheet_index,
+                         std::string label,
+                         st::model::Datasheet before,
+                         st::model::Datasheet after)
+        : session_(session),
+          sheet_index_(sheet_index),
+          label_(std::move(label)),
+          before_(std::move(before)),
+          after_(std::move(after)) {}
+
+    [[nodiscard]] std::string label() const override { return label_; }
+
+    st::core::Result<void> execute() override {
+        session_.databook.sheet(sheet_index_) = after_;
+        session_.mark_sheet_changed(sheet_index_);
+        return {};
+    }
+
+    st::core::Result<void> undo() override {
+        session_.databook.sheet(sheet_index_) = before_;
+        session_.mark_sheet_changed(sheet_index_);
+        return {};
+    }
+
+private:
+    st::model::Session& session_;
+    std::size_t sheet_index_;
+    std::string label_;
+    st::model::Datasheet before_;
+    st::model::Datasheet after_;
+};
 
 }  // namespace st::app
