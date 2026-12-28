@@ -1,0 +1,16 @@
+st_add_library(proc_plots_snapstats
+    SOURCES
+        src/plots_helpers.cpp
+        src/plots_basic.cpp
+        src/plots_multiv.cpp
+        src/snapstats.cpp
+        src/statlets_tools.cpp
+        src/register.cpp
+    HEADERS
+        include/st/proc/plots_snapstats.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)

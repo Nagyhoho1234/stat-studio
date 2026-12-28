@@ -1,0 +1,15 @@
+st_add_library(proc_relate
+    SOURCES
+        src/relate_register.cpp
+        src/relate_regression.cpp
+        src/relate_glm.cpp
+        src/relate_multivar.cpp
+        src/relate_ml_text.cpp
+    HEADERS
+        include/st/proc/relate.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)

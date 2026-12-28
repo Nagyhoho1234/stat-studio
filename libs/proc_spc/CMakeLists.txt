@@ -1,0 +1,18 @@
+st_add_library(proc_spc
+    SOURCES
+        src/spc_common.cpp
+        src/spc_charts_vars.cpp
+        src/spc_charts_attr.cpp
+        src/spc_charts_adv.cpp
+        src/spc_capability.cpp
+        src/spc_gage.cpp
+        src/spc_sampling_qm.cpp
+        src/spc_register.cpp
+    HEADERS
+        include/st/proc/spc.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)

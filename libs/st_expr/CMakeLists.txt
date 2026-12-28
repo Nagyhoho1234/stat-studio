@@ -1,0 +1,10 @@
+st_add_library(st_expr
+    SOURCES
+        src/evaluator.cpp
+    HEADERS
+        include/st/expr/evaluator.hpp
+    DEPS
+        st_core
+        st_model
+        st_math
+)

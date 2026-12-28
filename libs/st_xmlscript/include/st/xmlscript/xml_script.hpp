@@ -1,0 +1,49 @@
+#pragma once
+// =============================================================================
+//  st/xmlscript/xml_script.hpp — STATGRAPHICS-compatible XML scripting engine
+// =============================================================================
+
+#include "st/core/job.hpp"
+#include "st/core/types.hpp"
+#include "st/engine/output.hpp"
+#include "st/engine/registry.hpp"
+#include "st/model/datasheet.hpp"
+#include "st/model/session.hpp"
+
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace st::xmlscript {
+
+struct ScriptExecutionResult {
+    std::vector<st::engine::ProcedureOutput> outputs;
+    std::vector<std::string> log;
+    int procedures_run{0};
+    int errors{0};
+};
+
+// Optional callback for loading external data sources referenced by <data Source="..."/>.
+// Keeps st_xmlscript decoupled from st_io.
+using DataLoaderCallback =
+    std::function<st::core::Result<st::model::Datasheet>(const std::string& source)>;
+
+// Parse and execute a STATGRAPHICS-compatible XML script against the given session
+// and procedure registry. Updates session globals, graphics profile, loaded sheets,
+// saved result columns, run log, and analysis instances.
+st::core::Result<ScriptExecutionResult> execute_xml_script(
+    std::string_view xml_text,
+    st::model::Session& session,
+    const st::engine::ProcedureRegistry& registry,
+    st::core::JobContext& job,
+    DataLoaderCallback data_loader = {});
+
+// Serialize a Session's globals, graphics profile, data sources, and analyses
+// into STATGRAPHICS-compatible XML script text.
+[[nodiscard]] std::string serialize_session_to_xml(
+    const st::model::Session& session,
+    bool include_globals = true,
+    bool include_profile = true);
+
+}  // namespace st::xmlscript

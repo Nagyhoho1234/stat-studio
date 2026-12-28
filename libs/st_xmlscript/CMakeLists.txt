@@ -1,0 +1,11 @@
+st_add_library(st_xmlscript
+    SOURCES
+        src/xml_script.cpp
+    HEADERS
+        include/st/xmlscript/xml_script.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        tinyxml2::tinyxml2
+)

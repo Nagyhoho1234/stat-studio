@@ -1,0 +1,15 @@
+st_add_library(proc_forecast_life
+    SOURCES
+        src/forecast_life_ts.cpp
+        src/forecast_life_life.cpp
+        src/forecast_life_rel.cpp
+        src/forecast_life_sim.cpp
+        src/forecast_life_register.cpp
+    HEADERS
+        include/st/proc/forecast_life.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)

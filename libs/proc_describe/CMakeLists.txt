@@ -1,0 +1,15 @@
+st_add_library(proc_describe
+    SOURCES
+        src/describe_helpers.cpp
+        src/proc_basic.cpp
+        src/proc_dist.cpp
+        src/proc_calc.cpp
+        src/register.cpp
+    HEADERS
+        include/st/proc/describe.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)

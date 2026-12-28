@@ -1,0 +1,16 @@
+st_add_library(proc_compare
+    SOURCES
+        src/compare_samples.cpp
+        src/compare_anova.cpp
+        src/compare_hyptest.cpp
+        src/compare_equiv.cpp
+        src/compare_misc.cpp
+        src/compare_register.cpp
+    HEADERS
+        include/st/proc/compare.hpp
+    DEPS
+        st_core
+        st_model
+        st_engine
+        st_math
+)
