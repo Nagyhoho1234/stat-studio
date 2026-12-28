@@ -12,6 +12,7 @@ StatStudio intentionally mirrors `geostat-workbench`'s engineering contracts so 
 | PDB & Link Pool | `/Z7` embedded PDB, Ninja link pool = 8, `/W4 /WX` | Identical (`cmake/st_helpers.cmake`) | Drop-in |
 | Core Contracts | `gs::core::Result<T>`, `Error`, `ErrorCode`, `JobContext`, `ICommand`, `kNoDataValue` | `st::core::Result<T>`, `Error`, `ErrorCode`, `JobContext`, `ICommand`, `kNoDataValue` | Type aliases / thin adapter |
 | Data Model | `gw::Dataset` (`Column`, `ColumnRole`, `WeightSet`, `TransformTable`) | `st::model::Datasheet` / `DataBook` (26 sheets A–Z, `Column`, `ColumnRole`, `WeightSet`, `TransformTable`) | Direct 1:1 field mapping |
+| Binary / Project Bridge | `.gwcol` & `.gwproj` v1 (`docs/gwproj-v1.md`) | `st_gw_bridge` (`read_gwcol`, `write_gwcol`, `import_gwproj_datasets`, `export_datasheet_to_gwproj`, `inspect_gwproj`) | Byte-exact round-trip |
 | Undo / Staleness | `gw::Project` with `ICommand`, revision tracking, `RunRecord` | `st::model::Session` (StatFolio) with `ICommand`, revision tracking, `RunRecord` | Unified project workspace |
 | UI Stack | Qt 6 Core/Gui/Widgets/Charts/Test | Qt 6 Core/Gui/Widgets/Charts/Svg/PrintSupport/OpenGL/Test | Unified ribbon / MDI dock shell |
 
@@ -26,21 +27,22 @@ st_engine     (Contract C3 — IProcedure, Schema, TableOutput, PlotSpec, Proced
    ▲
 st_math       (Shared Math — Distributions, Linear Algebra, Optimizers, Nonparametrics, FFT, KDE, RNG)
    ▲
-   ├── st_expr              (Wave 1A — Expression lexer/parser/AST/evaluator & Select filters)
+   ├── st_expr              (Wave 1A — Expression lexer/parser/AST/evaluator & Select filters, AND/OR + &/|)
    ├── st_io                (Wave 1B — CSV/TSV, GeoEAS .dat, JSON, .stproj, HTML StatPublish, sample datasets)
-   ├── st_xmlscript         (Wave 1C — XML Scripting Language .sgs parser, executor & serializer)
+   ├── st_xmlscript         (Wave 1C — XML Scripting Language .sgs parser, executor & serializer, ProcedureRunnerCallback)
+   ├── st_gw_bridge         (Wave 4B — Byte-exact .gwcol / .gwproj v1 GeostatWorkbench fusion bridge)
    │
    ├── proc_describe        (Wave 2A — Descriptive, Categorical, Distributions, Tolerance, Power/Box-Cox)
    ├── proc_compare         (Wave 2B — Hypothesis Tests, 2/Paired/Multi Sample, ANOVA, GLM, Equivalence, Sample Size)
-   ├── proc_relate          (Wave 2C — Regression, GLM/Count, Multivariate, ML/CART/Forest/SVM/NN/TextMining)
+   ├── proc_relate          (Wave 2C/4A — Regression, GLM/NB2 ZINB, Multivariate, ML/CART/Forest/SVM/NN/TextMining)
    ├── proc_spc             (Wave 2D — Control Charts, Capability, Gage R&R, Acceptance Sampling, Six Sigma/QFD)
    ├── proc_forecast_life   (Wave 3A — Time Series, ARIMA, Survival/Weibull/Cox/Reliability, Monte Carlo, Kriging)
    ├── proc_doe             (Wave 3B — DOE Create/Wizard, Augment, Optimize, Analyze, Multi-Response Desirability)
-   └── proc_plots_snapstats (Wave 3C — 45+ Plot procs, 9 SnapStats, Statlets, Data Viewer, Python/R bridges)
+   └── proc_plots_snapstats (Wave 3C — 45+ Plot procs, SnapStats, Statlets, Data Viewer, Python/R bridges)
           ▲
-st_app        (Wave 3D — auto-registers all present proc_* libs via ST_HAS_PROC_* macros + SessionService)
+st_app        (Wave 3D/4 — auto-registers all present proc_* libs via ST_HAS_PROC_* macros + AppService)
    ▲
-   ├── apps/statcli         (CLI: list, describe, run, script, export-html, self-test)
+   ├── apps/statcli         (CLI: list, describe, run, script, import-gwproj, self-test)
    └── st_ui + apps/stat_studio (Qt 6 Desktop App: MainWindow, DataBook, AnalysisWindow, StatReporter, StatGallery, Dashboard, StatWizard)
 ```
 
@@ -49,3 +51,15 @@ st_app        (Wave 3D — auto-registers all present proc_* libs via ST_HAS_PRO
 2. Root `CMakeLists.txt`, `libs/CMakeLists.txt`, and `tests/CMakeLists.txt` pre-register every library via `st_add_optional_subdirectory`. Parallel workers **never** edit shared CMake files.
 3. No `proc_*` library may depend on another `proc_*` library. Shared statistical routines live in `st_math`.
 4. Every procedure exposes `ProcedureMetadata`, `InputFieldSpec[]`, `OptionSpec[]`, `OutputPaneSpec[]`, and `SaveItemSpec[]` declaratively so CLI, XML Scripting, HTML StatPublish, StatWizard, and Qt 6 UI dialogs work automatically for every new procedure.
+
+## 3. End-to-End Wiring Guarantees
+- **On-the-fly expression inputs:** `AppService::run_procedure` detects expression tokens (e.g. `LOG(Temperature)`) in single or list inputs, evaluates them via `st_expr` into a temporary working `DataBook`, and runs the procedure seamlessly without mutating the user's sheet.
+- **Unified boolean syntax:** `st_expr` accepts both `&`/`|` and case-insensitive `AND`/`OR` keywords across expressions and `Select` row filters.
+- **Consistent XML script execution:** `st_xmlscript::execute_xml_script` accepts a `ProcedureRunnerCallback`; `AppService::run_xml_script` delegates to `AppService::run_procedure` and loads `.csv`, `.dat`/GeoEAS, `.gwcol`, and `sample:*` sources.
+- **Undo / Redo:** `AppService::apply_sheet_edit` wraps mutations in `SheetSnapshotCommand` (`st::core::ICommand`); `add_computed_column`, `save_columns`, and `DataBookWidget` cell edits / column additions / sorts are all undoable and redoable via `Session`.
+- **Full menu & session persistence:** `MainWindow` dynamically populates all 261 procedures (including `Tools` and `Interfaces`), opens `ProcedureOptionsDialog` directly for zero-input parameter procedures, records executed analyses and Reporter/Gallery/Dashboard entries into `Session`, and restores them on `.stproj` reload.
+
+## 4. Verification & Portable Packaging
+- **Unit & UI tests:** `127` CTest tests (`126` passing, `1` optional external `.gwproj` sample `SKIP`), including offscreen Qt 6 `st_ui_tests` and `st_gw_bridge_tests`.
+- **Numerical oracle:** `tools/oracle_verify.py` verifies all `261 / 261` procedures via CLI smoke/JSON/HTML export and `60 / 60` assertions against NumPy/SciPy/Statsmodels/scikit-learn (`docs/ORACLE_REPORT.md`).
+- **Portable install:** `cmake/st_install.cmake` + CPack `ZIP` bundle `StatStudio.exe`, `statcli.exe`, vcpkg DLLs, app-local MSVC runtime, Qt 6 runtime (`windeployqt`), `qoffscreen.dll`, and docs; `tools/package_smoke.ps1` (run via `tools/run_msvc.bat` so `dumpbin.exe` is on `PATH`) verifies standalone execution with a stripped `PATH`.
