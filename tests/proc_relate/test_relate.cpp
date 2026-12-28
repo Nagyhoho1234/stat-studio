@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -420,4 +421,70 @@ TEST_CASE("Smoke test remaining Relate procedures", "[proc_relate][smoke]") {
     check_run("SVM", {{"Y", "BIN"}, {"X", "X1, X2"}}, {{"kernel", "linear"}});
     check_run("SVM", {{"Y", "BIN"}, {"X", "X1, X2"}}, {{"kernel", "rbf"}});
     check_run("NNCLASS", {{"Y", "BIN"}, {"X", "X1, X2"}}, {{"epochs", 60}, {"hidden_units", 6}});
+}
+
+TEST_CASE("ZINB recovers overdispersion and zero-inflation rate on synthetic NB2 data", "[proc_relate][ZINB]") {
+    auto reg = make_registry();
+    DataBook db;
+
+    // Generate synthetic zero-inflated negative binomial data:
+    //   true structural zero probability pi = 0.35
+    //   count model: mu = exp(1.2 + 0.3 * x)
+    //   NB2 dispersion: alpha = 0.8 (size r = 1 / 0.8 = 1.25)
+    std::mt19937 rng(20261228);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::uniform_real_distribution<double> ux(-1.5, 1.5);
+    const double true_pi = 0.35;
+    const double true_alpha = 0.8;
+    const double r = 1.0 / true_alpha;
+
+    const size_t n = 400;
+    std::vector<double> x(n), y(n);
+    for (size_t i = 0; i < n; ++i) {
+        x[i] = ux(rng);
+        if (u01(rng) < true_pi) {
+            y[i] = 0.0;
+        } else {
+            const double mu = std::exp(1.2 + 0.3 * x[i]);
+            // Gamma-Poisson mixture gives exact NB2(mu, alpha) with Var = mu + alpha * mu^2
+            std::gamma_distribution<double> gamma_dist(r, mu / r);
+            const double lambda = gamma_dist(rng);
+            std::poisson_distribution<int> pois_dist(lambda);
+            y[i] = static_cast<double>(pois_dist(rng));
+        }
+    }
+
+    auto& sh = db.active_sheet();
+    sh.add_column(Column::make_numeric("X", x));
+    sh.add_column(Column::make_numeric("Y", y));
+
+    JobContext job;
+    {
+        ProcedureRequest req;
+        req.inputs = {{"Y", "Y"}, {"X", "X"}};
+        req.options = {{"distribution", "NegativeBinomial"}};
+        auto res = reg.find("ZINB")->run(db, req, job);
+        REQUIRE(res.has_value());
+        CHECK(res->scalars.at("alpha") > 0.1);
+        CHECK(res->scalars.at("mean_zero_prob") == Approx(true_pi).margin(0.12));
+        CHECK(std::isfinite(res->scalars.at("log_likelihood")));
+        CHECK(std::isfinite(res->scalars.at("aic")));
+        CHECK(std::isfinite(res->scalars.at("bic")));
+        CHECK(std::isfinite(res->scalars.at("zero_fraction")));
+        REQUIRE(res->find_table("count_model") != nullptr);
+        REQUIRE(res->find_table("zero_model") != nullptr);
+        REQUIRE(res->find_table("summary") != nullptr);
+    }
+    {
+        ProcedureRequest req;
+        req.inputs = {{"Y", "Y"}, {"X", "X"}};
+        req.options = {{"distribution", "Poisson"}};
+        auto res = reg.find("ZINB")->run(db, req, job);
+        REQUIRE(res.has_value());
+        CHECK(res->scalars.at("alpha") == Approx(0.0).margin(1e-12));
+        CHECK(std::isfinite(res->scalars.at("log_likelihood")));
+        CHECK(std::isfinite(res->scalars.at("aic")));
+        CHECK(std::isfinite(res->scalars.at("bic")));
+        CHECK(std::isfinite(res->scalars.at("mean_zero_prob")));
+    }
 }

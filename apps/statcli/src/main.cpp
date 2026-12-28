@@ -31,6 +31,7 @@ void print_usage() {
         << "  statcli run <ID> (--sample <name> | --data <path>) [--input k=v ...]\n"
         << "              [--opt k=v ...] [--select <expr>] [--save] [--json] [--html <out.html>]\n"
         << "  statcli script <file.sgs>\n"
+        << "  statcli import-gwproj <dir.gwproj>\n"
         << "  statcli self-test\n";
 }
 
@@ -323,6 +324,8 @@ void print_usage() {
         const std::string ext = to_lower_copy(p.extension().string());
         if (ext == ".dat" || ext == ".gslib" || ext == ".geoeas") {
             load_res = app.import_geoeas(p);
+        } else if (ext == ".gwcol") {
+            load_res = app.import_gwcol(p);
         } else {
             load_res = app.import_csv(p);
         }
@@ -543,6 +546,19 @@ int main(int argc, char** argv) {
     if (cmd == "describe")  return cmd_describe(app, args);
     if (cmd == "run")       return cmd_run(app, args);
     if (cmd == "script")    return cmd_script(app, args);
+    if (cmd == "import-gwproj") {
+        if (args.empty()) {
+            std::cerr << "Error: import-gwproj requires a .gwproj directory path\n";
+            return 1;
+        }
+        auto res = app.import_gwproj(args[0]);
+        if (!res) {
+            std::cerr << "Failed to import .gwproj: " << res.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Imported " << *res << " dataset(s) from " << args[0] << "\n";
+        return 0;
+    }
     if (cmd == "self-test") return cmd_self_test(app);
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         print_usage();

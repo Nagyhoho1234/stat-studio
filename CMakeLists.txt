@@ -42,3 +42,8 @@ endif()
 if(BUILD_TESTING)
     st_apply_test_runtime_env()
 endif()
+
+# ---- install rules and CPack packaging --------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/st_install.cmake")
+    include(st_install)
+endif()

@@ -65,6 +65,18 @@ public:
         std::string_view title = {},
         std::optional<std::size_t> sheet_index = std::nullopt) const;
 
+    // Geostatistics Workbench fusion bridge (.gwcol / .gwproj v1)
+    st::core::Result<void> import_gwcol(const std::filesystem::path& path,
+                                        std::optional<std::size_t> sheet_index = std::nullopt);
+    [[nodiscard]] st::core::Result<void> export_gwcol(
+        const std::filesystem::path& path,
+        std::optional<std::size_t> sheet_index = std::nullopt) const;
+    st::core::Result<std::size_t> import_gwproj(const std::filesystem::path& gwproj_dir);
+    [[nodiscard]] st::core::Result<void> export_gwproj(
+        const std::filesystem::path& gwproj_dir,
+        const std::string& project_name = {},
+        std::optional<std::size_t> sheet_index = std::nullopt) const;
+
     // Session project persistence (.stproj JSON)
     st::core::Result<void> open_project(const std::filesystem::path& path);
     [[nodiscard]] st::core::Result<void> save_project(const std::filesystem::path& path) const;

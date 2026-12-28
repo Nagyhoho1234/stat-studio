@@ -30,6 +30,9 @@ private slots:
     void onExportCsv();
     void onImportGeoEas();
     void onExportGeoEas();
+    void onImportGwproj();
+    void onImportGwcol();
+    void onExportGwcol();
     void onLoadSample(const QString& name);
     void onStatWizard();
     void onXmlScript();

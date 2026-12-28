@@ -1,0 +1,10 @@
+st_add_library(st_gw_bridge
+    SOURCES
+        src/gw_bridge.cpp
+    HEADERS
+        include/st/gw_bridge/gw_bridge.hpp
+    DEPS
+        st_core
+        st_model
+        nlohmann_json::nlohmann_json
+)

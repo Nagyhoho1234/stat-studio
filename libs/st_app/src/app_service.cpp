@@ -1,5 +1,6 @@
 #include "st/app/app_service.hpp"
 
+#include "st/gw_bridge/gw_bridge.hpp"
 #include "st/io/html_publish.hpp"
 #include "st/io/tabular_io.hpp"
 
@@ -172,6 +173,45 @@ st::core::Result<void> AppService::export_geoeas(const std::filesystem::path& pa
                                                  std::optional<std::size_t> sheet_index) const {
     const std::size_t target = resolve_sheet_index(sheet_index);
     return st::io::write_geoeas(session_.databook.sheet(target), path, title);
+}
+
+st::core::Result<void> AppService::import_gwcol(const std::filesystem::path& path,
+                                                std::optional<std::size_t> sheet_index) {
+    auto res = st::gw_bridge::read_gwcol(path);
+    if (!res) return res.error();
+    return assign_sheet(std::move(*res), sheet_index);
+}
+
+st::core::Result<void> AppService::export_gwcol(const std::filesystem::path& path,
+                                                std::optional<std::size_t> sheet_index) const {
+    const std::size_t target = resolve_sheet_index(sheet_index);
+    return st::gw_bridge::write_gwcol(session_.databook.sheet(target), path);
+}
+
+st::core::Result<std::size_t> AppService::import_gwproj(const std::filesystem::path& gwproj_dir) {
+    auto res = st::gw_bridge::import_gwproj_datasets(gwproj_dir);
+    if (!res) return res.error();
+    std::size_t loaded = 0;
+    const std::size_t base = session_.databook.active_sheet_index();
+    for (auto& ds : *res) {
+        if (base + loaded >= st::model::DataBook::kMaxSheets) break;
+        auto ares = assign_sheet(std::move(ds), base + loaded);
+        if (!ares) return ares.error();
+        ++loaded;
+    }
+    if (loaded > 0) {
+        session_.databook.set_active_sheet(base);
+    }
+    return loaded;
+}
+
+st::core::Result<void> AppService::export_gwproj(const std::filesystem::path& gwproj_dir,
+                                                 const std::string& project_name,
+                                                 std::optional<std::size_t> sheet_index) const {
+    const std::size_t target = resolve_sheet_index(sheet_index);
+    return st::gw_bridge::export_datasheet_to_gwproj(
+        session_.databook.sheet(target), gwproj_dir,
+        project_name.empty() ? session_.name : project_name);
 }
 
 st::core::Result<void> AppService::open_project(const std::filesystem::path& path) {

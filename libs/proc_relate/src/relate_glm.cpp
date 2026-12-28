@@ -911,19 +911,25 @@ public:
 };
 
 // =============================================================================
-// 18. ZINB — Zero-Inflated Count Regression (EM: Logit + Poisson/NB)
+// 18. ZINB — Zero-Inflated Count Regression (EM: Logit + Negative Binomial / Poisson)
 // =============================================================================
 class ZinbProcedure final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("ZINB", "Zero-Inflated Count Regression", "Relate/Count Models/Zero-Inflated Regression",
-                         "Fits zero-inflated Poisson / Negative Binomial regression using the EM algorithm with logit zero-inflation component.",
-                         {"ZINB", "ZIP", "zero-inflated", "EM", "counts"});
+                         "Fits zero-inflated Negative Binomial (ZINB) or Poisson (ZIP) regression using the EM algorithm with logit zero-inflation component.",
+                         {"ZINB", "ZIP", "zero-inflated", "EM", "counts", "overdispersion"});
     }
     std::vector<InputFieldSpec> inputs() const override {
         return {
             {"Y", "Count Response (Y)", InputKind::NumericColumn, true, "Zero-inflated counts", ""},
             {"X", "Predictors (X)", InputKind::NumericColumnList, true, "Numeric predictors", ""}
+        };
+    }
+    std::vector<OptionSpec> options() const override {
+        return {
+            {"distribution", "Count Distribution", OptionKind::Enum, "NegativeBinomial", 0.0, 0.0, false,
+             {"NegativeBinomial", "Poisson"}, "Count component distribution (NB2 or Poisson)"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
@@ -946,6 +952,10 @@ public:
         const Eigen::Index p = Xi.cols();
         const Eigen::VectorXd y = xy.y.cwiseMax(0.0);
 
+        const std::string dist_opt = req.option_str("distribution", "NegativeBinomial");
+        const std::string dist_low = to_lower_str(dist_opt);
+        const bool is_poisson = (dist_low == "poisson" || dist_low == "zip");
+
         int n_zero = 0;
         for (Eigen::Index i = 0; i < n; ++i) {
             if (y(i) <= 0.5) n_zero++;
@@ -956,73 +966,304 @@ public:
         PoissonFit pois = fit_poisson_irls(Xi, y, Eigen::VectorXd::Zero(n));
         Eigen::VectorXd beta = pois.beta;
         Eigen::VectorXd gamma = Eigen::VectorXd::Zero(p);
-        gamma(0) = std::log(std::clamp(zfrac * 0.5, 0.02, 0.95) / (1.0 - std::clamp(zfrac * 0.5, 0.02, 0.95)));
+        const double init_pi = std::clamp(zfrac * 0.5, 0.02, 0.95);
+        gamma(0) = std::log(init_pi / (1.0 - init_pi));
 
-        // EM algorithm (ZIP / ZINB-like with moment dispersion)
-        Eigen::VectorXd z_prob(n);
-        double ll = -1e300;
-        for (int em = 0; em < 40; ++em) {
-            // E-step
-            Eigen::VectorXd eta_c = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).matrix();
-            Eigen::VectorXd mu = eta_c.array().exp().matrix();
-            Eigen::VectorXd eta_z = (Xi * gamma).cwiseMax(-20.0).cwiseMin(20.0).matrix();
-            double new_ll = 0.0;
+        auto nb_log_pmf = [](double yi, double mui, double a) -> double {
+            const double alpha_c = std::max(a, 1e-10);
+            const double r = 1.0 / alpha_c;
+            const double mu_c = std::max(mui, 1e-12);
+            const double log1p_am = std::log1p(alpha_c * mu_c);
+            if (yi <= 0.5) {
+                return -r * log1p_am;
+            }
+            return lgamma_safe(yi + r) - lgamma_safe(r) - lgamma_safe(yi + 1.0) -
+                   r * log1p_am + yi * (safe_log(alpha_c * mu_c) - log1p_am);
+        };
+
+        auto weighted_nb_ll = [&](const Eigen::VectorXd& mu, const Eigen::VectorXd& wt, double a) -> double {
+            double total = 0.0;
             for (Eigen::Index i = 0; i < n; ++i) {
-                const double pi_i = std::clamp(sigmoid(eta_z(i)), 1e-9, 1.0 - 1e-9);
-                if (y(i) <= 0.5) {
-                    const double p0 = std::exp(-mu(i));
-                    const double denom = pi_i + (1.0 - pi_i) * p0;
-                    z_prob(i) = pi_i / std::max(denom, 1e-12);
-                    new_ll += safe_log(denom);
-                } else {
-                    z_prob(i) = 0.0;
-                    new_ll += safe_log(1.0 - pi_i) + y(i) * safe_log(mu(i)) - mu(i) - lgamma_safe(y(i) + 1.0);
+                if (wt(i) > 1e-12) {
+                    total += wt(i) * nb_log_pmf(y(i), mu(i), a);
                 }
             }
-            if (std::abs(new_ll - ll) < 1e-5) { ll = new_ll; break; }
-            ll = new_ll;
+            return total;
+        };
 
-            // M-step for beta (weighted Poisson)
-            for (int it = 0; it < 5; ++it) {
-                Eigen::VectorXd mui = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
-                Eigen::VectorXd w = ((1.0 - z_prob.array()) * mui.array()).matrix();
-                Eigen::VectorXd g = Xi.transpose() * ((1.0 - z_prob.array()) * (y - mui).array()).matrix();
-                Eigen::MatrixXd H = Xi.transpose() * (w.asDiagonal() * Xi);
-                H.diagonal().array() += 1e-6;
-                Eigen::VectorXd step = H.ldlt().solve(g);
-                if (step.allFinite()) beta += step;
+        auto logit_ll = [&](const Eigen::VectorXd& g_vec, const Eigen::VectorXd& z_tgt) -> double {
+            double total = 0.0;
+            for (Eigen::Index i = 0; i < n; ++i) {
+                const double pi_i = std::clamp(sigmoid(Xi.row(i).dot(g_vec)), 1e-12, 1.0 - 1e-12);
+                total += z_tgt(i) * safe_log(pi_i) + (1.0 - z_tgt(i)) * safe_log(1.0 - pi_i);
             }
-            // M-step for gamma (soft-label logistic)
-            for (int it = 0; it < 5; ++it) {
+            return total;
+        };
+
+        auto fit_weighted_logistic_step = [&](const Eigen::VectorXd& z_tgt, int max_inner) {
+            for (int it = 0; it < max_inner; ++it) {
                 Eigen::VectorXd pzi(n), wi(n);
                 for (Eigen::Index i = 0; i < n; ++i) {
                     pzi(i) = std::clamp(sigmoid(Xi.row(i).dot(gamma)), 1e-9, 1.0 - 1e-9);
                     wi(i) = pzi(i) * (1.0 - pzi(i));
                 }
-                Eigen::VectorXd g = Xi.transpose() * (z_prob - pzi);
+                Eigen::VectorXd g = Xi.transpose() * (z_tgt - pzi) - 1e-4 * gamma;
                 Eigen::MatrixXd H = Xi.transpose() * (wi.asDiagonal() * Xi);
                 H.diagonal().array() += 1e-4;
                 Eigen::VectorXd step = H.ldlt().solve(g);
-                if (step.allFinite()) gamma += step;
+                if (!step.allFinite()) break;
+                const double cur_ll = logit_ll(gamma, z_tgt) - 0.5e-4 * gamma.squaredNorm();
+                double scale = 1.0;
+                bool accepted = false;
+                for (int ls = 0; ls < 8; ++ls) {
+                    Eigen::VectorXd cand = gamma + scale * step;
+                    const double cand_ll = logit_ll(cand, z_tgt) - 0.5e-4 * cand.squaredNorm();
+                    if (std::isfinite(cand_ll) && cand_ll >= cur_ll - 1e-9) {
+                        gamma = cand;
+                        accepted = true;
+                        break;
+                    }
+                    scale *= 0.5;
+                }
+                if (!accepted || (scale * step).lpNorm<Eigen::Infinity>() < 1e-6) break;
+            }
+        };
+
+        Eigen::VectorXd z_prob = Eigen::VectorXd::Zero(n);
+        double alpha = 0.0;
+        double ll = -1e300;
+        double nb2_ll = std::numeric_limits<double>::quiet_NaN();
+        double vuong_stat = std::numeric_limits<double>::quiet_NaN();
+        double vuong_p = std::numeric_limits<double>::quiet_NaN();
+        int em_iters = 0;
+        bool em_converged = false;
+
+        if (is_poisson) {
+            // EM algorithm for Zero-Inflated Poisson (ZIP)
+            for (int em = 0; em < 60; ++em) {
+                em_iters = em + 1;
+                Eigen::VectorXd eta_c = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+                Eigen::VectorXd mu = eta_c.array().exp().matrix();
+                Eigen::VectorXd eta_z = (Xi * gamma).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+                double new_ll = 0.0;
+                for (Eigen::Index i = 0; i < n; ++i) {
+                    const double pi_i = std::clamp(sigmoid(eta_z(i)), 1e-9, 1.0 - 1e-9);
+                    if (y(i) <= 0.5) {
+                        const double p0 = std::exp(-mu(i));
+                        const double denom = pi_i + (1.0 - pi_i) * p0;
+                        z_prob(i) = pi_i / std::max(denom, 1e-12);
+                        new_ll += safe_log(denom);
+                    } else {
+                        z_prob(i) = 0.0;
+                        new_ll += safe_log(1.0 - pi_i) + y(i) * safe_log(mu(i)) - mu(i) - lgamma_safe(y(i) + 1.0);
+                    }
+                }
+                if (em > 0 && std::abs(new_ll - ll) < 1e-6) {
+                    ll = new_ll;
+                    em_converged = true;
+                    break;
+                }
+                ll = new_ll;
+
+                // M-step for beta (weighted Poisson)
+                for (int it = 0; it < 5; ++it) {
+                    Eigen::VectorXd mui = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                    Eigen::VectorXd w = ((1.0 - z_prob.array()) * mui.array()).matrix();
+                    Eigen::VectorXd g = Xi.transpose() * ((1.0 - z_prob.array()) * (y - mui).array()).matrix();
+                    Eigen::MatrixXd H = Xi.transpose() * (w.asDiagonal() * Xi);
+                    H.diagonal().array() += 1e-6;
+                    Eigen::VectorXd step = H.ldlt().solve(g);
+                    if (step.allFinite()) beta += step;
+                }
+                // M-step for gamma (soft-label logistic)
+                fit_weighted_logistic_step(z_prob, 5);
+            }
+        } else {
+            // EM algorithm for true Zero-Inflated Negative Binomial (ZINB)
+            alpha = std::clamp((pois.dispersion - 1.0) / std::max(y.mean(), 0.5), 0.1, 5.0);
+
+            for (int em = 0; em < 100; ++em) {
+                em_iters = em + 1;
+                // E-step
+                Eigen::VectorXd eta_c = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+                Eigen::VectorXd mu = eta_c.array().exp().matrix();
+                Eigen::VectorXd eta_z = (Xi * gamma).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+                double new_ll = 0.0;
+                for (Eigen::Index i = 0; i < n; ++i) {
+                    const double pi_i = std::clamp(sigmoid(eta_z(i)), 1e-9, 1.0 - 1e-9);
+                    if (y(i) <= 0.5) {
+                        const double p0 = std::exp(-(1.0 / alpha) * std::log1p(alpha * mu(i)));
+                        const double denom = pi_i + (1.0 - pi_i) * p0;
+                        z_prob(i) = pi_i / std::max(denom, 1e-12);
+                        new_ll += safe_log(denom);
+                    } else {
+                        z_prob(i) = 0.0;
+                        new_ll += safe_log(1.0 - pi_i) + nb_log_pmf(y(i), mu(i), alpha);
+                    }
+                }
+                if (em > 1 && std::abs(new_ll - ll) < 1e-6 * (1.0 + std::abs(ll))) {
+                    ll = new_ll;
+                    em_converged = true;
+                    break;
+                }
+                ll = new_ll;
+
+                // M-step 1: Weighted NB2 log-link IRLS for count model beta with weights w_i = 1 - z_i
+                const Eigen::VectorXd cw = (1.0 - z_prob.array()).max(0.0).matrix();
+                for (int it = 0; it < 10; ++it) {
+                    Eigen::VectorXd cur_mu = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                    const double cur_ll = weighted_nb_ll(cur_mu, cw, alpha);
+                    Eigen::VectorXd irls_w(n);
+                    Eigen::VectorXd g_wt(n);
+                    for (Eigen::Index i = 0; i < n; ++i) {
+                        const double denom = 1.0 + alpha * cur_mu(i);
+                        irls_w(i) = cw(i) * cur_mu(i) / denom;
+                        g_wt(i) = cw(i) * (y(i) - cur_mu(i)) / denom;
+                    }
+                    Eigen::VectorXd grad = Xi.transpose() * g_wt;
+                    Eigen::MatrixXd H = Xi.transpose() * (irls_w.asDiagonal() * Xi);
+                    H.diagonal().array() += 1e-6;
+                    Eigen::VectorXd step = H.ldlt().solve(grad);
+                    if (!step.allFinite()) break;
+                    double scale = 1.0;
+                    bool accepted = false;
+                    for (int ls = 0; ls < 8; ++ls) {
+                        Eigen::VectorXd cand = beta + scale * step;
+                        Eigen::VectorXd cand_mu = (Xi * cand).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                        const double cand_ll = weighted_nb_ll(cand_mu, cw, alpha);
+                        if (std::isfinite(cand_ll) && cand_ll >= cur_ll - 1e-8) {
+                            beta = cand;
+                            accepted = true;
+                            break;
+                        }
+                        scale *= 0.5;
+                    }
+                    if (!accepted || (scale * step).lpNorm<Eigen::Infinity>() < 1e-6) break;
+                }
+
+                // M-step 2: Profile MLE update of dispersion alpha in log-space over [log(1e-4), log(20.0)]
+                Eigen::VectorXd mu_upd = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                auto neg_w_nb_ll_a = [&](double log_a) {
+                    return -weighted_nb_ll(mu_upd, cw, std::exp(log_a));
+                };
+                auto opt_a = minimize_1d(neg_w_nb_ll_a, std::log(1e-4), std::log(20.0), 1e-4, 60);
+                if (!opt_a.x.empty() && std::isfinite(opt_a.x[0])) {
+                    alpha = std::clamp(std::exp(opt_a.x[0]), 1e-4, 20.0);
+                }
+
+                // M-step 3: Weighted/soft-label logistic IRLS for zero-inflation probability pi_i = sigmoid(X * gamma)
+                fit_weighted_logistic_step(z_prob, 8);
+            }
+
+            // Fit plain NB2 for Vuong-style comparison vs ZINB
+            Eigen::VectorXd nb_beta = pois.beta;
+            double nb_alpha = std::max(0.05, (pois.dispersion - 1.0) / std::max(y.mean(), 0.5));
+            const Eigen::VectorXd ones = Eigen::VectorXd::Ones(n);
+            for (int outer = 0; outer < 15; ++outer) {
+                for (int it = 0; it < 12; ++it) {
+                    Eigen::VectorXd mui = (Xi * nb_beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                    Eigen::VectorXd w(n), g_wt(n);
+                    for (Eigen::Index i = 0; i < n; ++i) {
+                        const double denom = 1.0 + nb_alpha * mui(i);
+                        w(i) = mui(i) / denom;
+                        g_wt(i) = (y(i) - mui(i)) / denom;
+                    }
+                    Eigen::VectorXd grad = Xi.transpose() * g_wt;
+                    Eigen::MatrixXd H = Xi.transpose() * (w.asDiagonal() * Xi);
+                    H.diagonal().array() += 1e-8;
+                    Eigen::VectorXd step = H.ldlt().solve(grad);
+                    if (!step.allFinite()) break;
+                    nb_beta += step;
+                    if (step.lpNorm<Eigen::Infinity>() < 1e-6) break;
+                }
+                Eigen::VectorXd mui = (Xi * nb_beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+                auto neg_ll_nb = [&](double log_a) { return -weighted_nb_ll(mui, ones, std::exp(log_a)); };
+                auto opt_nb = minimize_1d(neg_ll_nb, std::log(1e-4), std::log(20.0), 1e-4, 50);
+                if (!opt_nb.x.empty() && std::isfinite(opt_nb.x[0])) {
+                    const double next_a = std::clamp(std::exp(opt_nb.x[0]), 1e-4, 20.0);
+                    if (std::abs(next_a - nb_alpha) < 1e-4) { nb_alpha = next_a; break; }
+                    nb_alpha = next_a;
+                }
+            }
+            Eigen::VectorXd nb_mu = (Xi * nb_beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+            Eigen::VectorXd zinb_mu = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+            Eigen::VectorXd zinb_eta_z = (Xi * gamma).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+            Eigen::VectorXd diff_ll(n);
+            nb2_ll = 0.0;
+            for (Eigen::Index i = 0; i < n; ++i) {
+                const double li_nb = nb_log_pmf(y(i), nb_mu(i), nb_alpha);
+                nb2_ll += li_nb;
+                const double pi_i = std::clamp(sigmoid(zinb_eta_z(i)), 1e-9, 1.0 - 1e-9);
+                double li_zinb = 0.0;
+                if (y(i) <= 0.5) {
+                    const double p0 = std::exp(-(1.0 / alpha) * std::log1p(alpha * zinb_mu(i)));
+                    li_zinb = safe_log(pi_i + (1.0 - pi_i) * p0);
+                } else {
+                    li_zinb = safe_log(1.0 - pi_i) + nb_log_pmf(y(i), zinb_mu(i), alpha);
+                }
+                diff_ll(i) = li_zinb - li_nb;
+            }
+            const double mean_d = diff_ll.mean();
+            double var_d = 0.0;
+            if (n > 1) {
+                var_d = (diff_ll.array() - mean_d).square().sum() / static_cast<double>(n - 1);
+            }
+            const double sd_d = std::sqrt(std::max(var_d, 0.0));
+            if (sd_d > 1e-12) {
+                vuong_stat = std::sqrt(static_cast<double>(n)) * mean_d / sd_d;
+                vuong_p = two_sided_z_p(vuong_stat);
             }
         }
 
+        // Compute mean predicted zero-inflation probability and approximate Wald SEs
+        Eigen::VectorXd final_mu = (Xi * beta).cwiseMax(-20.0).cwiseMin(20.0).array().exp().matrix();
+        Eigen::VectorXd final_eta_z = (Xi * gamma).cwiseMax(-20.0).cwiseMin(20.0).matrix();
+        Eigen::VectorXd final_pi(n);
+        Eigen::VectorXd wc(n), wz(n);
+        for (Eigen::Index i = 0; i < n; ++i) {
+            final_pi(i) = std::clamp(sigmoid(final_eta_z(i)), 1e-9, 1.0 - 1e-9);
+            const double denom = is_poisson ? 1.0 : (1.0 + alpha * final_mu(i));
+            wc(i) = std::max(0.0, 1.0 - z_prob(i)) * final_mu(i) / denom;
+            wz(i) = final_pi(i) * (1.0 - final_pi(i));
+        }
+        const double mean_zero_prob = final_pi.mean();
+
+        Eigen::MatrixXd Hc = Xi.transpose() * (wc.asDiagonal() * Xi);
+        Hc.diagonal().array() += 1e-8;
+        Eigen::VectorXd se_beta = pseudoinverse(Hc, 1e-12).diagonal().cwiseMax(0.0).cwiseSqrt();
+
+        Eigen::MatrixXd Hz = Xi.transpose() * (wz.asDiagonal() * Xi);
+        Hz.diagonal().array() += 1e-6;
+        Eigen::VectorXd se_gamma = pseudoinverse(Hz, 1e-12).diagonal().cwiseMax(0.0).cwiseSqrt();
+
+        const double k_params = static_cast<double>(is_poisson ? (2 * p) : (2 * p + 1));
+        const double aic = 2.0 * k_params - 2.0 * ll;
+        const double bic = k_params * safe_log(static_cast<double>(n)) - 2.0 * ll;
+
         TableOutput ct;
         ct.key = "count_model";
-        ct.title = "Count Model Component (Log Link)";
-        ct.headers = {"Parameter", "Estimate", "IRR"};
+        ct.title = is_poisson ? "Count Model Component — Poisson (Log Link)"
+                              : "Count Model Component — Negative Binomial (Log Link)";
+        ct.headers = {"Parameter", "Estimate", "Std. Error", "Wald z", "P-Value", "IRR"};
         for (Eigen::Index j = 0; j < p; ++j) {
+            const double zv = (se_beta(j) > 1e-15) ? beta(j) / se_beta(j) : 0.0;
             ct.rows.push_back({j == 0 ? std::string("CONSTANT") : xy.x_names[static_cast<size_t>(j - 1)],
-                               beta(j), std::exp(std::clamp(beta(j), -30.0, 30.0))});
+                               beta(j), se_beta(j), zv, two_sided_z_p(zv),
+                               std::exp(std::clamp(beta(j), -30.0, 30.0))});
+        }
+        if (!is_poisson) {
+            ct.rows.push_back({"Dispersion (alpha)", alpha, std::monostate{}, std::monostate{}, std::monostate{}, std::monostate{}});
         }
 
         TableOutput zt;
         zt.key = "zero_model";
         zt.title = "Zero-Inflation Component (Logit Link)";
-        zt.headers = {"Parameter", "Estimate", "Odds Ratio"};
+        zt.headers = {"Parameter", "Estimate", "Std. Error", "Wald z", "P-Value", "Odds Ratio"};
         for (Eigen::Index j = 0; j < p; ++j) {
+            const double zv = (se_gamma(j) > 1e-15) ? gamma(j) / se_gamma(j) : 0.0;
             zt.rows.push_back({j == 0 ? std::string("CONSTANT") : xy.x_names[static_cast<size_t>(j - 1)],
-                               gamma(j), std::exp(std::clamp(gamma(j), -30.0, 30.0))});
+                               gamma(j), se_gamma(j), zv, two_sided_z_p(zv),
+                               std::exp(std::clamp(gamma(j), -30.0, 30.0))});
         }
 
         TableOutput sm;
@@ -1030,24 +1271,48 @@ public:
         sm.title = "Zero-Inflated Model Summary";
         sm.headers = {"Statistic", "Value"};
         sm.rows = {
+            {"Distribution", is_poisson ? std::string("Poisson (ZIP)") : std::string("Negative Binomial (ZINB)")},
             {"Observations", static_cast<int64_t>(n)},
             {"Observed Zero Count", static_cast<int64_t>(n_zero)},
             {"Observed Zero Fraction (%)", 100.0 * zfrac},
-            {"Log-Likelihood (ZIP EM)", ll},
-            {"AIC", 2.0 * static_cast<double>(2 * p) - 2.0 * ll}
+            {"Mean Predicted Zero-Inflation Prob (%)", 100.0 * mean_zero_prob},
+            {"Parameters (k)", static_cast<int64_t>(k_params)},
+            {"EM Iterations", static_cast<int64_t>(em_iters)},
+            {"EM Converged", em_converged ? std::string("Yes") : std::string("No")},
+            {is_poisson ? "Log-Likelihood (ZIP EM)" : "Log-Likelihood (ZINB EM)", ll},
+            {"AIC", aic},
+            {"BIC", bic}
         };
+        if (!is_poisson) {
+            sm.rows.push_back({"Dispersion (alpha)", alpha});
+            if (std::isfinite(nb2_ll)) {
+                sm.rows.push_back({"Log-Likelihood (Plain NB2)", nb2_ll});
+            }
+            if (std::isfinite(vuong_stat)) {
+                sm.rows.push_back({"Vuong Z vs Plain NB2", vuong_stat});
+                sm.rows.push_back({"Vuong Two-Sided P-Value", vuong_p});
+            }
+        }
 
         ProcedureOutput out;
         out.procedure_id = "ZINB";
-        out.title = "Zero-Inflated Count Regression — " + xy.y_name;
+        out.title = (is_poisson ? "Zero-Inflated Poisson Regression — " : "Zero-Inflated Negative Binomial Regression — ") + xy.y_name;
+        out.scalars["alpha"] = alpha;
         out.scalars["log_likelihood"] = ll;
         out.scalars["zero_fraction"] = zfrac;
-        out.scalars["aic"] = 2.0 * static_cast<double>(2 * p) - 2.0 * ll;
+        out.scalars["mean_zero_prob"] = mean_zero_prob;
+        out.scalars["aic"] = aic;
+        out.scalars["bic"] = bic;
+        if (!is_poisson) {
+            if (std::isfinite(nb2_ll)) out.scalars["nb2_log_likelihood"] = nb2_ll;
+            if (std::isfinite(vuong_stat)) out.scalars["vuong_stat"] = vuong_stat;
+        }
         out.tables.push_back(std::move(ct));
         out.tables.push_back(std::move(zt));
         out.tables.push_back(std::move(sm));
         out.analysis_summary = out.title + ": LogLik = " + fmt_num(ll, 4) +
-                               ", Zero Fraction = " + fmt_num(100.0 * zfrac, 2) + "%";
+                               (is_poisson ? "" : ", alpha = " + fmt_num(alpha, 4)) +
+                               ", Mean Zero Prob = " + fmt_num(100.0 * mean_zero_prob, 2) + "%";
         job.report_progress(1.0, "Done");
         return out;
     }

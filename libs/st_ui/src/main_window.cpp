@@ -117,6 +117,10 @@ void MainWindow::buildMenus() {
     fileMenu->addAction(QStringLiteral("Import GeoEAS (.dat)..."), this, &MainWindow::onImportGeoEas);
     fileMenu->addAction(QStringLiteral("Export GeoEAS (.dat)..."), this, &MainWindow::onExportGeoEas);
     fileMenu->addSeparator();
+    fileMenu->addAction(QStringLiteral("Import GeostatWorkbench Project (.gwproj)..."), this, &MainWindow::onImportGwproj);
+    fileMenu->addAction(QStringLiteral("Import GeostatWorkbench Columns (.gwcol)..."), this, &MainWindow::onImportGwcol);
+    fileMenu->addAction(QStringLiteral("Export GeostatWorkbench Columns (.gwcol)..."), this, &MainWindow::onExportGwcol);
+    fileMenu->addSeparator();
     auto* samplesMenu = fileMenu->addMenu(QStringLiteral("Load Sample Dataset"));
     for (const auto& s : st::app::AppService::list_samples()) {
         const QString name = QString::fromStdString(s.name);
@@ -380,6 +384,51 @@ void MainWindow::onExportGeoEas() {
         QStringLiteral("GeoEAS Files (*.dat);;All Files (*.*)"));
     if (path.isEmpty()) return;
     auto res = app_.export_geoeas(path.toStdString());
+    if (!res) {
+        QMessageBox::warning(this, QStringLiteral("Export Error"),
+                             QString::fromStdString(res.error().message));
+    }
+}
+
+void MainWindow::onImportGwproj() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Import GeostatWorkbench Project (.gwproj)"));
+    if (dir.isEmpty()) return;
+    auto res = app_.import_gwproj(dir.toStdString());
+    if (!res) {
+        QMessageBox::warning(this, QStringLiteral("Import Error"),
+                             QString::fromStdString(res.error().message));
+        return;
+    }
+    databookWidget_->refreshAll();
+    workspace_->setCurrentWidget(databookWidget_);
+    statusBar()->showMessage(
+        QStringLiteral("Imported %1 dataset(s) from GeostatWorkbench project").arg(static_cast<int>(*res)),
+        5000);
+}
+
+void MainWindow::onImportGwcol() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Import GeostatWorkbench Columns (.gwcol)"), QString(),
+        QStringLiteral("GeostatWorkbench Columns (*.gwcol);;All Files (*.*)"));
+    if (path.isEmpty()) return;
+    const auto idx = app_.session().databook.active_sheet_index();
+    auto res = app_.import_gwcol(path.toStdString(), idx);
+    if (!res) {
+        QMessageBox::warning(this, QStringLiteral("Import Error"),
+                             QString::fromStdString(res.error().message));
+        return;
+    }
+    databookWidget_->refreshSheet(idx);
+    workspace_->setCurrentWidget(databookWidget_);
+}
+
+void MainWindow::onExportGwcol() {
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export GeostatWorkbench Columns (.gwcol)"), QString(),
+        QStringLiteral("GeostatWorkbench Columns (*.gwcol);;All Files (*.*)"));
+    if (path.isEmpty()) return;
+    auto res = app_.export_gwcol(path.toStdString());
     if (!res) {
         QMessageBox::warning(this, QStringLiteral("Export Error"),
                              QString::fromStdString(res.error().message));

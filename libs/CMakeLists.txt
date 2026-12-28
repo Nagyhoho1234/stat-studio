@@ -18,6 +18,7 @@ endif()
 st_add_optional_subdirectory(st_expr)
 st_add_optional_subdirectory(st_io)
 st_add_optional_subdirectory(st_xmlscript)
+st_add_optional_subdirectory(st_gw_bridge)
 
 # Wave 2: Procedure domain packs (Batch 1)
 st_add_optional_subdirectory(proc_describe)

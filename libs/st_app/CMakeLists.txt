@@ -15,6 +15,7 @@ st_add_library(st_app
         st_expr
         st_io
         st_xmlscript
+        st_gw_bridge
 )
 
 get_property(_st_proc_libs GLOBAL PROPERTY ST_PRESENT_PROC_LIBS)
