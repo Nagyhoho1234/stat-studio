@@ -111,3 +111,8 @@ Verified on the development machines (December 2026):
 - **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`25` files, `82.89 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
 
 See [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md) for changed results and known gaps, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md), and [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json) for full architectural, verification, and specification details.
+
+## License
+
+Copyright (C) 2026 the StatStudio authors. StatStudio is free software under the [GNU General Public License, version 3](LICENSE).
+It comes without any warranty. Libraries and map data keep their own licenses.

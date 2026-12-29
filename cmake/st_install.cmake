@@ -7,7 +7,7 @@
 #    bin/*.dll, bin/<qt plugin dirs>/          vcpkg runtime DLLs, Qt (windeployqt),
 #                                              MSVC runtime (app-local)
 #    bin/platforms/qoffscreen.dll              offscreen plugin (headless smoke tests)
-#    docs/README.md, ARCHITECTURE.md,          project documentation & spec catalog
+#    docs/README.md, LICENSE, ARCHITECTURE.md, project documentation & spec catalog
 #    docs/SPEC_CATALOG.json
 #
 #  macOS:  StatStudio.app (statcli in Contents/MacOS), docs/; a disk image. Signed ad hoc only.
@@ -194,6 +194,7 @@ endif()
 
 # ---- documentation & spec catalog -------------------------------------------
 set(_st_doc_files
+    "${CMAKE_SOURCE_DIR}/LICENSE"
     "${CMAKE_SOURCE_DIR}/README.md"
     "${CMAKE_SOURCE_DIR}/docs/ARCHITECTURE.md"
     "${CMAKE_SOURCE_DIR}/docs/SPEC_CATALOG.json"
