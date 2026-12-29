@@ -136,6 +136,9 @@ try {
         'bin\statcli.exe',
         'bin\StatStudio.exe',
         'bin\platforms\qoffscreen.dll',
+        'bin\msvcp140.dll',       # the self-tests would find the copy in System32
+        'bin\vcruntime140.dll',
+        'docs\LICENSE',
         'docs\SPEC_CATALOG.json'
     )
     $missing = @()

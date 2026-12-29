@@ -66,6 +66,11 @@ if(WIN32)
     # MSVC runtime, app-local, so the ZIP runs without the VC++ redistributable.
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION ${ST_INSTALL_BINDIR})
     set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_NO_WARNINGS ON)
+    if(NOT MSVC_REDIST_DIR AND DEFINED ENV{VCToolsRedistDir})  # set by vcvars; CMake does not always find the folder itself
+        file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" _st_redist)
+        string(REGEX REPLACE "/$" "" _st_redist "${_st_redist}")
+        set(MSVC_REDIST_DIR "${_st_redist}" CACHE PATH "Folder of the MSVC runtime to install" FORCE)
+    endif()
     include(InstallRequiredSystemLibraries)
 
     # Qt: run windeployqt when the GUI target (StatStudio) is built.
@@ -195,6 +200,7 @@ endif()
 # ---- documentation & spec catalog -------------------------------------------
 set(_st_doc_files
     "${CMAKE_SOURCE_DIR}/LICENSE"
+    "${CMAKE_SOURCE_DIR}/docs/THIRD_PARTY.txt"
     "${CMAKE_SOURCE_DIR}/README.md"
     "${CMAKE_SOURCE_DIR}/docs/ARCHITECTURE.md"
     "${CMAKE_SOURCE_DIR}/docs/SPEC_CATALOG.json"

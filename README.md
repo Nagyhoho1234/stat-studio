@@ -9,6 +9,11 @@ life data and plots. It can also run Python and R scripts on the data.
 The procedures follow the published documentation of Statgraphics (290 documents, not included here), listed in [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json).
 StatStudio is an independent project. It is not affiliated with or endorsed by Statgraphics Technologies, Inc.; Statgraphics is a trademark of its owner.
 
+## Download
+
+Packages for Windows, macOS (Apple silicon) and Linux are on the [releases page](https://github.com/Nagyhoho1234/stat-studio/releases/latest).
+The requirements and the first start are described under [Verification & Portable Packaging](#verification--portable-packaging).
+
 ## Architecture & Parallel-Optimized Layout
 
 Every library owns exclusively its own `libs/<name>/` and `tests/<name>/` directory. Root `CMakeLists.txt`, `libs/CMakeLists.txt`, and `tests/CMakeLists.txt` pre-register every optional subdirectory via `st_add_optional_subdirectory`, and `st_app` auto-links and auto-registers every present `proc_*` domain library using `ST_HAS_<UPPER_LIB>` compile definitions.
@@ -108,11 +113,15 @@ Verified on the development machines (December 2026):
 - **CLI / GUI self-tests**: `statcli.exe self-test` (`10 passed, 0 failed`, including `DOEFIT`); `StatStudio.exe --self-test` (`5 passed, 0 failed`).
 - **Exhaustive smoke & oracle** ([docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md)): `261 / 261` procedures smoke-verified + `60 / 60` SciPy/Statsmodels/NumPy/scikit-learn checks passing (`0 FAIL`, `0 SKIP`).
 - **Spec coverage**: `290 / 290` specs indexed, `261` registered procedures, `0` missing.
-- **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`25` files, `82.89 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
+- **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`35` files, `84.48 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
 
 See [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md) for changed results and known gaps, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md), and [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json) for full architectural, verification, and specification details.
 
 ## License
 
-Copyright (C) 2026 the StatStudio authors. StatStudio is free software under the [GNU General Public License, version 3](LICENSE).
-It comes without any warranty. Libraries and map data keep their own licenses.
+Copyright (C) 2026 Fehér Zsolt Zoltán
+
+StatStudio is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published
+by the Free Software Foundation, either version 3 of the License, or (at your option) any later version (`GPL-3.0-or-later`).
+It is distributed in the hope that it will be useful, but without any warranty; without even the implied warranty of merchantability or fitness
+for a particular purpose. The libraries in the packages keep their own licenses, see [docs/THIRD_PARTY.txt](docs/THIRD_PARTY.txt).

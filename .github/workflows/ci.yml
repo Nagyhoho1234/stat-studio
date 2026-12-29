@@ -100,7 +100,7 @@ jobs:
             os: ubuntu-24.04
             qt_arch: linux_gcc_64
             conda: >-
-              tinyxml2=11 gxx_linux-64=16 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
+              tinyxml2=11 gxx_linux-64=16 sysroot_linux-64=2.28 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
               xcb-util-keysyms xcb-util-renderutil xcb-util-wm
             # With -O3, GCC reports uninitialized variables inside Boost.Math that are none.
             configure: -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
@@ -169,6 +169,8 @@ jobs:
       - name: Compare with SciPy and Statsmodels
         run: python tools/oracle_verify.py --statcli build/ci/bin/statcli --report build/oracle.md
       - name: Package
+        env:
+          ST_MAX_GLIBC: '2.28'  # as promised in README.md; only used on Linux
         run: bash tools/package_unix.sh build/ci build/packages
       - uses: actions/upload-artifact@v7
         with:

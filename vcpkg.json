@@ -3,7 +3,7 @@
   "name": "stat-studio",
   "version-string": "0.1.0",
   "description": "StatStudio statistical analysis and data visualization suite (fusion-compatible with Geostatistics Workbench)",
-  "license": "GPL-3.0-only",
+  "license": "GPL-3.0-or-later",
   "dependencies": [
     "boost-math",
     "catch2",
