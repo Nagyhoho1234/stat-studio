@@ -1,6 +1,13 @@
 # StatStudio
 
-A native C++23 / Qt 6 statistical analysis and data visualization suite implementing the 290 specification documents in `C:\statistics\md\.original_md` (261 registered procedures across 7 independent domain libraries), engineered for **maximum parallel development** and **seamless future fusion with `C:\gridding\geostat-workbench`**.
+[![CI](https://github.com/Nagyhoho1234/stat-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/Nagyhoho1234/stat-studio/actions/workflows/ci.yml)
+
+A desktop application and command line tool for statistical analysis and data visualization, written in C++23 and Qt 6, for Windows, macOS and Linux.
+It has 261 procedures: descriptive statistics, comparisons, regression and multivariate methods, quality control, design of experiments, forecasting,
+life data and plots. It can also run Python and R scripts on the data.
+
+The procedures follow the published documentation of Statgraphics (290 documents, not included here), listed in [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json).
+StatStudio is an independent project. It is not affiliated with or endorsed by Statgraphics Technologies, Inc.; Statgraphics is a trademark of its owner.
 
 ## Architecture & Parallel-Optimized Layout
 
@@ -16,18 +23,33 @@ Every library owns exclusively its own `libs/<name>/` and `tests/<name>/` direct
 
 ## Fusion Compatibility with Geostatistics Workbench
 
-StatStudio shares the exact same toolchain and contract shapes as `C:\gridding\geostat-workbench`:
+StatStudio shares its toolchain and contract shapes with Geostatistics Workbench, a separate application that is not part of this repository:
 - MSVC (VS 2026), C++23, CMake >= 3.28, Ninja, `/Z7` embedded PDB, Ninja link pool = 8, `/W4 /WX`, Qt 6.8.3, vcpkg baseline `d7d5eee2611cd25a114e65ac4d148738f206be81`.
 - Matching `Result<T>`, `ErrorCode`, `kNoDataValue` (`1.70141e+038`), `JobContext`, `ICommand`, `Column`/`ColumnRole`, `WeightSet`, `TransformTable`, and GeoEAS `.dat` format.
 - Byte-exact `.gwcol` / `.gwproj` v1 binary & project interoperability via `st_gw_bridge` (`File` menu in `StatStudio.exe`, `--data *.gwcol` and `import-gwproj` in `statcli.exe`, `<data Source="...gwcol"/>` in XML scripts).
 - `KRIGING` in `proc_forecast_life` uses its own `OrdinaryKrigingEngine`.
 
-## Build & Verify (Windows MSVC + Ninja)
+## Build & Verify
+
+Needed: CMake 3.28 or newer, Ninja, Qt 6.8 with Qt Charts, and Boost.Math, Eigen, fast_float, nlohmann-json, tinyxml2 and Catch2 3.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) shows complete installations for all three systems.
+
+### Windows (MSVC, Visual Studio 2026)
+The preset `msvc-release` installs the libraries with vcpkg; `msvc-local` uses a vcpkg tree that already exists. The locations are listed under
+[Verification & Portable Packaging](#verification--portable-packaging). The build folder is `build` next to the repository unless `ST_BUILD_ROOT` is set;
+the examples below use `C:\statistics\build`.
 
 ```bat
 tools\run_msvc.bat cmake --preset msvc-local
 tools\run_msvc.bat cmake --build --preset msvc-local
 tools\run_msvc.bat ctest --preset msvc-local --output-on-failure
+```
+
+### macOS and Linux
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=<Qt folder>;<folder of the libraries>"
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 ### CLI (`statcli.exe`)
@@ -76,7 +98,11 @@ bash tools/package_unix.sh <build folder> <output folder>
 
 The tools take their locations from the environment when set: `ST_VCVARS`, `VCPKG_ROOT`, `ST_VCPKG_INSTALLED`, `ST_QT_DIR`, `ST_BUILD_ROOT`, `ST_STATCLI`, `ST_SPEC_DIR`. `package_smoke.ps1` loads the Visual Studio environment itself, refuses to replace a stage folder it did not create, and replaces the old package only when the new one passes. Map data: U.S. Census Bureau and Natural Earth, see [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md).
 
-Current verified status:
+### Continuous integration
+Every push to `main` and every pull request is built with warnings as errors, tested, compared with SciPy and Statsmodels, and packaged on Windows,
+macOS and Linux. The packages of a run are attached to it as artifacts. Changes to Markdown files alone start no run.
+
+Verified on the development machines (December 2026):
 - **CTest**: `699 / 699` runnable tests passing on Windows (`1` optional external `.gwproj` sample test `SKIP`, `700` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.
 - **Linux** (Ubuntu, GCC) and **macOS** (Apple silicon, Clang): built with warnings as errors, `698 / 698` runnable tests passing (`1` optional external `.gwproj` sample test `SKIP`, `699` total), including the R and Python scripts.
 - **CLI / GUI self-tests**: `statcli.exe self-test` (`10 passed, 0 failed`, including `DOEFIT`); `StatStudio.exe --self-test` (`5 passed, 0 failed`).

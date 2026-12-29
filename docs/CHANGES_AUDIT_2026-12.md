@@ -1,6 +1,6 @@
 # Audit and fixes, December 2026
 
-378 audit findings (some reported by several areas) were worked through on the branch `audit-fixes`.
+378 audit findings (some reported by several areas) were worked through.
 This page lists what can change existing results or scripts, and what is still missing.
 
 ## Results that differ from earlier versions

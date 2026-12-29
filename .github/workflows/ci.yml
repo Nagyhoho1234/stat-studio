@@ -1,0 +1,155 @@
+# Builds, tests and packages StatStudio on Windows, macOS and Linux.
+# Qt, vcpkg packages, conda environments and compiler output are cached between runs.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: 6.8.3
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 180
+    env:
+      ST_VCVARS: C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat
+      ST_BUILD_ROOT: ${{ github.workspace }}\build
+      ST_VCPKG_INSTALLED: ${{ github.workspace }}\build\vcpkg_installed
+      VCPKG_ROOT: C:\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg_cache
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jurplel/install-qt-action@v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          modules: qtcharts
+          cache: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/requirements.txt
+      - run: pip install -r .github/requirements.txt
+      - uses: actions/cache@v6
+        with:
+          path: build/vcpkg_cache
+          key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: windows
+          max-size: 1G
+      - name: Configure
+        shell: cmd
+        run: |
+          set "ST_QT_DIR=%QT_ROOT_DIR%"
+          if not exist "%VCPKG_DEFAULT_BINARY_CACHE%" mkdir "%VCPKG_DEFAULT_BINARY_CACHE%"
+          tools\run_msvc.bat cmake --preset msvc-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build
+        shell: cmd
+        run: tools\run_msvc.bat cmake --build build\msvc-release
+      - name: Test
+        shell: cmd
+        run: tools\run_msvc.bat ctest --test-dir build\msvc-release -j 4 --output-on-failure --timeout 900
+      - name: Compare with SciPy and Statsmodels
+        run: python tools\oracle_verify.py --statcli build\msvc-release\bin\statcli.exe --report build\oracle.md
+      - name: Package
+        shell: cmd
+        run: |
+          set "ST_QT_DIR=%QT_ROOT_DIR%"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir build\msvc-release -StageDir build\stage || exit /b 1
+          mkdir build\packages
+          cd build\msvc-release
+          "%GITHUB_WORKSPACE%\tools\run_msvc.bat" cpack -B "%GITHUB_WORKSPACE%\build\packages"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: StatStudio-windows
+          path: build/packages/*.zip
+          if-no-files-found: error
+
+  unix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (GCC)
+            id: linux
+            os: ubuntu-24.04
+            qt_arch: linux_gcc_64
+            conda: >-
+              gxx_linux-64=16 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
+              xcb-util-keysyms xcb-util-renderutil xcb-util-wm
+          - name: macOS (Apple Clang)
+            id: macos
+            os: macos-26
+            qt_arch: clang_64
+            conda: ''
+            configure: >-
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v7
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libegl1 libopengl0 libgl1 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libcups2t64 libx11-xcb1
+      - uses: jurplel/install-qt-action@v4.5.0
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: ${{ matrix.qt_arch }}
+          modules: qtcharts
+          cache: true
+          setup-python: false
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: ci
+          cache-environment: true
+          cache-downloads: false
+          condarc: |
+            channels: [conda-forge]
+          create-args: >-
+            cmake ninja libboost-devel=1.93 eigen=5.0 fast_float catch2=3 nlohmann_json tinyxml2=11
+            python=3.12 numpy scipy pandas statsmodels scikit-learn matplotlib-base r-base=4.6 r-ggplot2 r-jsonlite
+            ${{ matrix.conda }}
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ matrix.id }}
+          max-size: 1G
+      - name: Configure
+        run: >-
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR;$CONDA_PREFIX" ${{ matrix.configure }}
+      - name: Build
+        run: cmake --build build/ci
+      - name: Test
+        run: ctest --test-dir build/ci -j 4 --output-on-failure --timeout 900
+      - name: Compare with SciPy and Statsmodels
+        run: python tools/oracle_verify.py --statcli build/ci/bin/statcli --report build/oracle.md
+      - name: Package
+        run: bash tools/package_unix.sh build/ci build/packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: StatStudio-${{ matrix.id }}
+          path: build/packages/*
+          if-no-files-found: error
