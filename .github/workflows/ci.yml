@@ -106,7 +106,8 @@ jobs:
             configure: -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           - name: macOS (Apple Clang)
             id: macos
-            os: macos-26
+            os: macos-15
+            xcode: /Applications/Xcode_26.2.app/Contents/Developer
             qt_arch: clang_64
             conda: ''
             configure: >-
@@ -143,6 +144,9 @@ jobs:
         with:
           key: ${{ matrix.id }}
           max-size: 1G
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select -s "${{ matrix.xcode }}"
       - name: Configure
         run: >-
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
