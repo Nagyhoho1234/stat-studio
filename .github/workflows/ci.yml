@@ -1,5 +1,6 @@
 # Builds, tests and packages StatStudio on Windows, macOS and Linux.
-# Qt, vcpkg packages, conda environments and compiler output are cached between runs.
+# The vcpkg libraries for Windows are a permanent file of the release ci-libraries-1 and are never built here; after a change
+# of vcpkg.json, upload a new pack and change the name and checksum below. Qt, conda and compiler output are cached.
 name: CI
 
 on:
@@ -31,7 +32,8 @@ jobs:
       ST_BUILD_ROOT: ${{ github.workspace }}\build
       ST_VCPKG_INSTALLED: ${{ github.workspace }}\build\vcpkg_installed
       VCPKG_ROOT: C:\vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg_cache
+      LIBRARIES_RELEASE: ci-libraries-1
+      LIBRARIES_SHA256: 97ba0ece74960c9c5b1a504d972108e3e5277c6b2d2017a9544dd8e9bac47db6
     steps:
       - uses: actions/checkout@v7
       - uses: jurplel/install-qt-action@v4.5.0
@@ -46,10 +48,14 @@ jobs:
           cache: pip
           cache-dependency-path: .github/requirements.txt
       - run: pip install -r .github/requirements.txt
-      - uses: actions/cache@v6
-        with:
-          path: build/vcpkg_cache
-          key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}
+      - name: Get the prebuilt vcpkg libraries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:LIBRARIES_RELEASE -p vcpkg-x64-windows.zip -D build
+          if ((Get-FileHash build/vcpkg-x64-windows.zip).Hash -ne $env:LIBRARIES_SHA256) { throw 'Wrong checksum' }
+          7z x -y "-o$env:ST_VCPKG_INSTALLED" build/vcpkg-x64-windows.zip | Select-Object -Last 3
       - uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: windows
@@ -58,23 +64,22 @@ jobs:
         shell: cmd
         run: |
           set "ST_QT_DIR=%QT_ROOT_DIR%"
-          if not exist "%VCPKG_DEFAULT_BINARY_CACHE%" mkdir "%VCPKG_DEFAULT_BINARY_CACHE%"
-          tools\run_msvc.bat cmake --preset msvc-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          tools\run_msvc.bat cmake --preset msvc-local -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
       - name: Build
         shell: cmd
-        run: tools\run_msvc.bat cmake --build build\msvc-release
+        run: tools\run_msvc.bat cmake --build build\msvc-local
       - name: Test
         shell: cmd
-        run: tools\run_msvc.bat ctest --test-dir build\msvc-release -j 4 --output-on-failure --timeout 900
+        run: tools\run_msvc.bat ctest --test-dir build\msvc-local -j 4 --output-on-failure --timeout 900
       - name: Compare with SciPy and Statsmodels
-        run: python tools\oracle_verify.py --statcli build\msvc-release\bin\statcli.exe --report build\oracle.md
+        run: python tools\oracle_verify.py --statcli build\msvc-local\bin\statcli.exe --report build\oracle.md
       - name: Package
         shell: cmd
         run: |
           set "ST_QT_DIR=%QT_ROOT_DIR%"
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir build\msvc-release -StageDir build\stage || exit /b 1
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir build\msvc-local -StageDir build\stage || exit /b 1
           mkdir build\packages
-          cd build\msvc-release
+          cd build\msvc-local
           "%GITHUB_WORKSPACE%\tools\run_msvc.bat" cpack -B "%GITHUB_WORKSPACE%\build\packages"
       - uses: actions/upload-artifact@v7
         with:
