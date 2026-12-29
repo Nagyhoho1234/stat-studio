@@ -128,7 +128,7 @@ jobs:
           arch: ${{ matrix.qt_arch }}
           modules: qtcharts
           cache: true
-          setup-python: false
+          setup-python: ${{ runner.os == 'macOS' }}  # Homebrew's Python refuses to install packages
       - uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: ci
