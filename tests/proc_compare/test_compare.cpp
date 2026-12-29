@@ -1148,7 +1148,7 @@ TEST_CASE("Long ANOVA and Games-Howell runs stop when cancelled", "[proc_compare
         const auto r = cancel_after(db, id, req, 400);
         INFO(id << " returned " << r.seconds << " s after the request");
         CHECK(r.cancelled);
-        CHECK(r.seconds < 10.0);
+        CHECK(r.seconds < 25.0);  // one matrix step is not interrupted: 5 s on an idle computer
     }
 }
 
@@ -1383,7 +1383,17 @@ TEST_CASE("GLM with a nested random factor matches the specification", "[proc_co
     // Least squares means: drugs use the subject error, subjects the residual
     const auto* ls = o.find_table("ls_means");
     REQUIRE(ls != nullptr);
-    REQUIRE(ls->rows.size() == 3 + 24 + 4 + 12);
+    REQUIRE(ls->rows.size() == 3 + 24 + 4 + 12 + 1);
+    CHECK(num_cell(*ls, 0, 6) == 32);
+    CHECK(num_cell(*ls, 3, 6) == 4);
+    CHECK(num_cell(*ls, 27, 6) == 24);
+    CHECK(num_cell(*ls, 31, 6) == 8);
+    CHECK(text_cell(*ls, 43, 0) == "GRAND MEAN");
+    CHECK(num_cell(*ls, 43, 2) == Approx(76.4063).epsilon(1e-6));
+    CHECK(num_cell(*ls, 43, 3) == Approx(0.278536).epsilon(3e-6));
+    CHECK(num_cell(*ls, 43, 4) == Approx(75.8496).epsilon(1e-6));
+    CHECK(num_cell(*ls, 43, 5) == Approx(76.9629).epsilon(1e-6));
+    CHECK(num_cell(*ls, 43, 6) == 96);
     CHECK(num_cell(*ls, 0, 2) == Approx(76.2813).epsilon(1e-6));
     CHECK(num_cell(*ls, 0, 3) == Approx(1.86522).epsilon(1e-5));
     CHECK(num_cell(*ls, 0, 4) == Approx(72.4023).epsilon(1e-6));
@@ -1437,8 +1447,508 @@ TEST_CASE("GLM expected mean squares for unbalanced mixed models", "[proc_compar
     req.inputs = {{"Y", "y"}, {"Factors", "Plant,Batch"}, {"Covariates", "x"}, {"RandomFactors", "Batch"}};
     req.options = {{"Effects", "Plant, Batch(Lot)"}};
     CHECK(run_error(nested, "GLM", req).find("Lot") != std::string::npos);
-    req.options = {{"Effects", "Plant, x*Batch"}};
-    CHECK(run_error(nested, "GLM", req).find("Random slopes") != std::string::npos);
+}
+
+namespace {
+
+ProcedureOutput run_panes(const DataBook& db, const std::string& id, nlohmann::json options, std::map<std::string, std::string> inputs,
+                          std::vector<std::string> panes) {
+    ProcedureRequest req;
+    for (const auto& [k, v] : inputs) req.inputs[k] = v;
+    req.options = std::move(options);
+    req.enabled_outputs = std::move(panes);
+    return run_ok(make_registry(), db, id, req);
+}
+
+// Two crossed factors with unequal counts, a covariate, weights and three responses. Simulated once, then fixed.
+DataBook unbalanced_design() {
+    DataBook db;
+    auto& s = db.active_sheet();
+    s.add_column(Column::make_numeric("y1", {12.1, 13.4, 11.8, 15.2, 14.1, 9.7, 16.3, 17, 15.5, 16.8, 14.9, 13.2, 18.4, 17.7, 19.1, 10.2, 11.9, 20.3, 9.1, 16.6, 15, 8.8, 7.4, 9.9, 13.5, 14.8}));
+    s.add_column(Column::make_numeric("y2", {5, 6.9, 5.9, 7.6, 6.5, 5.3, 9, 7.9, 6.4, 10.1, 7.8, 5.3, 9.9, 10.8, 8.8, 5, 6.2, 10.9, 7.1, 9.5, 8.2, 6.7, 7.1, 7.1, 7.7, 9.4}));
+    s.add_column(Column::make_numeric("y3", {16.1, 16.3, 18.9, 20, 14, 19, 18.7, 17.2, 17.8, 21.5, 16.8, 15.2, 21.3, 16.5, 20.2, 17.5, 18.9, 16.8, 18.5, 17.2, 19.8, 17.4, 18.5, 17.5, 19.5, 18.9}));
+    s.add_column(Column::make_numeric("A", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3}));
+    s.add_column(Column::make_numeric("B", {1, 1, 1, 2, 2, 3, 4, 4, 4, 4, 1, 1, 2, 2, 2, 3, 3, 4, 1, 2, 2, 3, 3, 3, 4, 4}));
+    s.add_column(Column::make_numeric("x", {3.8, 5.1, 2, 2.3, 7.4, 3.1, 7.6, 6.2, 4.9, 3, 3.3, 4.3, 1.9, 4.5, 2.7, 5, 4.6, 6.8, 3.8, 3.7, 3.6, 5, 4.1, 5.7, 5.1, 5}));
+    s.add_column(Column::make_numeric("w", {1.4, 1.1, 0.6, 1.7, 1.8, 1.1, 2.5, 1.5, 1, 2.1, 2.5, 1.1, 1.4, 2.4, 0.5, 1.7, 2.5, 1.1, 2.4, 1, 2, 1.1, 2.5, 2.2, 1.5, 1.5}));
+    return db;
+}
+
+}  // namespace
+
+TEST_CASE("GLM random slopes", "[proc_compare][GLM][random]") {
+    // oracle: lme4 1.1 in R 4.4.2, REML. For balanced data with positive estimates the analysis of variance is the same, and
+    // F for the average slope is the square of its t value.
+    DataBook balanced;
+    std::vector<double> group, x;
+    for (int i = 0; i < 30; ++i) {
+        group.push_back(i / 5 + 1);
+        x.push_back(i % 5 - 2);
+    }
+    balanced.active_sheet().add_column(Column::make_numeric("y", {16.54, 17.62, 17.78, 18.87, 19.26, 20.7, 22.4, 22.64, 23.71, 24.22, 16.68, 17.07, 17.9, 18.11, 19.74, 18.67, 18.7, 19.71, 21.41, 22.91, 20.57, 22.05, 24.16, 25.88, 26.88, 17.07, 17.55, 18.72, 19.93, 19.11}));
+    balanced.active_sheet().add_column(Column::make_numeric("g", group));
+    balanced.active_sheet().add_column(Column::make_numeric("x", x));
+    const auto o = run_new(balanced, "GLM", {{"Effects", "g, x, g*x"}}, {{"Y", "y"}, {"Factors", "g"}, {"Covariates", "x"}, {"RandomFactors", "g"}});
+    CHECK(o.scalars.at("var_x*g") == Approx(0.129134827879718).epsilon(2e-5));
+    CHECK(o.scalars.at("var_g") == Approx(6.601363766823823).epsilon(2e-5));
+    CHECK(o.scalars.at("mse") == Approx(0.2089111111111).epsilon(1e-10));
+    CHECK(o.scalars.at("f_x") == Approx(5.93402912857215 * 5.93402912857215).epsilon(2e-5));
+    CHECK(o.scalars.at("error_df_x") == Approx(5.0));
+    CHECK(o.scalars.at("p_x") == Approx(0.00193965587805494).epsilon(1e-8));
+
+    // Unbalanced. oracle: Hartley's synthesis with qr() in R 4.4.2, indicator columns times x for the slopes
+    const auto u = run_new(unbalanced_design(), "GLM", {{"Effects", "A, B, x, x*B"}},
+                           {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}, {"RandomFactors", "B"}});
+    const auto& s = u.scalars;
+    CHECK(s.at("f_A") == Approx(15.03277432211).epsilon(1e-9));
+    CHECK(s.at("p_A") == Approx(2.118116664872e-4).epsilon(1e-8));
+    CHECK(s.at("f_B") == Approx(4.70783041091647).epsilon(1e-9));
+    CHECK(s.at("f_x") == Approx(0.3270077149980).epsilon(1e-8));
+    CHECK(s.at("error_df_x") == Approx(5.0474565451738).epsilon(1e-8));
+    CHECK(s.at("p_x") == Approx(0.5919510740571).epsilon(1e-8));
+    CHECK(s.at("p_x*B") == Approx(0.4440754069414).epsilon(1e-8));
+    CHECK(s.at("var_B") == Approx(13.173782057649523).epsilon(1e-8));
+    CHECK(s.at("var_x*B") == Approx(-0.009846160217158).epsilon(1e-7));
+
+    // The units of the covariate change the slope variance only
+    DataBook scaled = unbalanced_design();
+    std::vector<double> big;
+    for (double v : {3.8, 5.1, 2.0, 2.3, 7.4, 3.1, 7.6, 6.2, 4.9, 3.0, 3.3, 4.3, 1.9, 4.5, 2.7, 5.0, 4.6, 6.8, 3.8, 3.7, 3.6, 5.0, 4.1, 5.7, 5.1, 5.0}) big.push_back(1e6 * v);
+    scaled.active_sheet().add_column(Column::make_numeric("big", big));
+    const auto v = run_new(scaled, "GLM", {{"Effects", "A, B, big, big*B"}}, {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "big"}, {"RandomFactors", "B"}});
+    CHECK(v.scalars.at("p_big") == Approx(s.at("p_x")).epsilon(1e-7));
+    CHECK(v.scalars.at("var_big*B") == Approx(1e-12 * s.at("var_x*B")).epsilon(1e-6));
+}
+
+TEST_CASE("GLM chosen error terms", "[proc_compare][GLM][random]") {
+    // oracle: sums of squares from drop1() in R 4.4.2 (lm, contr.sum): A 57.267223748 (2), B 188.306948897 (3), A*B 15.423122263 (6)
+    const DataBook db = unbalanced_design();
+    std::map<std::string, std::string> in = {{"Y", "y1"}, {"Factors", "A,B"}};
+    const auto o = run_new(db, "GLM", {{"Effects", "A, B, A*B"}, {"ErrorTerms", "A = A*B; B = None"}}, in);
+    const double f = (57.267223748 / 2.0) / (15.423122263 / 6.0);
+    CHECK(o.scalars.at("f_A") == Approx(f).epsilon(1e-9));
+    CHECK(o.scalars.at("error_df_A") == 6.0);
+    CHECK(o.scalars.at("p_A") == Approx(0.00955183244681017).epsilon(1e-8));
+    CHECK(o.scalars.at("f_A*B") == Approx((15.423122263 / 6.0) / (12.526666667 / 14.0)).epsilon(1e-8));
+    CHECK(is_blank(*o.find_table("anova"), 1, 6));  // no test, not P = 1
+
+    // A choice overrides the automatic one for a random factor
+    in["RandomFactors"] = "B";
+    const auto r = run_new(db, "GLM", {{"Effects", "A, B, A*B"}, {"ErrorTerms", "A = Residual"}}, in);
+    CHECK(r.scalars.at("f_A") == Approx((57.267223748 / 2.0) / (12.526666667 / 14.0)).epsilon(1e-9));
+    CHECK(r.scalars.at("f_B") == Approx(25.527151058846).epsilon(1e-9));
+
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y1"}, {"Factors", "A,B"}};
+    for (const char* bad : {"A = C", "Z = A", "A = A", "A", "A = A*B; A = B"}) {
+        req.options = {{"Effects", "A, B, A*B"}, {"ErrorTerms", bad}};
+        INFO(bad);
+        CHECK(run_error(db, "GLM", req).find("ErrorTerms") != std::string::npos);
+    }
+}
+
+TEST_CASE("GLM MANOVA reproduces the specification example", "[proc_compare][GLM][manova]") {
+    // Plastic film data (Johnson and Wichern) printed in the specification
+    DataBook db;
+    std::vector<double> a, b;
+    for (int i = 0; i < 20; ++i) {
+        a.push_back(i < 10 ? -10 : 10);
+        b.push_back(i % 10 < 5 ? 1.0 : 1.5);
+    }
+    auto& s = db.active_sheet();
+    s.add_column(Column::make_numeric("Tear", {6.5, 6.2, 5.8, 6.5, 6.5, 6.9, 7.2, 6.9, 6.1, 6.3, 6.7, 6.6, 7.2, 7.1, 6.8, 7.1, 7.0, 7.2, 7.5, 7.6}));
+    s.add_column(Column::make_numeric("Gloss", {9.5, 9.9, 9.6, 9.6, 9.2, 9.1, 10, 9.9, 9.5, 9.4, 9.1, 9.3, 8.3, 8.4, 8.5, 9.2, 8.8, 9.7, 10.1, 9.2}));
+    s.add_column(Column::make_numeric("Opacity", {4.4, 6.4, 3, 4.1, 0.8, 5.7, 2, 3.9, 1.9, 5.7, 2.8, 4.1, 3.8, 1.6, 3.4, 8.4, 5.2, 6.9, 2.7, 1.9}));
+    s.add_column(Column::make_numeric("A", a));
+    s.add_column(Column::make_numeric("B", b));
+    {
+        const auto o = run_new(db, "GLM", {{"Effects", "A, B, A*B"}, {"IncludeMANOVA", true}}, {{"Y", "Tear,Gloss,Opacity"}, {"Factors", "A,B"}});
+        const auto& v = o.scalars;
+        CHECK(v.at("wilks_A") == Approx(0.381858).epsilon(2e-6));
+        CHECK(v.at("pillai_A") == Approx(0.618142).epsilon(2e-6));
+        CHECK(v.at("hotelling_A") == Approx(1.61877).epsilon(3e-6));
+        CHECK(v.at("roy_A") == Approx(1.61877 / 2.61877).epsilon(3e-6));  // the example prints the eigenvalue itself
+        CHECK(v.at("wilks_p_A") == Approx(0.00303404).epsilon(2e-6));
+        CHECK(v.at("wilks_p_B") == Approx(0.0247453).epsilon(2e-6));
+        CHECK(v.at("wilks_A*B") == Approx(0.777106).epsilon(2e-6));
+        CHECK(v.at("hotelling_p_A*B") == Approx(0.301782).epsilon(2e-6));
+        const auto* m = o.find_table("manova");
+        REQUIRE(m != nullptr);
+        CHECK(num_cell(*m, 0, 3) == Approx(7.55427).epsilon(1e-6));
+        CHECK(num_cell(*m, 0, 8) == 0.5);
+        CHECK(num_cell(*m, 0, 9) == 6.0);
+        const auto* h = o.find_table("manova_matrices");
+        REQUIRE(h != nullptr);
+        CHECK(num_cell(*h, 0, 2) == Approx(-1.5045));
+        CHECK(num_cell(*h, 2, 3) == Approx(0.4205));
+        CHECK(o.scalars.at("sse [Gloss]") == Approx(2.628));
+        CHECK(o.scalars.at("sse") == Approx(1.764));
+    }
+    // The interaction is the same test when A and B are quantitative
+    const auto q = run_new(db, "GLM", {{"Effects", "A, B, A*B"}, {"IncludeMANOVA", true}}, {{"Y", "Tear,Gloss,Opacity"}, {"Covariates", "A,B"}});
+    CHECK(q.scalars.at("wilks_A*B") == Approx(0.777106).epsilon(2e-6));
+}
+
+TEST_CASE("GLM MANOVA for unbalanced data", "[proc_compare][GLM][manova]") {
+    // oracle: car::Anova(type = 3) in R 4.4.2 and the F approximations of summary.manova
+    const DataBook db = unbalanced_design();
+    const std::map<std::string, std::string> in = {{"Y", "y1,y2,y3"}, {"Factors", "A,B"}, {"Covariates", "x"}};
+    const auto o = run_new(db, "GLM", {{"IncludeMANOVA", true}}, in);
+    const auto& v = o.scalars;
+    CHECK(v.at("pillai_A") == Approx(0.976319657250269).epsilon(1e-9));
+    CHECK(v.at("pillai_p_A") == Approx(2.93779195930171e-4).epsilon(1e-8));
+    CHECK(v.at("wilks_p_A") == Approx(1.02714128160908e-4).epsilon(1e-8));
+    CHECK(v.at("hotelling_p_A") == Approx(4.27361725977578e-5).epsilon(1e-8));
+    CHECK(v.at("roy_A") == Approx(2.469453155175760 / 3.469453155175760).epsilon(1e-9));
+    CHECK(v.at("wilks_B") == Approx(0.0525613959023327).epsilon(1e-9));
+    CHECK(v.at("wilks_p_B") == Approx(1.89654651872767e-8).epsilon(1e-7));
+    CHECK(v.at("pillai_p_B") == Approx(1.35624629329816e-5).epsilon(1e-7));
+    CHECK(v.at("hotelling_p_B") == Approx(1.75645534024707e-11).epsilon(1e-6));
+    CHECK(v.at("wilks_p_x") == Approx(9.53898825761035e-5).epsilon(1e-8));
+
+    // Weighted, Type I in the order A, B, x: summary(manova(..., weights = w))
+    auto weighted = in;
+    weighted["Weights"] = "w";
+    const auto w = run_new(db, "GLM", {{"Effects", "A, B, x"}, {"IncludeMANOVA", true}, {"SumsOfSquares", "Type I"}}, weighted);
+    CHECK(w.scalars.at("wilks_A") == Approx(0.1945975484232978).epsilon(1e-9));
+    CHECK(w.scalars.at("wilks_p_A") == Approx(5.28743313939225e-5).epsilon(1e-8));
+    CHECK(w.scalars.at("wilks_p_B") == Approx(1.21714879023008e-6).epsilon(1e-7));
+    CHECK(w.scalars.at("wilks_p_x") == Approx(2.55190465207739e-4).epsilon(1e-8));
+
+    // The same data twice cannot give a multivariate test
+    DataBook twin = unbalanced_design();
+    twin.active_sheet().add_column(Column::make_numeric("copy", {12.1, 13.4, 11.8, 15.2, 14.1, 9.7, 16.3, 17, 15.5, 16.8, 14.9, 13.2, 18.4, 17.7, 19.1, 10.2, 11.9, 20.3, 9.1, 16.6, 15, 8.8, 7.4, 9.9, 13.5, 14.8}));
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y1,copy"}, {"Factors", "A,B"}};
+    req.options = {{"IncludeMANOVA", true}};
+    const auto same = run_ok(make_registry(), twin, "GLM", req);
+    CHECK(is_blank(*same.find_table("manova"), 0, 2));
+    CHECK(is_blank(*same.find_table("manova"), 0, 6));
+    CHECK_FALSE(same.warnings.empty());
+    req.inputs["Y"] = "y1";
+    CHECK(run_error(twin, "GLM", req).find("2 dependent") != std::string::npos);
+}
+
+TEST_CASE("GLM weights, Type I tests and models without a constant", "[proc_compare][GLM]") {
+    // oracle: lm(weights = w), car::Anova(type = 3), anova() and vif() in R 4.4.2
+    const DataBook db = unbalanced_design();
+    const auto w = run_new(db, "GLM", {{"Effects", "A, B, x"}}, {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}, {"Weights", "w"}});
+    CHECK(w.scalars.at("f_A") == Approx(20.30302).epsilon(1e-6));
+    CHECK(w.scalars.at("p_x") == Approx(0.706609581104007).epsilon(1e-9));
+    CHECK(w.scalars.at("r_squared") == Approx(0.909423971655093).epsilon(1e-10));
+    const auto* c = w.find_table("coefficients");
+    REQUIRE(c != nullptr);
+    CHECK(num_cell(*c, 0, 1) == Approx(13.9766594481867177).epsilon(1e-10));
+    CHECK(num_cell(*c, 1, 2) == Approx(0.354773554974450).epsilon(1e-9));
+    CHECK(num_cell(*c, 6, 7) == Approx(1.29367056035659).epsilon(1e-9));
+
+    const auto t1 = run_new(db, "GLM", {{"Effects", "x, A, B"}, {"SumsOfSquares", "Type I"}},
+                            {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}, {"Weights", "w"}});
+    CHECK(t1.scalars.at("f_x") == Approx(0.63488).epsilon(1e-5));
+    CHECK(t1.scalars.at("f_A") == Approx(26.66793).epsilon(1e-6));
+    CHECK(t1.scalars.at("f_B") == Approx(45.59926).epsilon(1e-6));
+
+    const auto origin = run_new(db, "GLM", {{"Effects", "x, A"}, {"Constant", false}, {"SumsOfSquares", "Type I"}}, {{"Y", "y1"}, {"Factors", "A"}, {"Covariates", "x"}});
+    CHECK(origin.scalars.at("sse") == Approx(693.6401691).epsilon(1e-9));
+    CHECK(origin.scalars.at("df_error") == 23.0);
+    CHECK(origin.scalars.at("f_x") == Approx(151.32595).epsilon(1e-7));
+    CHECK(origin.scalars.at("f_stat") == Approx(51.48626569).epsilon(1e-8));
+    CHECK(num_cell(*origin.find_table("coefficients"), 0, 1) == Approx(2.85988633606).epsilon(1e-9));
+}
+
+TEST_CASE("GLM stepwise selection", "[proc_compare][GLM][stepwise]") {
+    const DataBook db = unbalanced_design();
+    const std::map<std::string, std::string> in = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}};
+    // From the Type III table of R: x has P = 0.81 in the full model, A and B are far below 0.05
+    for (const char* method : {"forward", "backward"}) {
+        const auto o = run_new(db, "GLM", {{"Effects", "A, B, x"}, {"Stepwise", method}}, in);
+        CHECK(o.scalars.count("p_A") == 1);
+        CHECK(o.scalars.count("p_B") == 1);
+        CHECK(o.scalars.count("p_x") == 0);
+        CHECK(o.scalars.at("stepwise_steps") == (std::string(method) == "forward" ? 2.0 : 1.0));
+        CHECK(o.scalars.at("sse") == Approx(27.949788930).epsilon(1e-9));  // RSS of y ~ A + B in drop1()
+    }
+    // Nothing qualifies: a model with only a constant
+    const auto none = run_new(db, "GLM", {{"Effects", "x"}, {"Stepwise", "forward"}, {"PToEnter", 1e-6}}, in);
+    CHECK(none.scalars.at("df_error") == 25.0);
+    CHECK_FALSE(none.warnings.empty());
+    // A stays while A*B is in the model
+    const auto kept = run_new(db, "GLM", {{"Effects", "x, A, x*A"}, {"Stepwise", "backward"}, {"PToRemove", 0.0}, {"PToEnter", 0.0}, {"MaxSteps", 1}, {"RetainLowerOrder", true}}, in);
+    CHECK(text_cell(*kept.find_table("stepwise"), 0, 2) == "x*A");
+
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}};
+    for (const nlohmann::json& extra : {nlohmann::json{{"BoxCoxPower", 0.5}}, nlohmann::json{{"BoxCoxOptimize", true}}, nlohmann::json{{"ErrorTerms", "A = B"}}}) {
+        req.options = extra;
+        req.options["Stepwise"] = "forward";
+        CHECK(run_error(db, "GLM", req).find("Stepwise") != std::string::npos);
+    }
+    req.options = {{"Stepwise", "forward"}};
+    req.inputs["RandomFactors"] = "B";
+    CHECK(run_error(db, "GLM", req).find("random") != std::string::npos);
+}
+
+TEST_CASE("GLM Box-Cox transformation", "[proc_compare][GLM][boxcox]") {
+    // oracle: R 4.4.2: lm on the scaled power transformation, optimize() and uniroot() on its residual sum of squares
+    DataBook db = unbalanced_design();
+    std::map<std::string, std::string> in = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}};
+    const auto o = run_new(db, "GLM", {{"BoxCoxOptimize", true}}, in);
+    CHECK(o.scalars.at("sse") == Approx(27.1926882068738).epsilon(1e-10));
+    const auto* t = o.find_table("box_cox");
+    REQUIRE(t != nullptr);
+    CHECK(num_cell(*t, 0, 1) == Approx(0.656170840783276).margin(2e-6));
+    CHECK(num_cell(*t, 3, 1) == Approx(-0.162521583826143).margin(1e-7));
+    CHECK(num_cell(*t, 4, 1) == Approx(1.53743589422341).margin(1e-7));
+
+    // Predictions of a row without Y, back in the units of Y
+    DataBook extra;
+    const auto grow = [&](const char* name, std::vector<double> v, double last) {
+        v.push_back(last);
+        extra.active_sheet().add_column(Column::make_numeric(name, v));
+    };
+    const auto column = [&](const char* name) {
+        std::vector<double> v;
+        const auto* c = db.resolve_column(name);
+        for (std::size_t i = 0; i < c->size(); ++i) v.push_back(c->as_double(i));
+        return v;
+    };
+    grow("y1", column("y1"), std::numeric_limits<double>::quiet_NaN());
+    grow("A", column("A"), 3);
+    grow("B", column("B"), 1);
+    grow("x", column("x"), 6.5);
+    const auto half = run_new(extra, "GLM", {{"BoxCoxPower", 0.5}}, in);
+    CHECK(half.scalars.at("ss3_B") == Approx(208.500139070519).epsilon(1e-9));
+    const auto* r = half.find_table("reports");
+    REQUIRE(r != nullptr);
+    REQUIRE(r->rows.size() == 1);
+    CHECK(num_cell(*r, 0, 0) == 27);
+    CHECK(num_cell(*r, 0, 1) == Approx(10.5688633440004).epsilon(1e-9));
+    CHECK(num_cell(*r, 0, 3) == Approx(8.04162299626186).epsilon(1e-9));
+    CHECK(num_cell(*r, 0, 4) == Approx(13.4408912091611).epsilon(1e-9));
+
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y1"}, {"Factors", "A,B"}};
+    req.options = {{"BoxCoxPower", 0.0}, {"BoxCoxShift", -10.0}};
+    CHECK_FALSE(run_error(db, "GLM", req).empty());  // the logarithm of a negative number
+}
+
+TEST_CASE("GLM residuals, influence and predictions", "[proc_compare][GLM][diagnostics]") {
+    // oracle: hatvalues, rstudent, dffits, cooks.distance and predict in R 4.4.2; dwtest of lmtest
+    const DataBook db = unbalanced_design();
+    const auto o = run_new(db, "GLM", nlohmann::json::object(), {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}});
+    std::map<std::string, double> second;
+    for (const auto& c : o.saveable_columns) second[c.key] = c.column.as_double(1);
+    CHECK(second.at("leverages") == Approx(0.256928368176925).epsilon(1e-10));
+    CHECK(second.at("studentized") == Approx(1.6474950239306949).epsilon(1e-10));
+    CHECK(second.at("dfits") == Approx(0.9687568804116304).epsilon(1e-10));
+    CHECK(second.at("cooks") == Approx(0.122974810008816923).epsilon(1e-10));
+    CHECK(o.scalars.at("durbin_watson") == Approx(2.748838260148).epsilon(1e-11));
+    CHECK(o.scalars.at("durbin_watson_p") == Approx(0.902171311558).margin(1e-3));  // a beta approximation
+
+    // The specification's example. Its rows are in the order of the subjects.
+    const DataBook heart = drug_heart_rate();
+    const auto h = run_panes(heart, "GLM", {{"Effects", "Drug, Subject(Drug), Time, Drug*Time"}},
+                             {{"Y", "HR"}, {"Factors", "Drug,Subject,Time"}, {"RandomFactors", "Subject"}},
+                             {"statistics", "coefficients", "multiple_range", "unusual_residuals", "influential_points"});
+    const auto* m = h.find_table("multiple_range");
+    REQUIRE(m != nullptr);
+    CHECK(text_cell(*m, 0, 4) == "A");
+    CHECK(text_cell(*m, 1, 4) == "AB");
+    CHECK(text_cell(*m, 2, 4) == "B");
+    CHECK(num_cell(h.tables[static_cast<std::size_t>(m - h.tables.data()) + 1], 0, 3) == Approx(5.48564).epsilon(2e-6));
+    const auto* unusual = h.find_table("unusual_residuals");
+    REQUIRE(unusual != nullptr);
+    CHECK(unusual->rows.size() == 5);
+    const auto* influence = h.find_table("influential_points");
+    REQUIRE(influence != nullptr);
+    CHECK(influence->rows.size() == 9);
+    CHECK(num_cell(*influence, 0, 2) == Approx(48.2486).epsilon(2e-6));
+    CHECK(h.scalars.at("mae") == Approx(1.78841).epsilon(3e-6));
+
+    const auto k = run_panes(heart, "GLM", {{"Effects", "Drug, Subject(Drug), Time, Drug*Time"}, {"RangeType", "user-specified"}, {"Contrasts", "0.5 0.5 -1"}},
+                             {{"Y", "HR"}, {"Factors", "Drug,Subject,Time"}, {"RandomFactors", "Subject"}}, {"multiple_range"});
+    REQUIRE(k.tables.size() == 2);
+    CHECK(num_cell(k.tables[1], 0, 2) == Approx(6.75));
+    // var(0.5 a + 0.5 b - c) is 3/4 of var(a - b); the example prints 4.75071, 1.4e-5 more than its own LSD limit gives
+    CHECK(num_cell(k.tables[1], 0, 3) == Approx(5.48564 * std::sqrt(0.75)).epsilon(2e-6));
+}
+
+TEST_CASE("GLM multiple comparison limits", "[proc_compare][GLM][ranges]") {
+    // oracle: emmeans in R 4.4.2 (B2 - B3 = 6.41674); Dunnett: 0.95 quantile 2.5489736 from mvtnorm::pmvt, error 1e-7
+    const DataBook db = unbalanced_design();
+    const std::map<std::string, std::string> in = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x"}};
+    const std::map<std::string, double> lower = {{"LSD", 4.94946414626679}, {"Tukey", 4.44554733456819}, {"Scheffe", 4.26947122116103}, {"Bonferroni", 4.35297673672258}};
+    for (const auto& [method, limit] : lower) {
+        INFO(method);
+        const auto o = run_panes(db, "GLM", {{"RangeFactor", "B"}, {"RangeMethod", method}}, in, {"multiple_range"});
+        REQUIRE(o.tables.size() == 2);
+        CHECK(text_cell(o.tables[1], 3, 0) == "2 - 3");
+        CHECK(num_cell(o.tables[1], 3, 2) - num_cell(o.tables[1], 3, 3) == Approx(limit).epsilon(1e-6));
+    }
+    const auto d = run_panes(db, "GLM", {{"RangeFactor", "B"}, {"RangeMethod", "Dunnett"}, {"RangeType", "versus control"}}, in, {"multiple_range"});
+    REQUIRE(d.tables.size() == 2);
+    CHECK(num_cell(d.tables[1], 0, 3) / num_cell(d.tables[1], 0, 4) == Approx(2.548973633).epsilon(5e-5));
+}
+
+TEST_CASE("GLM square, cube and trellis plots", "[proc_compare][GLM][response]") {
+    // oracle: numpy.linalg.lstsq for y1 ~ A + x + y2 + y3 + x*y2 with one intercept per level of A
+    const std::array<double, 3> a = {3.1930536527836653, 3.0220546343301047, -0.35099651694640743};
+    const double bx = 0.5484897553092904, b2 = 1.9067393581717602, b3 = -0.14308746726683297, bx2 = -0.07296835167382694;
+    const double mean3 = 18.076923076923077;  // average of y3
+    const DataBook db = unbalanced_design();
+    const std::map<std::string, std::string> in = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x,y2,y3"}};
+    const nlohmann::json model = {{"Effects", "A, x, y2, y3, x*y2"}};
+    const auto o = run_panes(db, "GLM", model, in, {"square", "cube", "trellis", "contours_3d", "mesh_3d"});
+    REQUIRE(o.plots.size() == 5);
+    CHECK(o.warnings.empty());
+    std::map<std::string, const PlotSpec*> plot;
+    for (const auto& p : o.plots) plot[p.key] = &p;
+    const auto series = [](const PlotSpec& p, const std::string& name) {
+        const auto it = std::find_if(p.series.begin(), p.series.end(), [&](const auto& s) { return s.name == name; });
+        REQUIRE(it != p.series.end());
+        return *it;
+    };
+    const std::vector<double> square = {9.25075076937993, 10.297544351938818, 19.682537760329716, 18.275405676097805};
+    const std::vector<double> cube = {9.834107366698557, 10.880900949257445, 20.265894357648342, 18.85876227341643, 8.76095136219731, 9.807744944756198, 19.192738353147096, 17.785606268915185};
+    const auto s = series(*plot.at("square"), "Predicted"), c = series(*plot.at("cube"), "Predicted");
+    REQUIRE(s.z.size() == 4);
+    REQUIRE(c.z.size() == 8);
+    for (std::size_t i = 0; i < 4; ++i) CHECK(s.z[i] == Approx(square[i]).epsilon(1e-9));
+    for (std::size_t i = 0; i < 8; ++i) CHECK(c.z[i] == Approx(cube[i]).epsilon(1e-9));
+    CHECK(s.labels[0] == "9.25075");
+    CHECK(s.y[0] < s.y[2]);  // the high end of the second factor is on top
+
+    // Every contour point of every panel has the value of its contour. With the level of the first axis fixed the model is a
+    // straight line in the other factor, so points on the grid lines are exact.
+    const auto check_trellis = [&](const PlotSpec& p, std::size_t panels, double y2_low, double y2_high) {
+        CHECK(series(p, "Panel titles").labels.size() == panels);
+        std::size_t points = 0;
+        for (const auto& line : p.series) {
+            if (line.kind != PlotKind::Line || line.name == "Panels") continue;
+            const double level = std::stod(line.name);
+            for (std::size_t i = 0; i < line.x.size(); ++i) {
+                if (std::isnan(line.x[i])) continue;
+                const auto column = static_cast<std::size_t>(line.x[i] / 1.3);
+                const double x = 1.9 + (7.6 - 1.9) * (line.x[i] - 1.3 * static_cast<double>(column)) / 1.2;
+                const double y2 = y2_low + (y2_high - y2_low) * line.y[i] / 0.8;
+                const double value = a.at(column) + bx * x + b2 * y2 + b3 * mean3 + bx2 * x * y2;
+                if (std::abs(value - level) > 1e-9) FAIL("level " << level << " drawn at " << value);
+                ++points;
+            }
+        }
+        CHECK(points > 100);
+    };
+    auto options = model;
+    options["TrellisOneRow"] = true;
+    const auto row = run_panes(db, "GLM", options, in, {"trellis"});
+    check_trellis(row.plots.at(0), 3, 5.0, 10.9);
+    options["Ranges"] = "y2 = 6, 9";
+    options["Contours"] = "8, 20, 0.5";
+    const auto part = run_panes(db, "GLM", options, in, {"trellis"});
+    check_trellis(part.plots.at(0), 3, 6.0, 9.0);
+    CHECK(part.plots.at(0).subtitle == "Contours from 8 to 20 by 0.5");
+
+    // Two factors, and a quantitative one in steps
+    options["TrellisFactors"] = "A, y3";
+    options["Ranges"] = "y3 = 14, 20, 2";
+    const auto two = run_panes(db, "GLM", options, in, {"trellis"});
+    const auto titles = series(two.plots.at(0), "Panel titles");
+    REQUIRE(titles.labels.size() == 12);
+    CHECK(titles.labels[4] == "2, y3 = 16");
+
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y1"}, {"Factors", "A,B"}, {"Covariates", "x,y2,y3"}};
+    req.enabled_outputs = {"trellis"};
+    for (const auto& [key, bad] : std::vector<std::pair<std::string, std::string>>{
+             {"TrellisFactors", "x"}, {"TrellisFactors", "A,A"}, {"Ranges", "x = 5, 1"}, {"Ranges", "x = 1"}, {"Ranges", "A = 1, 2"}, {"Contours", "1, 2"}, {"Contours", "1, 2, 0"}, {"SurfaceFactors", "x"}}) {
+        INFO(key << " " << bad);
+        req.options = {{key, bad}};
+        CHECK(run_error(db, "GLM", req).find(key) != std::string::npos);
+    }
+}
+
+TEST_CASE("Simulated tolerance limits report progress, stop at once and state a short confidence level", "[proc_compare][SAMSIZETOL][cancel]") {
+    // oracle: separate SciPy simulation, 20000 samples: 71.2% for one limit with n = 5, 85.7% for two with n = 11
+    const auto one = run_new({}, "SAMSIZETOL", {{"Distribution", "cauchy"}, {"UpperSpec", 40.0}, {"Sided", "one-sided"}});
+    CHECK(one.scalars.at("required_n") == 5.0);
+    CHECK(one.scalars.at("simulated_confidence") == Approx(71.2).margin(2.3));
+    REQUIRE(one.warnings.size() == 1);
+    CHECK(one.warnings[0].find("large-sample") != std::string::npos);
+    const auto two = run_new({}, "SAMSIZETOL", {{"Distribution", "cauchy"}, {"Location", 10.0}, {"LowerSpec", -30.0}, {"UpperSpec", 50.0}});
+    CHECK(two.scalars.at("required_n") == 11.0);
+    CHECK(two.scalars.at("simulated_confidence") == Approx(85.7).margin(1.8));
+    CHECK(run_new({}, "SAMSIZETOL", {{"Distribution", "laplace"}, {"UpperSpec", 6.0}, {"Sided", "one-sided"}}).warnings.empty());
+
+    ProcedureRequest req;
+    req.options = {{"Distribution", "weibull"}, {"UpperSpec", 3.3}, {"Sided", "one-sided"}, {"Trials", 1000000}};
+    const auto stopped = cancel_after({}, "SAMSIZETOL", req, 300);
+    CHECK(stopped.cancelled);
+    CHECK(stopped.seconds < 1.0);
+
+    std::vector<double> seen;
+    std::string stage;
+    st::core::JobContext job;
+    job.set_progress_callback([&](double f, std::string_view text) {
+        seen.push_back(f);
+        if (stage.empty()) stage = text;
+    });
+    req.options = {{"Distribution", "cauchy"}, {"UpperSpec", 40.0}, {"Sided", "one-sided"}, {"Trials", 200000}};
+    REQUIRE(execute_procedure(*make_registry().find("SAMSIZETOL"), {}, req, job).has_value());
+    CHECK(seen.size() > 10);
+    CHECK(std::is_sorted(seen.begin(), seen.end()));
+    CHECK(seen.back() == 1.0);
+    CHECK(stage == "Simulating samples of n = 5");
+}
+
+TEST_CASE("Tolerance limit sample sizes for other distributions", "[proc_compare][SAMSIZETOL]") {
+    // Exponential, one upper limit: 2n mean ~ chi-squared(2n), so the inclusion probability can be written down
+    const auto e = run_new({}, "SAMSIZETOL", {{"Distribution", "exponential"}, {"Scale", 5.0}, {"UpperSpec", 28.0}, {"Sided", "one-sided"}});
+    CHECK(e.scalars.at("required_n") == 23.0);  // SciPy: 88.863061% for n = 22
+    CHECK(e.scalars.at("achieved_inclusion") == Approx(90.1995245134172).epsilon(1e-9));
+    CHECK(e.scalars.at("inclusion_std_error") == 0.0);
+
+    // Pareto is the exponential on a logarithmic scale; lognormal and reciprocal normal are the normal on another scale
+    const auto pareto = run_new({}, "SAMSIZETOL", {{"Distribution", "pareto"}, {"Shape", 0.2}, {"UpperSpec", std::exp(28.0)}, {"Sided", "one-sided"}});
+    CHECK(pareto.scalars.at("achieved_inclusion") == Approx(e.scalars.at("achieved_inclusion")).epsilon(1e-9));
+    const auto normal = run_new({}, "SAMSIZETOL", {{"Distribution", "normal"}, {"Mean", 5.0}, {"StdDev", 0.5}, {"LowerSpec", 3.2}, {"UpperSpec", 6.9}});
+    const auto logs = run_new({}, "SAMSIZETOL", {{"Distribution", "lognormal"}, {"Mean", 5.0}, {"StdDev", 0.5}, {"LowerSpec", std::exp(3.2)}, {"UpperSpec", std::exp(6.9)}});
+    const auto inverse = run_new({}, "SAMSIZETOL", {{"Distribution", "normal after transformation"}, {"Power", -1.0}, {"Mean", 5.0}, {"StdDev", 0.5}, {"LowerSpec", 1 / 6.9}, {"UpperSpec", 1 / 3.2}});
+    for (const auto* o : {&logs, &inverse}) {
+        CHECK(o->scalars.at("required_n") == normal.scalars.at("required_n"));
+        CHECK(o->scalars.at("achieved_inclusion") == Approx(normal.scalars.at("achieved_inclusion")).epsilon(1e-8));
+    }
+    CHECK(logs.scalars.at("upper_limit") == Approx(std::exp(normal.scalars.at("upper_limit"))));
+    CHECK(inverse.scalars.at("upper_limit") == Approx(1 / normal.scalars.at("lower_limit")));
+
+    // Simulated. oracle: separate simulation in SciPy 1.16 with its own estimates (standard error in percent as listed)
+    struct Case {
+        nlohmann::json options;
+        double n, percent, error;
+    };
+    const std::vector<Case> cases = {
+        {{{"Distribution", "cauchy"}, {"Location", 10.0}, {"Scale", 1.0}, {"LowerSpec", -30.0}, {"UpperSpec", 50.0}}, 11, 91.420, 0.198},
+        {{{"Distribution", "laplace"}, {"Location", 10.0}, {"Scale", 1.0}, {"LowerSpec", 4.0}, {"UpperSpec", 16.0}}, 30, 90.650, 0.206},
+        {{{"Distribution", "largest extreme value"}, {"Location", 10.0}, {"Scale", 1.0}, {"LowerSpec", 6.5}, {"UpperSpec", 18.0}}, 14, 91.880, 0.193},
+        {{{"Distribution", "smallest extreme value"}, {"Location", 10.0}, {"Scale", 1.0}, {"LowerSpec", 2.0}, {"UpperSpec", 13.5}}, 14, 91.880, 0.193},
+        {{{"Distribution", "weibull"}, {"Shape", 2.0}, {"Scale", 10.0}, {"LowerSpec", 0.8}, {"UpperSpec", 25.0}}, 87, 90.050, 0.386},
+        {{{"Distribution", "gamma"}, {"Shape", 3.0}, {"Scale", 2.0}, {"LowerSpec", 0.7}, {"UpperSpec", 20.0}}, 93, 90.630, 0.206},
+    };
+    for (const auto& c : cases) {
+        INFO(c.options.dump());
+        const auto o = run_new({}, "SAMSIZETOL", c.options);
+        CHECK(std::abs(o.scalars.at("required_n") - c.n) <= 1.0);
+        const double error = std::hypot(c.error, o.scalars.at("inclusion_std_error"));
+        if (o.scalars.at("required_n") == c.n) CHECK(std::abs(o.scalars.at("achieved_inclusion") - c.percent) < 4.0 * error);
+        CHECK(run_new({}, "SAMSIZETOL", c.options).scalars == o.scalars);  // the seed makes it repeatable
+    }
+
+    ProcedureRequest req;
+    req.options = {{"Distribution", "weibull"}};
+    CHECK(run_error({}, "SAMSIZETOL", req).find("specification limits") != std::string::npos);
+    req.options = {{"Distribution", "laplace"}, {"UpperSpec", 1.0}, {"Sided", "one-sided"}};
+    CHECK(run_error({}, "SAMSIZETOL", req).find("No sample size") != std::string::npos);
+    req.options = {{"Distribution", "laplace"}, {"UpperSpec", 2.4}, {"Sided", "one-sided"}, {"MaxN", 50}};
+    CHECK(run_error({}, "SAMSIZETOL", req).find("n = 50") != std::string::npos);
 }
 
 TEST_CASE("Every box plot has whiskers and lists outside points", "[proc_compare][boxplot]") {
@@ -1505,4 +2015,24 @@ TEST_CASE("Every box plot has whiskers and lists outside points", "[proc_compare
         }
         CHECK(found == 1);
     }
+}
+
+// ---- Findings of the second review ------------------------------------------------------------------
+
+TEST_CASE("Backward selection refuses a model without error degrees of freedom", "[proc_compare][GLM]") {
+    DataBook db;
+    auto& s = db.active_sheet();
+    const std::vector<double> x5 = {0.3, 1.1, -0.4, 2.0, 0.9, -1.2};
+    std::vector<double> y;
+    for (double v : x5) y.push_back(100.0 * v);
+    s.add_column(Column::make_numeric("y", y));
+    s.add_column(Column::make_numeric("x1", {1, 2, 4, 3, 7, 5}));
+    s.add_column(Column::make_numeric("x2", {2, 1, 1, 5, 3, 8}));
+    s.add_column(Column::make_numeric("x3", {5, 3, 8, 1, 1, 2}));
+    s.add_column(Column::make_numeric("x4", {1, 0, 0, 1, 5, 2}));
+    s.add_column(Column::make_numeric("x5", x5));
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y"}, {"Covariates", "x1, x2, x3, x4, x5"}};
+    req.options = {{"Stepwise", "backward"}, {"MaxSteps", 1}};
+    CHECK(run_error(db, "GLM", req).find("degrees of freedom") != std::string::npos);
 }

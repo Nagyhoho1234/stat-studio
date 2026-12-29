@@ -1,6 +1,7 @@
 #include "st/ui/databook_widget.hpp"
 
 #include "st/io/tabular_io.hpp"
+#include "st/ui/look.hpp"
 #include "st/ui/prompts.hpp"
 
 #include <QAction>
@@ -100,7 +101,7 @@ void take_rows(Datasheet& ds, const std::vector<std::size_t>& rows) {
 // =============================================================================
 ImportOptionsDialog::ImportOptionsDialog(const QString& path, bool geoEas, QWidget* parent) : QDialog(parent) {
     setWindowTitle(QStringLiteral("Import %1").arg(QFileInfo(path).fileName()));
-    resize(620, 380);
+    resizeToFit(*this, {620, 380});
     QFile f(path);
     if (f.open(QIODevice::ReadOnly)) {
         head_ = f.read(1 << 16);
@@ -343,6 +344,7 @@ void DataBookWidget::setupToolbar(QWidget* toolbarHost) {
     addBtn(QStringLiteral("Transform..."), &DataBookWidget::onTransformColumn);
     addBtn(QStringLiteral("Sort..."), &DataBookWidget::onSortColumn);
     addBtn(QStringLiteral("Find..."), &DataBookWidget::onFind);
+    makeKeyboardAccessible(*tb);
 }
 
 void DataBookWidget::showContextMenu(std::size_t sheetIndex, const QPoint& pos) {

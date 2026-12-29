@@ -4,6 +4,8 @@ st_add_library(proc_spc
         src/spc_charts_vars.cpp
         src/spc_charts_attr.cpp
         src/spc_charts_adv.cpp
+        src/spc_arima.cpp
+        src/spc_distribution.cpp
         src/spc_capability.cpp
         src/spc_gage.cpp
         src/spc_sampling_qm.cpp

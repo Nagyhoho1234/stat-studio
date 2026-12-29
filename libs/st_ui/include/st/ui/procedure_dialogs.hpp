@@ -44,6 +44,10 @@ public:
     // Closes only when every required input and option is given.
     void accept() override;
 
+protected:
+    // Enter in the variable list
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private slots:
     bool onOptions();
     void onTransform();

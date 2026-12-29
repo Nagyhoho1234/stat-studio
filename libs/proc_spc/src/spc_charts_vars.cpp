@@ -1152,6 +1152,9 @@ private:
 
 }  // namespace
 
+std::shared_ptr<st::engine::IProcedure> make_individuals_chart() { return std::make_shared<XChartProc>(); }
+std::shared_ptr<st::engine::IProcedure> make_xbar_r_chart() { return std::make_shared<XBarRChartProc>(); }
+
 void register_var_charts(ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<XBarRChartProc>());
     registry.register_procedure(std::make_shared<XBarSChartProc>());

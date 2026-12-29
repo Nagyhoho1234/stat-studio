@@ -8,6 +8,7 @@
 #include "st/math/nonparametric.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace st::proc {
@@ -2698,13 +2700,13 @@ public:
 };
 
 // ============================================================================
-// 31. SUNFLOWERPLOT — Sunflower Plot (Overplotted 2D binning)
+// 31. SUNFLOWERPLOT — Sunflower Plot
 // ============================================================================
 class SunflowerPlotProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("SUNFLOWERPLOT", "Sunflower Plot", "Plot/Scatterplots/Sunflower Plot", "Plot",
-                         "Aggregates overplotted (X, Y) points into rectangular cells drawn as bubbles sized by count (petals are not drawn).",
+                         "Counts overplotted (X, Y) points in hexagonal cells and draws each full cell as a sunflower whose petals show the count.",
                          {"sunflower", "overplot", "density"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -2714,7 +2716,13 @@ public:
         };
     }
     std::vector<OptionSpec> options() const override {
-        return {{"bins", "Grid Bins per Axis", OptionKind::Int, 12, 4, 50, true, {}, "Number of cells per axis"}};
+        return {
+            {"bins", "Number of Bins per Axis", OptionKind::Int, 50, 4, 200, true, {}, "Hexagons along each axis"},
+            {"min_frequency", "Minimum Bin Frequency", OptionKind::Int, 3, 1, 1000000, true, {},
+             "Cells with fewer observations show them as single points"},
+            {"randomize_angles", "Randomize Angles of Petals", OptionKind::Bool, false, 0, 0, false, {},
+             "Start each sunflower at a random angle instead of upright"}
+        };
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
@@ -2724,64 +2732,159 @@ public:
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
-                                          st::core::JobContext&) const override {
+                                          st::core::JobContext& job) const override {
         auto mn = get_multi_numeric(db, req, {pick_input(req, {"X"}), pick_input(req, {"Y", "Data"})});
         if (!mn) return mn.error();
         const std::size_t n = mn->row_indices.size();
         if (n < 2) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need >=2 points.");
-        const auto nb = bounded_int(req, "bins", 12, 4, 50);
+        const auto nb = bounded_int(req, "bins", 50, 4, 200);
         if (!nb) return nb.error();
+        const auto least = bounded_int(req, "min_frequency", 3, 1, 1000000);
+        if (!least) return least.error();
         const int bins = *nb;
-        const auto sx = st::math::compute_summary_stats(mn->cols[0]);
-        const auto sy = st::math::compute_summary_stats(mn->cols[1]);
-        const double dx = sx.range > 0.0 ? sx.range / static_cast<double>(bins) : 1.0;
-        const double dy = sy.range > 0.0 ? sy.range / static_cast<double>(bins) : 1.0;
+        const bool random = req.option_bool("randomize_angles", false);
+        const auto& xs = mn->cols[0];
+        const auto& ys = mn->cols[1];
+        const auto axis = [](const std::vector<double>& v) {
+            const auto [lo, hi] = std::minmax_element(v.begin(), v.end());
+            const double span = 0.5 * *hi - 0.5 * *lo;  // half, so that it cannot overflow
+            return std::tuple{*lo, *hi, span > 0.0 ? span : (*lo != 0.0 ? 0.05 * std::abs(*lo) : 0.5)};
+        };
+        const auto [x_lo, x_hi, x_half] = axis(xs);
+        const auto [y_lo, y_hi, y_half] = axis(ys);
+        // bins columns and bins rows of upright hexagons; odd rows are shifted by half a cell. In the units (u, v)
+        // the centres are (i + (j odd) / 2, j), a cell is 1 wide and 4/3 high, and the data fill the whole grid.
+        const double dx = 2.0 * (x_half / (bins - 0.5)), dy = 2.0 * (y_half / (bins - 1.0));
 
-        std::map<std::pair<int, int>, std::int64_t> cell_counts;
+        struct Cell {
+            std::int64_t count{0};
+            std::vector<std::size_t> points;  // kept while there are fewer than the minimum
+        };
+        std::map<std::pair<int, int>, Cell> cells;  // (row, column)
         for (std::size_t i = 0; i < n; ++i) {
-            const int ix = std::clamp(static_cast<int>((mn->cols[0][i] - sx.minimum) / dx), 0, bins - 1);
-            const int iy = std::clamp(static_cast<int>((mn->cols[1][i] - sy.minimum) / dy), 0, bins - 1);
-            ++cell_counts[{ix, iy}];
+            if (i % 8192 == 0) job.throw_if_cancelled();
+            const double u = 2.0 * ((0.5 * xs[i] - 0.5 * x_lo) / dx), v = 2.0 * ((0.5 * ys[i] - 0.5 * y_lo) / dy);
+            std::pair<int, int> best{0, 0};
+            double nearest = std::numeric_limits<double>::infinity();
+            const int below = std::clamp(static_cast<int>(v), 0, bins - 1);
+            for (int j = below; j <= std::min(below + 1, bins - 1); ++j) {
+                const double shift = j % 2 ? 0.5 : 0.0;
+                const int k = std::clamp(static_cast<int>(std::floor(u - shift + 0.5)), 0, bins - 1);
+                const double du = u - shift - k, dv = v - j;
+                const double d = du * du + 0.75 * dv * dv;  // a regular hexagon 1 wide has rows sqrt(3)/2 apart
+                if (d < nearest) {
+                    nearest = d;
+                    best = {j, k};
+                }
+            }
+            auto& c = cells[best];
+            if (++c.count < *least) c.points.push_back(i);
+            else c.points.clear();
         }
 
         TableOutput tbl;
         tbl.key = "table";
         tbl.title = "Sunflower Cell Counts";
-        tbl.headers = {"Center X", "Center Y", "Count"};
+        tbl.headers = {"Center X", "Center Y", "Count", "Petals", "Observations per Petal"};
         PlotSpec p;
         p.key = "plot";
         p.title = "Sunflower Plot: " + mn->names[1] + " vs " + mn->names[0];
-        p.kind = PlotKind::Bubble;
+        p.subtitle = "Number of observations: " + std::to_string(n);
+        p.kind = PlotKind::Scatter;
         p.x_label = mn->names[0];
         p.y_label = mn->names[1];
-        PlotSeries s;
-        s.name = "Cell Count";
-        s.kind = PlotKind::Bubble;
-        s.color = "#D97706";
-        std::int64_t max_cnt = 0;
-        for (const auto& [cell, cnt] : cell_counts) {
-            const double cx = sx.minimum + (static_cast<double>(cell.first) + 0.5) * dx;
-            const double cy = sy.minimum + (static_cast<double>(cell.second) + 0.5) * dy;
-            tbl.rows.push_back({cx, cy, cnt});
-            s.x.push_back(cx);
-            s.y.push_back(cy);
-            s.z.push_back(static_cast<double>(cnt));
-            s.size.push_back(5.0 + 4.0 * std::sqrt(static_cast<double>(cnt)));
-            max_cnt = std::max(max_cnt, cnt);
+        PlotSeries single;
+        single.name = "Single observations";
+        single.kind = PlotKind::Scatter;
+        single.color = kRayColor;
+        single.marker_size = 4.0;
+
+        std::array<bool, kFlowers.size()> shown{};
+        std::uint64_t state = 0x9E3779B97F4A7C15ULL;  // fixed start: the same data give the same picture
+        std::int64_t max_cnt = 0, flowers = 0;
+        for (const auto& [at, cell] : cells) {
+            const auto [row, col] = at;
+            // In two halves: the whole offset can overflow although the centre does not
+            const double right = 0.5 * (col + (row % 2 ? 0.5 : 0.0)) * dx, up = 0.5 * row * dy;
+            const double cx = (x_lo + right) + right, cy = (y_lo + up) + up;
+            max_cnt = std::max(max_cnt, cell.count);
+            if (cell.count < *least) {
+                tbl.rows.push_back({cx, cy, cell.count, std::monostate{}, std::monostate{}});
+                for (const auto i : cell.points) {
+                    single.x.push_back(xs[i]);
+                    single.y.push_back(ys[i]);
+                    single.row_indices.push_back(mn->row_indices[i]);
+                }
+                continue;
+            }
+            ++flowers;
+            const auto kind = static_cast<std::size_t>(std::find_if(kFlowers.begin(), kFlowers.end(), [&](const auto& f) { return cell.count <= f.most; }) - kFlowers.begin());
+            const auto& flower = kFlowers[kind];
+            shown[kind] = true;
+            const std::int64_t petals = (cell.count + flower.per_petal / 2) / flower.per_petal;
+            tbl.rows.push_back({cx, cy, cell.count, petals, flower.per_petal});
+
+            PlotShape s;
+            s.name = std::to_string(cell.count) + " observations";
+            s.fill = flower.color;
+            s.line_color = flower.color;  // closes the seams between neighbours
+            s.line_width = 0.5;
+            s.ray_color = kRayColor;
+            static constexpr double kCorner[6][2] = {{0.0, 2.0 / 3}, {0.5, 1.0 / 3}, {0.5, -1.0 / 3}, {0.0, -2.0 / 3}, {-0.5, -1.0 / 3}, {-0.5, 1.0 / 3}};
+            std::vector<double> ring;
+            for (const auto& c : kCorner) ring.insert(ring.end(), {cx + c[0] * dx, cy + c[1] * dy});
+            s.rings.push_back(std::move(ring));
+            double start = 0.0;
+            if (random) {
+                state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+                start = static_cast<double>(state >> 40) / 16777216.0;
+            }
+            // Beyond this many petals neighbouring rays merge into a solid disc.
+            const std::int64_t drawn = std::min<std::int64_t>(petals, 720);
+            for (std::int64_t k = 0; k < drawn; ++k) {
+                const double a = 2.0 * kPi * (static_cast<double>(k) + start) / static_cast<double>(drawn);  // clockwise from the top
+                // The hexagon 1 wide has its sides half a unit from the centre; the rays end just inside.
+                const double r = 0.46;
+                s.rays.insert(s.rays.end(), {cx, cy, cx + r * std::sin(a) * dx, cy + r * std::cos(a) * dy / std::sqrt(0.75)});
+            }
+            p.shapes.push_back(std::move(s));
         }
-        p.series.push_back(std::move(s));
+        for (std::size_t k = 0; k < kFlowers.size(); ++k) {
+            if (shown[k]) {
+                p.legend.push_back({kFlowers[k].per_petal == 1 ? "1 petal = 1 obs." : "1 petal = " + std::to_string(kFlowers[k].per_petal) + " obs.", kFlowers[k].color});
+            }
+        }
+        if (!single.x.empty() || p.shapes.empty()) p.series.push_back(std::move(single));
+        p.has_x_bounds = p.has_y_bounds = true;
+        p.x_min = std::max(x_lo - dx, std::numeric_limits<double>::lowest());
+        p.x_max = std::min(x_hi + dx, std::numeric_limits<double>::max());
+        p.y_min = std::max(y_lo - dy, std::numeric_limits<double>::lowest());
+        p.y_max = std::min(y_hi + dy, std::numeric_limits<double>::max());
 
         ProcedureOutput out;
         out.procedure_id = "SUNFLOWERPLOT";
         out.title = p.title;
-        out.scalars["occupied_cells"] = static_cast<double>(cell_counts.size());
+        note_dropped(out, mn->dropped_rows);
+        out.scalars["occupied_cells"] = static_cast<double>(cells.size());
         out.scalars["max_cell_count"] = static_cast<double>(max_cnt);
+        out.scalars["sunflowers"] = static_cast<double>(flowers);
         out.tables.push_back(std::move(tbl));
         out.plots.push_back(std::move(p));
-        out.analysis_summary = "Sunflower plot aggregated " + std::to_string(n) + " points into " +
-                               std::to_string(cell_counts.size()) + " occupied cells (max count = " + std::to_string(max_cnt) + ").";
+        out.analysis_summary = "Sunflower plot of " + std::to_string(n) + " points in " + std::to_string(cells.size()) +
+                               " occupied cells (max count = " + std::to_string(max_cnt) + "); " + std::to_string(flowers) +
+                               " of them hold at least " + std::to_string(*least) + " and are drawn as sunflowers.";
         return out;
     }
+
+private:
+    struct Flower {
+        std::int64_t most;       // largest count of this kind
+        std::int64_t per_petal;  // observations
+        const char* color;
+    };
+    static constexpr std::array<Flower, 4> kFlowers = {{{10, 1, "#FDE047"}, {94, 7, "#4ADE80"}, {658, 49, "#E879F9"},
+                                                        {std::numeric_limits<std::int64_t>::max(), 343, "#FB923C"}}};
+    static constexpr const char* kRayColor = "#1E3A8A";
 };
 
 // ============================================================================

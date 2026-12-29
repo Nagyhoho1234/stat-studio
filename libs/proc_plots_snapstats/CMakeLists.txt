@@ -3,6 +3,9 @@ st_add_library(proc_plots_snapstats
         src/plots_helpers.cpp
         src/plots_basic.cpp
         src/plots_multiv.cpp
+        src/maps.cpp
+        src/map_data.cpp
+        src/map_procs.cpp
         src/snapstats.cpp
         src/statlets_tools.cpp
         src/script_bridge.cpp

@@ -100,7 +100,11 @@ double c_quantile(bool ok, const D& d, double p, double lo = -kInf, double hi = 
     if (!ok || !(p >= 0.0 && p <= 1.0)) return kNaN;
     if (p == 0.0) return lo;
     if (p == 1.0) return hi;
-    return boost::math::quantile(d, p);
+    try {
+        return boost::math::quantile(d, p);
+    } catch (const std::exception&) {  // some versions of Boost throw when the quantile is too small for a double
+        return lo == 0.0 && c_cdf(true, d, std::numeric_limits<double>::min(), 0.0) >= p ? 0.0 : kNaN;
+    }
 }
 
 // Discrete distributions on 0..hi.

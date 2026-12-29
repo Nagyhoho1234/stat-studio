@@ -1,15 +1,20 @@
 // =============================================================================
 //  spc_milstd_tables.cpp — military acceptance sampling tables
 //
-//  MIL-STD-105E (10 May 1989), Tables I, II, III and IV: transcribed from the scan of
-//    MIL-STD-105D (29 April 1963) at law.resource.org and compared with the scan of
-//    MIL-STD-105E at everyspec.com. Tables I and II were compared cell by cell; for the
-//    double and multiple plans the operating characteristics were also checked against
-//    the corresponding single plans.
-//  MIL-STD-414 (11 June 1957), Tables A-1, A-2, B-1 to B-4 and D-1 to D-4: scan at
-//    everyspec.com. The k and M values of each plan were checked against each other.
-//  MIL-STD-1916 (1 April 1996), Tables I to IV: scan and text at everyspec.com, checked
-//    against the worked examples of the product specification.
+//  The military standards are works of the United States government, in the public domain.
+//  Every cell was read from page images and compared with this file (December 2026).
+//  MIL-STD-105E (10 May 1989), Tables I, II, III and IV: scan of MIL-STD-105D (29 April 1963)
+//    at law.resource.org; the scan of MIL-STD-105E at everyspec.com has the same tables.
+//  MIL-STD-414 (11 June 1957), Tables A-1, A-2, B-1 to B-4 and D-1 to D-4: scan at archive.org.
+//    Second source for B-3 and D-3: RDT F 2-7T (US Atomic Energy Commission, 1973; osti.gov).
+//    Table D-3 has two misprinted sample sizes, 6 for C at AQL 4.0 and 39 for M at AQL 6.5. The
+//    2 and 29 used here are in Tables D-1 and D-4 and agree with the factor v printed beside them.
+//  MIL-STD-1916 (1 April 1996), Tables I to IV: everyspec.com. Second source for Tables II to
+//    IV: MIL-HDBK-1916, Tables D-XXVII to D-XXIX.
+//  Revised scheme (ANSI/ASQC Z1.9-1980): that standard is copyrighted and was not used. Its code
+//    letters and sample sizes are reproduced in Tables III and IV of J. K. Cook, "Revision to
+//    Military Standard 414", Naval Postgraduate School, 1983 (DTIC ADA136785, a US government
+//    report). See plan_414_revised for the acceptance constants.
 // =============================================================================
 #include "spc_milstd_tables.hpp"
 
@@ -302,12 +307,25 @@ constexpr std::array<std::array<VariablesCell, 14>, 16> kKnownSigma = {{
 constexpr std::string_view kReducedUnknown = "BBBBCDEFFGHHIJMN";
 constexpr std::string_view kReducedKnown = "----CDEFFGHHIJMN";
 
+// ---- Revised scheme -------------------------------------------------------------
+// Code letters for levels S3, S4, I, II, III (Cook 1983, Table III).
+constexpr std::array<double, 15> kLotUpperRevised = {8, 15, 25, 50, 90, 150, 280, 400, 500, 1200, 3200, 10000, 35000, 150000, 500000};
+constexpr std::array<const char*, 16> kCodeRevised = {
+    "BBBBC", "BBBBD", "BBBCE", "BBCDF", "BBDEG", "BCEFH", "BDFGI", "CEGHJ",
+    "CEGIJ", "DFHJK", "EGIKL", "FHJLM", "GIKMN", "HJLNP", "HKMPP", "HKNPP"};
+// The revised letters, and the letters of 1957 with the same sample sizes (Cook 1983, Table IV,
+// variability unknown and known). The AQL columns 0.04, 0.065 and 15 were dropped.
+constexpr std::string_view kLettersRevised = "BCDEFGHIJKLMNP";
+constexpr std::string_view kRevisedSource = "BCDEFGHIKMNOPQ";
+constexpr size_t kFirstAqlRevised = 2;
+constexpr size_t kLastAqlRevised = 12;
+
 // ---- MIL-STD-1916 -------------------------------------------------------------
 constexpr std::array<double, 10> kLotUpper1916 = {170, 288, 544, 960, 1632, 3072, 5440, 9216, 17408, 30720};
 
 // Table I: code letters for verification levels VII, VI, V, IV, III, II, I.
 constexpr std::array<const char*, 11> kCode1916 = {
-    "AAAAAAA", "AAAAAAB", "AAAAABC", "AAAABCD", "AAABCDE", "AABCDEE", 
+    "AAAAAAA", "AAAAAAB", "AAAAABC", "AAAABCD", "AAABCDE", "AABCDEE",
     "ABCDEEE", "BCDEEEE", "CDEEEEE", "DEEEEEE", "EEEEEEE"};
 
 // Columns of the following tables: T, VII, VI, V, IV, III, II, I, R. Tightened inspection uses
@@ -467,6 +485,38 @@ Result<VariablesPlan> plan_414(double lot_size, const std::string& level, double
     return st::core::make_error(ErrorCode::InvalidArgument, "Not available: MIL-STD-414 has no plan for this combination.");
 }
 
+Result<VariablesPlan> plan_414_revised(double lot_size, const std::string& level, double aql, bool sigma_known) {
+    constexpr std::array<std::string_view, 5> levels = {"S3", "S4", "I", "II", "III"};
+    const auto lv = std::find(levels.begin(), levels.end(), level);
+    if (lv == levels.end()) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "The revised code letters have the inspection levels S3, S4, I, II and III; II is the usual one.");
+    }
+    size_t col = kFirstAqlRevised;
+    while (col <= kLastAqlRevised && std::abs(kAql414[col] - aql) > 1e-9) ++col;
+    if (col > kLastAqlRevised) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "Not available: the revised scheme has plans for an AQL of 0.10, 0.15, 0.25, 0.40, 0.65, 1.0, 1.5, 2.5, 4.0, "
+            "6.5 or 10%.");
+    }
+
+    VariablesPlan plan;
+    plan.aql = kAql414[col];
+    const char code = kCodeRevised[lot_row(lot_size, kLotUpperRevised)][lv - levels.begin()];
+    plan.letter_table = std::string(1, code);
+    const auto& table = sigma_known ? kKnownSigma : kUnknownSigma;
+    for (size_t row = kLettersRevised.find(code); row < kLettersRevised.size(); ++row) {
+        const VariablesCell& cell = table[kLetters414.find(kRevisedSource[row])][col];
+        if (cell.n == 0) continue;
+        plan.letter = std::string(1, kLettersRevised[row]);
+        plan.n = cell.n;
+        plan.k = cell.k;
+        plan.m = cell.m;
+        return plan;
+    }
+    return st::core::make_error(ErrorCode::InvalidArgument, "Not available: the revised scheme has no plan for this combination.");
+}
+
 Plan1916 plan_1916(double lot_size, int level, Inspection inspection) {
     const size_t vl = static_cast<size_t>(std::clamp(level, 1, 7));
     Plan1916 plan;
@@ -474,14 +524,24 @@ Plan1916 plan_1916(double lot_size, int level, Inspection inspection) {
     const size_t row = static_cast<size_t>(plan.letter - 'A');
     size_t col = 8 - vl;
     if (inspection == Inspection::Tightened) --col;
+    // Table IV, note 2: there is no reduced plan in the screening phase.
+    plan.clearance = kClearance[row][col];
     if (inspection == Inspection::Reduced) ++col;
     plan.n_attributes = kAttributeN[row][col];
     plan.n_variables = kVariablesN[row][col];
     plan.k = kVariablesK[row][col];
     plan.f = kVariablesF[row][col];
-    plan.clearance = kClearance[row][col];
     plan.sampling_fraction = kFraction[row + col];
     return plan;
+}
+
+double min_sampling_fraction_1916(int n_attributes, int clearance) {
+    const double na = n_attributes;
+    const double i = clearance;
+    const double s1 = (na + 1.0) * std::exp(na * std::log1p(1.0 / na));
+    const double s2 = (i + 1.0) * std::exp(i * std::log1p(1.0 / i));
+    const double s3 = std::exp(-i * std::log1p(-1.0 / s1));
+    return (s1 - 1.0) / (s2 * s3);
 }
 
 }  // namespace st::proc::spc::milstd

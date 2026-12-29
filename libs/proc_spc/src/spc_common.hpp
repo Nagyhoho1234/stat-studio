@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -366,8 +367,12 @@ struct NumericMatrixData {
 
 // Register helper lambdas across SPC translation units.
 void register_var_charts(st::engine::ProcedureRegistry& registry);
+// The same charts for the capability analyses.
+[[nodiscard]] std::shared_ptr<st::engine::IProcedure> make_individuals_chart();
+[[nodiscard]] std::shared_ptr<st::engine::IProcedure> make_xbar_r_chart();
 void register_attr_charts(st::engine::ProcedureRegistry& registry);
 void register_adv_charts(st::engine::ProcedureRegistry& registry);
+void register_arima_chart(st::engine::ProcedureRegistry& registry);
 void register_capability_procs(st::engine::ProcedureRegistry& registry);
 void register_gage_procs(st::engine::ProcedureRegistry& registry);
 void register_sampling_qm_procs(st::engine::ProcedureRegistry& registry);

@@ -89,7 +89,7 @@ const std::vector<double> kShock = {6700, 6950, 7820, 8790, 9120, 9660, 9820, 11
 // 0 = failure, 1 = censored, as in the documentation
 std::vector<double> shock_censored() {
     std::vector<double> c(kShock.size(), 1.0);
-    for (size_t i : {0, 4, 12, 14, 18, 19, 26, 30, 31, 33, 35}) c[i] = 0.0;
+    for (int i : {0, 4, 12, 14, 18, 19, 26, 30, 31, 33, 35}) c[static_cast<size_t>(i)] = 0.0;
     return c;
 }
 
@@ -319,7 +319,7 @@ TEST_CASE("Saved series have the length of the sheet", "[proc_forecast_life][tim
     const auto db = book({{"y", y}});
     const std::vector<std::pair<std::string, json>> runs = {{"TSSMOOTH", {{"Method", "SES"}}},
                                                             {"TSDECOMP", {{"SeasonLength", 4}}},
-                                                            {"X13ARIMASEATS", {{"SeasonLength", 4}, {"HendersonLength", "9"}}}};
+                                                            {"X13ARIMASEATS", {{"SeasonLength", 4}, {"HendersonLength", "9"}, {"Method", "X11Filters"}}}};
     for (const auto& [id, opt] : runs) {
         const auto out = run(id, db, {{"Data", "y"}}, opt);
         REQUIRE_FALSE(out.saveable_columns.empty());
@@ -345,7 +345,7 @@ TEST_CASE("Seasonal adjustment is exact for a pure seasonal pattern, partial yea
     const std::vector<double> pattern = {.7, .8, .9, 1, 1.1, 1.2, 1.3, 1.2, 1.1, 1, .9, .8};
     for (size_t n : {60u, 63u, 66u}) {
         const auto y = generate(n, [&](double i) { return 100 * pattern[static_cast<size_t>(i) % 12]; });
-        const auto out = run("X13ARIMASEATS", book({{"y", y}}), {{"Data", "y"}});
+        const auto out = run("X13ARIMASEATS", book({{"y", y}}), {{"Data", "y"}}, {{"Method", "X11Filters"}});
         for (size_t i = 0; i < n; ++i) {
             CHECK(cell(out, "components", i, "Seasonal Factor") == Approx(pattern[i % 12]).epsilon(1e-9));
             CHECK(cell(out, "components", i, "Seasonally Adjusted") == Approx(100.0).epsilon(1e-9));
@@ -355,8 +355,8 @@ TEST_CASE("Seasonal adjustment is exact for a pure seasonal pattern, partial yea
     const auto noisy = generate(72, [&](double i) { return (100 + i + 3 * std::sin(i * 1.7)) * pattern[static_cast<size_t>(i) % 12]; });
     std::vector<double> scaled;
     for (double v : noisy) scaled.push_back(1000 * v);
-    CHECK(run("X13ARIMASEATS", book({{"y", noisy}}), {{"Data", "y"}}).scalars.at("ic_ratio") ==
-          Approx(run("X13ARIMASEATS", book({{"y", scaled}}), {{"Data", "y"}}).scalars.at("ic_ratio")).epsilon(1e-9));
+    CHECK(run("X13ARIMASEATS", book({{"y", noisy}}), {{"Data", "y"}}, {{"Method", "X11Filters"}}).scalars.at("ic_ratio") ==
+          Approx(run("X13ARIMASEATS", book({{"y", scaled}}), {{"Data", "y"}}, {{"Method", "X11Filters"}}).scalars.at("ic_ratio")).epsilon(1e-9));
 }
 
 TEST_CASE("Multiplicative models need positive data", "[proc_forecast_life][timeseries]") {
@@ -364,7 +364,7 @@ TEST_CASE("Multiplicative models need positive data", "[proc_forecast_life][time
     CHECK_FALSE(try_run("TSDECOMP", db, {{"Data", "y"}}, {{"Multiplicative", true}}).has_value());
     CHECK_FALSE(try_run("TSSMOOTH", db, {{"Data", "y"}}, {{"Method", "HoltWinters"}, {"Multiplicative", true}}).has_value());
     CHECK_FALSE(try_run("TSFORECAST", db, {{"Data", "y"}}, {{"Model", "HoltWinters"}, {"Multiplicative", true}}).has_value());
-    const auto x = run("X13ARIMASEATS", db, {{"Data", "y"}}, {{"SeasonLength", 4}});
+    const auto x = run("X13ARIMASEATS", db, {{"Data", "y"}}, {{"SeasonLength", 4}, {"Method", "X11Filters"}});
     CHECK_FALSE(x.warnings.empty());
 }
 

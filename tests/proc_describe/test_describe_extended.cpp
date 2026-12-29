@@ -445,7 +445,8 @@ TEST_CASE("PROBDIST rejects parameters outside their range", "[proc_describe]") 
 
 TEST_CASE("PROBDIST survives extreme parameters in reasonable time", "[proc_describe]") {
     const st::model::DataBook db;
-    for (const auto& dist : registry().find("PROBDIST")->options().front().enum_choices) {
+    const auto options = registry().find("PROBDIST")->options();
+    for (const auto& dist : options.front().enum_choices) {
         for (const double big : {1e-100, 1e-6, 3.0, 1e5, 1e9, 1e100}) {
             for (int slot = 1; slot <= 4; ++slot) {
                 const json o = {{"distribution", dist}, {"param" + std::to_string(slot), big}};

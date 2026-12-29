@@ -4,6 +4,9 @@
 // =============================================================================
 
 #include "describe_association.hpp"
+#include "describe_charts.hpp"
+#include "describe_fitpanes.hpp"
+#include "describe_groups.hpp"
 #include "describe_helpers.hpp"
 
 #include "st/engine/registry.hpp"
@@ -47,57 +50,6 @@ void drop_undefined_scalars(ProcedureOutput& out) {
 std::string dropped_rows_note(std::size_t count) {
     return "Rows omitted because of missing values: " + std::to_string(count);
 }
-
-// Box-and-whisker data: one entry per group with lower/upper = quartiles, extra = median, y = mean and
-// size/z = whisker ends. Whiskers reach the most extreme values within 1.5 interquartile ranges of the box;
-// values beyond them form a separate scatter series.
-class BoxSeries {
-public:
-    explicit BoxSeries(const std::string& color) {
-        box_.name = "Box & Whisker";
-        box_.kind = PlotKind::BoxWhisker;
-        box_.color = color;
-        outside_.name = "Outside points";
-        outside_.kind = PlotKind::Scatter;
-        outside_.color = color;
-    }
-
-    // rows: source row of each value, or empty when unknown.
-    void add(const std::string& label, const st::math::SummaryStats& stats, const std::vector<double>& values,
-             const std::vector<std::size_t>& rows = {}) {
-        const double position = static_cast<double>(box_.x.size() + 1);
-        const double reach = 1.5 * stats.iqr;
-        double low = stats.q1, high = stats.q3;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            const double v = values[i];
-            if (v < stats.q1 - reach || v > stats.q3 + reach) {
-                outside_.x.push_back(position);
-                outside_.y.push_back(v);
-                if (!rows.empty()) outside_.row_indices.push_back(rows[i]);
-            } else {
-                low = std::min(low, v);
-                high = std::max(high, v);
-            }
-        }
-        box_.x.push_back(position);
-        box_.y.push_back(stats.mean);
-        box_.lower.push_back(stats.q1);
-        box_.upper.push_back(stats.q3);
-        box_.extra.push_back(stats.median);
-        box_.size.push_back(low);
-        box_.z.push_back(high);
-        box_.labels.push_back(label);
-    }
-
-    void append_to(PlotSpec& plot) {
-        plot.series.push_back(std::move(box_));
-        if (!outside_.x.empty()) plot.series.push_back(std::move(outside_));
-    }
-
-private:
-    PlotSeries box_;
-    PlotSeries outside_;
-};
 
 using st::math::Alternative;
 
@@ -196,7 +148,11 @@ public:
              "The same seed gives the same bootstrap intervals"},
             {"nbins", "Histogram bins (0=auto)", OptionKind::Int, nullptr, 0.0, 200.0, true, {}, "Number of histogram/frequency table classes; blank = system preference"},
             {"trim_pct", "Trimmed mean (%)", OptionKind::Double, nullptr, 0.0, 45.0, true, {}, "Trimming percentage for each tail; blank = system preference"},
-            {"winsor_pct", "Winsorized (%)", OptionKind::Double, nullptr, 0.0, 45.0, true, {}, "Winsorizing percentage for each tail; blank = system preference"}
+            {"winsor_pct", "Winsorized (%)", OptionKind::Double, nullptr, 0.0, 45.0, true, {}, "Winsorizing percentage for each tail; blank = system preference"},
+            {"percentile_list", "Percentiles", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Up to 50 comma-separated percentages between 0 and 100, 0 = none; blank = the standard list"},
+            {"percentile_limits", "Include normal limits", OptionKind::Bool, false, 0.0, 0.0, false, {},
+             "Confidence limits for the percentiles assuming a normal distribution; follow the confidence level and interval type"}
         };
     }
 
@@ -222,7 +178,14 @@ public:
         return {
             {"standardized", "Standardized values (Z-scores)", "Z_SCORE", "Centered and scaled by sample SD"},
             {"residuals", "Residuals (x - mean)", "RESIDUAL", "Deviations from sample mean"},
-            {"ranks", "Average ranks", "RANK", "1-based average ranks with tie handling"}
+            {"ranks", "Average ranks", "RANK", "1-based average ranks with tie handling"},
+            {"statistics", "Summary statistics", "STATS", "Values of the Summary Statistics table"},
+            {"statistic_labels", "Statistic labels", "STATLABELS", "Labels of the Summary Statistics table"},
+            {"percentiles", "Percentiles", "PERCENTILES", "Values of the Percentiles table"},
+            {"frequencies", "Frequencies", "FREQS", "Class frequencies"},
+            {"cum_frequencies", "Cumulative frequencies", "CUMFREQS", "Cumulative class frequencies"},
+            {"rel_frequencies", "Relative frequencies", "RELFREQS", "Relative class frequencies"},
+            {"cum_rel_frequencies", "Cum. rel. frequencies", "CUMRELFREQS", "Cumulative relative class frequencies"}
         };
     }
 
@@ -299,7 +262,7 @@ public:
         }
 
         // 1. All 33 Summary Statistics Table
-        if (request.output_enabled("summary")) {
+        {
             TableOutput t;
             t.key = "summary";
             t.title = "Summary Statistics for " + col.name;
@@ -342,20 +305,58 @@ public:
             if (col.missing_count > 0) {
                 t.footnotes.push_back("Missing values excluded: " + std::to_string(col.missing_count));
             }
-            out.tables.push_back(std::move(t));
+            std::vector<std::string> labels;
+            std::vector<double> values;
+            for (const auto& row : t.rows) {
+                labels.push_back(std::get<std::string>(row[0]));
+                const auto* v = std::get_if<double>(&row[1]);
+                const auto* c = std::get_if<std::int64_t>(&row[1]);
+                values.push_back(v ? *v : c ? static_cast<double>(*c) : std::numeric_limits<double>::quiet_NaN());
+            }
+            out.saveable_columns.push_back({"statistics", st::model::Column::make_numeric("STATS_" + col.name, std::move(values))});
+            out.saveable_columns.push_back({"statistic_labels", st::model::Column::make_text("STATLABELS_" + col.name, std::move(labels))});
+            if (request.output_enabled("summary")) out.tables.push_back(std::move(t));
         }
 
         // 2. Percentiles Table
-        if (request.output_enabled("percentiles")) {
+        {
             TableOutput t;
             t.key = "percentiles";
             t.title = "Percentiles for " + col.name;
             t.headers = {"Percent", "Percentile"};
-            const std::vector<double> pcts = {0.1, 1.0, 5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0, 99.9};
-            for (double p : pcts) {
-                t.rows.push_back({p, st::math::percentile_sorted(sorted, p)});
+            std::vector<double> pcts = {0.1, 1.0, 5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0, 99.9};
+            const std::string list = request.option_str("percentile_list", "");
+            if (list.find_first_not_of(" \t") != std::string::npos) {
+                const auto parsed = parse_number_list(list, "percentile_list", 50);
+                if (!parsed) return parsed.error();
+                pcts = *parsed;
+                std::erase(pcts, 0.0);
+                for (double p : pcts) {
+                    if (!(p > 0.0 && p < 100.0)) {
+                        return st::core::make_error(st::core::ErrorCode::InvalidArgument, "percentile_list must hold percentages between 0 and 100");
+                    }
+                }
             }
-            out.tables.push_back(std::move(t));
+            const bool limits = request.option_bool("percentile_limits", false);
+            if (limits) {
+                if (!upper_only) t.headers.push_back("Lower Limit");
+                if (!lower_only) t.headers.push_back("Upper Limit");
+                t.footnotes.push_back("Output includes " + fmt_num(conf * 100.0, 4) + "% normal confidence " +
+                                      (lower_only || upper_only ? "bounds." : "limits."));
+                if (n < 2) t.footnotes.push_back("The limits are not computable from a single value.");
+            }
+            const double z = st::math::normal_quantile(1.0 - ((lower_only || upper_only) ? alpha : 0.5 * alpha));
+            std::vector<double> values;
+            for (double p : pcts) {
+                values.push_back(st::math::percentile_sorted(sorted, p));
+                t.rows.push_back({p, values.back()});
+                if (!limits) continue;
+                const auto l = percentile_normal_limits(stats.mean, stats.stddev, nd, p / 100.0, z);
+                if (!upper_only) t.rows.back().push_back(num_cell(l.lower));
+                if (!lower_only) t.rows.back().push_back(num_cell(l.upper));
+            }
+            out.saveable_columns.push_back({"percentiles", st::model::Column::make_numeric("PERCENTILES_" + col.name, std::move(values))});
+            if (request.output_enabled("percentiles")) out.tables.push_back(std::move(t));
         }
 
         // 3. Confidence Intervals (Mean, Sigma, Median)
@@ -482,6 +483,20 @@ public:
 
         // 5. Frequency table
         const auto hist = st::math::compute_histogram(sorted, nbins_opt);
+        if (!hist.midpoints.empty()) {
+            std::vector<double> freq, cumulative, relative;
+            double total = 0.0;
+            for (std::size_t i = 0; i < hist.counts.size(); ++i) {
+                freq.push_back(static_cast<double>(hist.counts[i]));
+                cumulative.push_back(total += freq.back());
+                relative.push_back(hist.rel_freq[i]);
+            }
+            using st::model::Column;
+            out.saveable_columns.push_back({"frequencies", Column::make_numeric("FREQS_" + col.name, std::move(freq))});
+            out.saveable_columns.push_back({"cum_frequencies", Column::make_numeric("CUMFREQS_" + col.name, std::move(cumulative))});
+            out.saveable_columns.push_back({"rel_frequencies", Column::make_numeric("RELFREQS_" + col.name, std::move(relative))});
+            out.saveable_columns.push_back({"cum_rel_frequencies", Column::make_numeric("CUMRELFREQS_" + col.name, {hist.cum_freq.begin(), hist.cum_freq.end()})});
+        }
         if (request.output_enabled("frequency_table") && !hist.midpoints.empty()) {
             TableOutput t;
             t.key = "frequency_table";
@@ -779,14 +794,34 @@ public:
         return {
             {"Data", "Data columns", InputKind::NumericColumnList, true, "Two or more numeric columns", ""},
             {"PartialOut", "Partial out (optional)", InputKind::NumericColumnList, false,
-             "Data columns whose effect is removed from the partial correlations; blank = all other variables", ""}
+             "Data columns whose effect is removed from the partial correlations; blank = all other variables", ""},
+            {"Labels", "Glyph labels (optional)", InputKind::AnyColumn, false, "Labels of the star and sun ray plots; blank = row numbers", ""},
+            {"PointCodes", "Point codes (optional)", InputKind::AnyColumn, false, "Colors of the points of the scatterplot matrix", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
             {"confidence_level", "Confidence level (%)", OptionKind::Double, nullptr, 50.0, 99.99, true, {},
-             "Confidence level for the means and standard deviations; blank = system preference"}
+             "Confidence level for the means and standard deviations; blank = system preference"},
+            {"data_inclusion", "Data inclusion", OptionKind::Enum, "CompleteCases", 0.0, 0.0, false, {"CompleteCases", "AllData"},
+             "CompleteCases: only rows without a missing value; AllData: every value, and every complete pair for each correlation"},
+            {"rank_method", "Rank correlations to save", OptionKind::Enum, "Spearman", 0.0, 0.0, false, {"Spearman", "Kendall"}, ""},
+            {"plot_correlation", "Type of correlation (plot)", OptionKind::Enum, "Pearson", 0.0, 0.0, false,
+             {"Pearson", "Spearman", "Kendall", "Partial"}, "Correlation shown in the heatmap"},
+            {"plot_order", "Order by (plot)", OptionKind::Enum, "Input", 0.0, 0.0, false, {"Input", "FirstEigenvector", "FirstTwoEigenvectors"},
+             "Eigenvectors of the correlation matrix group similar variables together"},
+            {"plot_diagonal", "Include main diagonal (plot)", OptionKind::Bool, true, 0.0, 0.0, false, {}, ""},
+            {"plot_alpha", "Display X if not significant at (plot, %)", OptionKind::Double, nullptr, 0.0001, 50.0, true, {},
+             "Significance level in percent; blank = show every value"},
+            {"plot_values", "Display numeric values (plot)", OptionKind::Bool, true, 0.0, 0.0, false, {}, ""},
+            {"plot_decimals", "Decimal places (plot)", OptionKind::Int, nullptr, 0.0, 10.0, true, {}, "Of the numbers in the cells; blank = automatic"},
+            {"glyph_start_row", "Starting row number", OptionKind::Int, 1, 1.0, 1000000000.0, true, {}, "Star and sun ray plots show up to 25 rows from here on"},
+            {"matrix_box_plots", "Include box-and-whisker plot (scatterplot matrix)", OptionKind::Bool, false, 0.0, 0.0, false, {}, "On the diagonal"},
+            {"box_notch", "Median notch (box-and-whisker plot)", OptionKind::Bool, false, 0.0, 0.0, false, {}, "95% confidence interval for the median"},
+            {"box_outliers", "Outlier symbols (box-and-whisker plot)", OptionKind::Bool, true, 0.0, 0.0, false, {}, ""},
+            {"box_mean", "Mean marker (box-and-whisker plot)", OptionKind::Bool, true, 0.0, 0.0, false, {}, ""},
+            {"box_diamond", "Add diamond (box-and-whisker plot)", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Confidence interval for the mean at the confidence level"}
         };
     }
 
@@ -799,21 +834,39 @@ public:
             {"spearman", "Spearman Rank Correlations", OutputKind::Table, true, {}},
             {"kendall", "Kendall Tau Correlations", OutputKind::Table, true, {}},
             {"partial", "Partial Correlations", OutputKind::Table, true, {}},
-            {"heatmap", "Correlation Heatmap", OutputKind::Plot, true, {}}
+            {"heatmap", "Correlation Heatmap", OutputKind::Plot, true, {}},
+            {"scatterplot_matrix", "Scatterplot Matrix", OutputKind::Plot, false, {}},
+            {"star_plot", "Star Plots", OutputKind::Plot, false, {}},
+            {"sunray_plot", "Sun Ray Plots", OutputKind::Plot, false, {}}
         };
+    }
+
+    std::vector<SaveItemSpec> save_items() const override {
+        return {{"variable_names", "Variable names", "VARNAMES", "Variables associated with the rows of the matrices"},
+                {"correlations", "Correlations", "CORRS", "Product-moment correlations, one row after the other"},
+                {"rank_correlations", "Rank correlations", "RANKCORRS", "Rank correlations, one row after the other"},
+                {"covariances", "Covariances", "COVS", "Covariances, one row after the other"},
+                {"partial_correlations", "Partial correlations", "PARTCORRS", "Partial correlations, one row after the other"}};
     }
 
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
                                           const ProcedureRequest& request,
                                           st::core::JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto data_res = extract_multi_numeric(databook, request, request.input_list("Data"));
+        const std::string inclusion = to_lower_ascii(request.option_str("data_inclusion", "CompleteCases"));
+        if (inclusion != "completecases" && inclusion != "alldata") {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "data_inclusion must be CompleteCases or AllData");
+        }
+        const bool all_data = inclusion == "alldata";
+        std::vector<NumericColumnData> single;  // AllData: each variable with its own rows
+        const auto data_res = all_data ? extract_all_data(databook, request, single)
+                                       : extract_multi_numeric(databook, request, request.input_list("Data"));
         if (!data_res) return data_res.error();
         const auto& md = *data_res;
         const std::size_t k = md.names.size();
         const std::size_t n = md.row_indices.size();
         if (n < 2) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData, "At least 2 complete cases are required");
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, all_data ? "At least 2 rows are required" : "At least 2 complete cases are required");
         }
 
         std::vector<bool> controlled(k, false);
@@ -828,16 +881,36 @@ public:
             controlled[static_cast<std::size_t>(it - md.names.begin())] = true;
         }
 
-        Eigen::MatrixXd mat(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(k));
-        for (std::size_t j = 0; j < k; ++j) {
+        Eigen::MatrixXd mat(static_cast<Eigen::Index>(all_data ? 0 : n), static_cast<Eigen::Index>(k));
+        for (std::size_t j = 0; j < k && !all_data; ++j) {
             for (std::size_t i = 0; i < n; ++i) {
                 mat(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = md.cols[j][i];
             }
         }
 
-        const Eigen::MatrixXd cov_m = st::math::covariance_matrix(mat);
-        Eigen::MatrixXd corr_m = st::math::correlation_matrix(mat);
         const double nan = std::numeric_limits<double>::quiet_NaN();
+        const Eigen::MatrixXd undefined = Eigen::MatrixXd::Constant(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(k), nan);
+        Eigen::MatrixXd cov_m = undefined, corr_m = undefined;
+        Eigen::MatrixXi pair_n = Eigen::MatrixXi::Constant(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(k), static_cast<int>(n));
+        if (all_data) {
+            for (std::size_t i = 0; i < k; ++i) {
+                for (std::size_t j = i; j < k; ++j) {
+                    job.throw_if_cancelled();
+                    const auto [x, y] = common_rows(single[i], single[j]);
+                    const auto a = static_cast<Eigen::Index>(i), b = static_cast<Eigen::Index>(j);
+                    pair_n(a, b) = pair_n(b, a) = static_cast<int>(x.size());
+                    if (x.size() < 2) continue;
+                    Eigen::MatrixXd m(static_cast<Eigen::Index>(x.size()), 2);
+                    m.col(0) = Eigen::Map<const Eigen::VectorXd>(x.data(), m.rows());
+                    m.col(1) = Eigen::Map<const Eigen::VectorXd>(y.data(), m.rows());
+                    cov_m(a, b) = cov_m(b, a) = st::math::covariance_matrix(m)(0, 1);
+                    if (!is_constant(x) && !is_constant(y)) corr_m(a, b) = corr_m(b, a) = i == j ? 1.0 : st::math::correlation_matrix(m)(0, 1);
+                }
+            }
+        } else {
+            cov_m = st::math::covariance_matrix(mat);
+            corr_m = st::math::correlation_matrix(mat);
+        }
         std::vector<bool> constant(k, false);
         std::string constant_names;
         for (std::size_t j = 0; j < k; ++j) {
@@ -851,7 +924,7 @@ public:
         ProcedureOutput out;
         out.procedure_id = "MULTVAR";
         out.title = "Multiple-Variable Analysis";
-        out.scalars["complete_cases"] = static_cast<double>(n);
+        if (!all_data) out.scalars["complete_cases"] = static_cast<double>(n);
         out.scalars["num_variables"] = static_cast<double>(k);
         if (!constant_names.empty()) {
             out.warnings.push_back("Correlations are undefined for constant variables: " + constant_names + ".");
@@ -865,14 +938,14 @@ public:
         if (request.output_enabled("summary")) {
             TableOutput t;
             t.key = "summary";
-            t.title = "Summary Statistics (Complete Cases n = " + std::to_string(n) + ")";
+            t.title = all_data ? std::string("Summary Statistics (All Data)") : "Summary Statistics (Complete Cases n = " + std::to_string(n) + ")";
             t.headers = {"Variable", "Count", "Average", "Std. Dev.", "Coeff. of Var. (%)", "Minimum", "Maximum", "Stnd. Skewness", "Stnd. Kurtosis"};
             for (std::size_t j = 0; j < k; ++j) {
                 const auto s = describe_stats(md.cols[j]);
                 t.rows.push_back({
                     md.names[j],
                     static_cast<std::int64_t>(s.count),
-                    s.mean, s.stddev, opt_cell(s.coeff_of_variation),
+                    s.mean, num_cell(s.stddev), opt_cell(s.coeff_of_variation),
                     s.minimum, s.maximum, num_cell(s.stnd_skewness), num_cell(s.stnd_kurtosis)
                 });
             }
@@ -885,10 +958,6 @@ public:
         if (request.output_enabled("confidence_intervals")) {
             const double conf = normalize_conf_level(request.option_double("confidence_level", request.preferences.confidence_level));
             const double tail = 0.5 * (1.0 - conf);
-            const double df = static_cast<double>(n) - 1.0;
-            const double tcrit = st::math::t_quantile(1.0 - tail, df);
-            const double sig_lo = std::sqrt(df / st::math::chi2_quantile(1.0 - tail, df));
-            const double sig_hi = std::sqrt(df / st::math::chi2_quantile(tail, df));
             TableOutput t;
             t.key = "confidence_intervals";
             t.title = fmt_num(conf * 100.0, 4) + "% Confidence Intervals";
@@ -896,6 +965,15 @@ public:
                          "Sigma", "Sigma Lower Limit", "Sigma Upper Limit"};
             for (std::size_t j = 0; j < k; ++j) {
                 const auto s = describe_stats(md.cols[j]);
+                const CellValue blank = std::monostate{};
+                if (s.count < 2) {
+                    t.rows.push_back({md.names[j], s.mean, blank, blank, blank, blank, blank, blank});
+                    continue;
+                }
+                const double df = static_cast<double>(s.count) - 1.0;
+                const double tcrit = st::math::t_quantile(1.0 - tail, df);
+                const double sig_lo = std::sqrt(df / st::math::chi2_quantile(1.0 - tail, df));
+                const double sig_hi = std::sqrt(df / st::math::chi2_quantile(tail, df));
                 t.rows.push_back({md.names[j], s.mean, s.std_error, s.mean - tcrit * s.std_error, s.mean + tcrit * s.std_error,
                                   s.stddev, s.stddev * sig_lo, s.stddev * sig_hi});
             }
@@ -903,10 +981,10 @@ public:
             out.tables.push_back(std::move(t));
         }
 
-        // pval_n: sample size behind the p-values, reduced by the number of variables partialed out.
+        // n_control: number of variables partialed out; it reduces the sample size behind the p-values.
         // P, when given, holds the p-values; otherwise they come from the t approximation.
         auto build_matrix_table = [&](const std::string& key, const std::string& title, const Eigen::MatrixXd& M, bool with_pvals,
-                                      std::size_t pval_n, const Eigen::MatrixXd* P = nullptr) {
+                                      std::size_t n_control, const Eigen::MatrixXd* P = nullptr) {
             TableOutput t;
             t.key = key;
             t.title = title;
@@ -919,13 +997,24 @@ public:
                     row.push_back(num_cell(M(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j))));
                 }
                 t.rows.push_back(std::move(row));
+                if (all_data) {
+                    std::vector<CellValue> nrow = {"  (n)"};
+                    for (std::size_t j = 0; j < k; ++j) {
+                        nrow.push_back(static_cast<std::int64_t>(pair_n(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j))));
+                    }
+                    t.rows.push_back(std::move(nrow));
+                }
                 if (with_pvals) {
                     std::vector<CellValue> prow;
                     prow.push_back("  (p-value)");
                     for (std::size_t j = 0; j < k; ++j) {
                         if (i == j) prow.push_back(CellValue{std::monostate{}});
                         else if (P) prow.push_back(num_cell((*P)(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j))));
-                        else prow.push_back(num_cell(corr_pvalue(M(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)), pval_n)));
+                        else {
+                            const auto a = static_cast<Eigen::Index>(i), b = static_cast<Eigen::Index>(j);
+                            const auto size = static_cast<std::size_t>(pair_n(a, b));
+                            prow.push_back(num_cell(size > n_control + 2 ? corr_pvalue(M(a, b), size - n_control) : nan));
+                        }
                     }
                     t.rows.push_back(std::move(prow));
                 }
@@ -934,29 +1023,47 @@ public:
         };
 
         if (request.output_enabled("covariance")) {
-            build_matrix_table("covariance", "Covariance Matrix", cov_m, false, n);
+            build_matrix_table("covariance", "Covariance Matrix", cov_m, false, 0);
         }
         if (request.output_enabled("pearson")) {
-            build_matrix_table("pearson", "Pearson Product-Moment Correlations", corr_m, true, n);
+            build_matrix_table("pearson", "Pearson Product-Moment Correlations", corr_m, true, 0);
         }
-        if (request.output_enabled("spearman")) {
-            Eigen::MatrixXd sp = Eigen::MatrixXd::Constant(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(k), nan);
+        const std::string rank_method = to_lower_ascii(request.option_str("rank_method", "Spearman"));
+        const std::string plot_corr = to_lower_ascii(request.option_str("plot_correlation", "Pearson"));
+        const std::string plot_order = to_lower_ascii(request.option_str("plot_order", "Input"));
+        const auto one_of = [](const std::string& v, std::initializer_list<const char*> list) {
+            return std::any_of(list.begin(), list.end(), [&](const char* c) { return v == c; });
+        };
+        if (!one_of(rank_method, {"spearman", "kendall"}) || !one_of(plot_corr, {"pearson", "spearman", "kendall", "partial"}) ||
+            !one_of(plot_order, {"input", "firsteigenvector", "firsttwoeigenvectors"})) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown rank_method, plot_correlation or plot_order");
+        }
+        const bool heatmap = request.output_enabled("heatmap");
+        Eigen::MatrixXd sp = undefined, kt = undefined, pc = undefined;
+        Eigen::MatrixXd kendall_p = undefined;
+        std::size_t partialed_out = 0;
+        // Values of a pair of variables; with AllData, the rows where both are present.
+        const auto pair_values = [&](std::size_t i, std::size_t j) {
+            return all_data ? common_rows(single[i], single[j]) : std::pair{md.cols[i], md.cols[j]};
+        };
+        if (request.output_enabled("spearman") || rank_method == "spearman" || (heatmap && plot_corr == "spearman")) {
             for (std::size_t i = 0; i < k; ++i) {
                 if (constant[i]) continue;
                 sp(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i)) = 1.0;
                 for (std::size_t j = i + 1; j < k; ++j) {
                     if (constant[j]) continue;
                     if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-                    const double rho = st::math::spearman_rho(md.cols[i], md.cols[j]);
+                    const auto [u, v] = pair_values(i, j);
+                    if (all_data && (u.size() < 2 || is_constant(u) || is_constant(v))) continue;
+                    const double rho = st::math::spearman_rho(u, v);
                     sp(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = rho;
                     sp(static_cast<Eigen::Index>(j), static_cast<Eigen::Index>(i)) = rho;
                 }
             }
-            build_matrix_table("spearman", "Spearman Rank Correlations", sp, true, n);
+            if (request.output_enabled("spearman")) build_matrix_table("spearman", "Spearman Rank Correlations", sp, true, 0);
         }
-        if (request.output_enabled("kendall")) {
-            Eigen::MatrixXd kt = Eigen::MatrixXd::Constant(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(k), nan);
-            Eigen::MatrixXd kp = kt;
+        if (request.output_enabled("kendall") || rank_method == "kendall" || (heatmap && plot_corr == "kendall")) {
+            Eigen::MatrixXd& kp = kendall_p;
             for (std::size_t i = 0; i < k; ++i) {
                 if (constant[i]) continue;
                 kt(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i)) = 1.0;
@@ -964,15 +1071,18 @@ public:
                     if (constant[j]) continue;
                     if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
                     const auto a = static_cast<Eigen::Index>(i), b = static_cast<Eigen::Index>(j);
-                    const auto tau = st::math::kendall_tau_test(md.cols[i], md.cols[j]);
+                    const auto [u, v] = pair_values(i, j);
+                    if (all_data && (u.size() < 2 || is_constant(u) || is_constant(v))) continue;
+                    const auto tau = st::math::kendall_tau_test(u, v);
                     kt(a, b) = kt(b, a) = tau.statistic;
                     kp(a, b) = kp(b, a) = tau.p_value;
                 }
             }
-            build_matrix_table("kendall", "Kendall Tau-b Correlations", kt, true, n, &kp);
+            if (request.output_enabled("kendall")) build_matrix_table("kendall", "Kendall Tau-b Correlations", kt, true, 0, &kp);
         }
 
-        if (request.output_enabled("partial") && (k > 2 || !control_names.empty())) {
+        const bool show_partial = request.output_enabled("partial");
+        if ((k > 2 || !control_names.empty())) {
             // A constant variable has no effect to remove and no correlation of its own.
             std::vector<Eigen::Index> usable;
             std::size_t n_control = 0;
@@ -986,17 +1096,22 @@ public:
             }
             const bool all_others = control_names.empty();
             if (all_others) n_control = usable.size() >= 2 ? usable.size() - 2 : 0;
-            Eigen::MatrixXd pc = Eigen::MatrixXd::Constant(static_cast<Eigen::Index>(k), static_cast<Eigen::Index>(k), nan);
+            partialed_out = n_control;
             const Eigen::MatrixXd sub = corr_m(usable, usable);
-            const bool computed = partial_correlations(sub, usable, controlled, all_others, pc);
-            if (n > n_control + 2) {
+            // With AllData a pair without enough common rows leaves a gap in the matrix.
+            const bool computed = (!all_data || sub.allFinite()) && partial_correlations(sub, usable, controlled, all_others, pc);
+            if (n <= n_control + 2) pc = undefined;
+            if (!show_partial) {
+                // only needed for the plot and the saved columns
+            } else if (n > n_control + 2) {
                 build_matrix_table("partial",
                                    all_others ? "Partial Correlations (all other variables partialed out)"
                                               : "Partial Correlations (partialed out: " + (control_list.empty() ? "none" : control_list) + ")",
-                                   pc, true, n - n_control);
+                                   pc, true, n_control);
                 if (!computed) {
                     out.tables.back().footnotes.push_back(
-                        "Not computable: at least one variable is an exact linear combination of the others.");
+                        all_data ? "Not computable: the correlations of the available pairs do not form a proper correlation matrix."
+                                 : "Not computable: at least one variable is an exact linear combination of the others.");
                 } else if (usable.size() >= 2) {
                     const auto a = usable[0], b = usable[1];
                     if (!std::isnan(pc(a, b))) out.scalars["partial_r_" + std::to_string(a) + "_" + std::to_string(b)] = pc(a, b);
@@ -1006,27 +1121,186 @@ public:
             }
         }
 
-        if (request.output_enabled("heatmap")) {
+        if (heatmap) {
             PlotSpec p;
             p.key = "heatmap";
-            p.title = "Pearson Correlation Matrix Heatmap";
+            p.title = plot_corr == "spearman" ? "Spearman Rank Correlation Matrix Heatmap"
+                      : plot_corr == "kendall" ? "Kendall Rank Correlation Matrix Heatmap"
+                      : plot_corr == "partial" ? "Partial Correlation Matrix Heatmap"
+                                               : "Pearson Correlation Matrix Heatmap";
             p.kind = PlotKind::Heatmap;
+            const Eigen::MatrixXd& shown = plot_corr == "spearman" ? sp : plot_corr == "kendall" ? kt : plot_corr == "partial" ? pc : corr_m;
+            std::vector<Eigen::Index> order;
             for (std::size_t i = 0; i < k; ++i) {
-                if (constant[i]) continue;
-                p.row_labels.push_back(md.names[i]);
+                const auto a = static_cast<Eigen::Index>(i);
+                if (!constant[i] && !std::isnan(shown(a, a))) order.push_back(a);
+            }
+            if (plot_order != "input" && order.size() > 2) {
+                const Eigen::MatrixXd m = shown(order, order);
+                if (!m.allFinite()) p.subtitle = "In input order: some correlations are not computable";
+                else order = eigenvector_order(m, order, plot_order == "firsttwoeigenvectors");
+            }
+            const auto alpha = optional_double(request, "plot_alpha");
+            // The same p-values as in the tables.
+            const auto p_value = [&](Eigen::Index i, Eigen::Index j) {
+                if (plot_corr == "kendall") return kendall_p(i, j);
+                const std::size_t out_n = plot_corr == "partial" ? partialed_out : 0;
+                const auto size = static_cast<std::size_t>(pair_n(i, j));
+                return size > out_n + 2 ? corr_pvalue(shown(i, j), size - out_n) : nan;
+            };
+            for (const auto i : order) {
+                p.row_labels.push_back(md.names[static_cast<std::size_t>(i)]);
                 std::vector<double> row;
-                for (std::size_t j = 0; j < k; ++j) {
-                    if (!constant[j]) row.push_back(corr_m(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)));
+                std::vector<bool> crossed;
+                for (const auto j : order) {
+                    row.push_back(shown(i, j));
+                    // Written so that a correlation without a p-value is crossed out too: it is not significant.
+                    if (alpha) crossed.push_back(i != j && !(p_value(i, j) < *alpha / 100.0));
                 }
                 p.matrix.push_back(std::move(row));
+                if (alpha) p.crossed_cells.push_back(std::move(crossed));
             }
+            p.show_diagonal = request.option_bool("plot_diagonal", true);
+            p.show_cell_values = request.option_bool("plot_values", true);
+            p.cell_decimals = request.option_int("plot_decimals", -1);
+            p.has_z_bounds = true;
+            p.z_min = -1.0;
+            p.z_max = 1.0;
             p.col_labels = p.row_labels;
             if (!p.matrix.empty()) out.plots.push_back(std::move(p));
         }
 
+        const auto save = [&](const char* key, const char* name, const Eigen::MatrixXd& m) {
+            std::vector<double> v;
+            for (Eigen::Index i = 0; i < m.rows(); ++i) {
+                for (Eigen::Index j = 0; j < m.cols(); ++j) v.push_back(m(i, j));
+            }
+            out.saveable_columns.push_back({key, st::model::Column::make_numeric(name, std::move(v))});
+        };
+        out.saveable_columns.push_back({"variable_names", st::model::Column::make_text("VARNAMES", md.names)});
+        save("correlations", "CORRS", corr_m);
+        save("rank_correlations", "RANKCORRS", rank_method == "kendall" ? kt : sp);
+        save("covariances", "COVS", cov_m);
+        if (k > 2 || !control_names.empty()) save("partial_correlations", "PARTCORRS", pc);
+
+        const bool matrix = request.output_enabled("scatterplot_matrix", false), stars = request.output_enabled("star_plot", false),
+                   suns = request.output_enabled("sunray_plot", false);
+        if (matrix || stars || suns) {
+            GlyphData g;
+            g.names = md.names;
+            g.columns.assign(k, std::vector<double>(n, nan));
+            std::map<std::size_t, std::size_t> position;  // of each source row
+            for (std::size_t i = 0; i < n; ++i) position[md.row_indices[i]] = i;
+            for (std::size_t j = 0; j < k; ++j) {
+                if (!all_data) {
+                    g.columns[j] = md.cols[j];
+                    continue;
+                }
+                for (std::size_t i = 0; i < single[j].values.size(); ++i) {
+                    const auto it = position.find(single[j].row_indices[i]);
+                    if (it != position.end()) g.columns[j][it->second] = single[j].values[i];
+                }
+            }
+            const auto texts = [&](const char* input) -> st::core::Result<std::vector<std::string>> {
+                std::vector<std::string> v;
+                const std::string name = request.input_str(input);
+                const auto* c = name.empty() ? nullptr : databook.resolve_column(name);
+                if (!name.empty() && !c) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown column: " + name);
+                for (std::size_t r : md.row_indices) {
+                    if (c) v.push_back(c->is_missing(r) ? "(missing)" : c->as_string(r));
+                }
+                return v;
+            };
+            const auto codes = texts("PointCodes");
+            if (!codes) return codes.error();
+            const auto labels = texts("Labels");
+            if (!labels) return labels.error();
+            g.labels = *labels;
+            if (g.labels.empty()) {
+                for (std::size_t r : md.row_indices) g.labels.push_back(std::to_string(r + 1));
+            }
+            if (matrix) {
+                MatrixBoxes boxes;
+                boxes.show = request.option_bool("matrix_box_plots", false);
+                boxes.notch = request.option_bool("box_notch", false);
+                boxes.outliers = request.option_bool("box_outliers", true);
+                boxes.mean = request.option_bool("box_mean", true);
+                boxes.diamond = request.option_bool("box_diamond", false);
+                boxes.confidence = normalize_conf_level(request.option_double("confidence_level", request.preferences.confidence_level));
+                out.plots.push_back(scatterplot_matrix(g, *codes, boxes));
+            }
+            const auto start = static_cast<std::size_t>(std::max(1, request.option_int("glyph_start_row", 1)));
+            const auto first = static_cast<std::size_t>(std::lower_bound(md.row_indices.begin(), md.row_indices.end(), start - 1) - md.row_indices.begin());
+            if (stars) out.plots.push_back(star_plot(g, first, false));
+            if (suns) out.plots.push_back(star_plot(g, first, true));
+        }
+
         out.analysis_summary = "Analyzed " + std::to_string(k) + " variables across " +
-                               std::to_string(n) + " complete cases.";
+                               std::to_string(n) + (all_data ? " rows, using all available data." : " complete cases.");
         drop_undefined_scalars(out);
+        return out;
+    }
+
+private:
+    // Each variable with all its values. row_indices of the result counts the rows holding at least one value.
+    static st::core::Result<MultiNumericData> extract_all_data(const st::model::DataBook& databook, const ProcedureRequest& request,
+                                                               std::vector<NumericColumnData>& single) {
+        const auto names = request.input_list("Data");
+        if (names.empty()) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "At least one numeric column is required");
+        MultiNumericData md;
+        for (const auto& name : names) {
+            auto c = extract_numeric_column(databook, request, name);
+            if (!c) return c.error();
+            if (c->values.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No values in " + c->name);
+            md.names.push_back(c->name);
+            md.cols.push_back(c->values);
+            md.total_rows = std::max(md.total_rows, c->total_rows);
+            append(md.row_indices, c->row_indices);
+            single.push_back(std::move(*c));
+        }
+        std::sort(md.row_indices.begin(), md.row_indices.end());
+        md.row_indices.erase(std::unique(md.row_indices.begin(), md.row_indices.end()), md.row_indices.end());
+        return md;
+    }
+
+    static std::pair<std::vector<double>, std::vector<double>> common_rows(const NumericColumnData& a, const NumericColumnData& b) {
+        std::pair<std::vector<double>, std::vector<double>> out;
+        for (std::size_t i = 0, j = 0; i < a.values.size() && j < b.values.size();) {
+            if (a.row_indices[i] < b.row_indices[j]) ++i;
+            else if (b.row_indices[j] < a.row_indices[i]) ++j;
+            else {
+                out.first.push_back(a.values[i++]);
+                out.second.push_back(b.values[j++]);
+            }
+        }
+        return out;
+    }
+
+    // Variables sorted by the first eigenvector, or by their angle in the plane of the first two, starting at the largest gap.
+    static std::vector<Eigen::Index> eigenvector_order(const Eigen::MatrixXd& m, const std::vector<Eigen::Index>& index, bool two) {
+        const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(m);
+        if (eig.info() != Eigen::Success) return index;
+        Eigen::VectorXd e1 = eig.eigenvectors().col(m.cols() - 1);
+        if (e1.sum() < 0.0) e1 = -e1;  // the sign of an eigenvector is arbitrary
+        const Eigen::VectorXd e2 = eig.eigenvectors().col(m.cols() - 2);
+        std::vector<std::pair<double, Eigen::Index>> key;
+        for (Eigen::Index i = 0; i < m.cols(); ++i) {
+            key.emplace_back(two ? std::atan2(e2(i), e1(i)) : e1(i), index[static_cast<std::size_t>(i)]);
+        }
+        std::sort(key.begin(), key.end());
+        if (two) {
+            std::size_t first = 0;
+            double gap = key.front().first + 2.0 * kPi - key.back().first;
+            for (std::size_t i = 1; i < key.size(); ++i) {
+                if (key[i].first - key[i - 1].first > gap) {
+                    gap = key[i].first - key[i - 1].first;
+                    first = i;
+                }
+            }
+            std::rotate(key.begin(), key.begin() + static_cast<std::ptrdiff_t>(first), key.end());
+        }
+        std::vector<Eigen::Index> out;
+        for (const auto& [value, i] : key) out.push_back(i);
         return out;
     }
 };
@@ -1058,8 +1332,14 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"table", "Frequency Table", OutputKind::Table, true, {}},
-            {"barchart", "Bar Chart", OutputKind::Plot, true, {}}
+            {"barchart", "Bar Chart", OutputKind::Plot, true, {}},
+            {"piechart", "Pie Chart", OutputKind::Plot, false, {}}
         };
+    }
+
+    std::vector<SaveItemSpec> save_items() const override {
+        return {{"frequencies", "Class frequencies", "FREQUENCIES", "Frequency of each distinct value"},
+                {"labels", "Class labels", "LABELS", "Label of each distinct value"}};
     }
 
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
@@ -1125,6 +1405,24 @@ public:
             p.series.push_back(std::move(s));
             out.plots.push_back(std::move(p));
         }
+
+        if (request.output_enabled("piechart", false)) {
+            PlotSpec p;
+            p.key = "piechart";
+            p.title = "Pie Chart of " + cat.name;
+            p.kind = PlotKind::Pie;
+            PlotSeries s;
+            s.name = cat.name;
+            s.kind = PlotKind::Pie;
+            s.x = xs;
+            s.y = yvals;
+            s.labels = labels;
+            s.color = palette_color(0);
+            p.series.push_back(std::move(s));
+            out.plots.push_back(std::move(p));
+        }
+        out.saveable_columns.push_back({"frequencies", st::model::Column::make_numeric("FREQUENCIES", std::move(yvals))});
+        out.saveable_columns.push_back({"labels", st::model::Column::make_text("LABELS", std::move(labels))});
 
         out.analysis_summary = std::to_string(counts.size()) + " distinct values across " +
                                std::to_string(cat.values.size()) + " observations.";
@@ -1388,8 +1686,28 @@ public:
         return {
             {"table", "Crosstabulation Table", OutputKind::Table, true, {}},
             {"heatmap", "Count Heatmap", OutputKind::Plot, true, {}},
-            {"barchart", "Grouped Bar Chart", OutputKind::Plot, true, {}}
+            {"barchart", "Grouped Bar Chart", OutputKind::Plot, true, {}},
+            {"mosaic_chart", "Mosaic Chart", OutputKind::Plot, false, {}},
+            {"sky_chart", "SkyChart", OutputKind::Plot, false, {}}
         };
+    }
+
+    // The specification also saves the frequencies as a matrix: one column per level. The list of saved columns is
+    // fixed, so a larger table is reported.
+    static constexpr std::size_t kMatrixColumns = 100;
+
+    std::vector<OptionSpec> options() const override { return table_chart_options(); }
+
+    std::vector<SaveItemSpec> save_items() const override {
+        std::vector<SaveItemSpec> s = {
+            {"cell_frequencies", "Cell frequencies (single column)", "CELLFREQS", "Cell frequencies, one row after another"},
+            {"row_labels", "Row labels", "ROWLABELS", "Identifiers of the rows of the table"},
+            {"column_labels", "Column labels", "COLLABELS", "Identifiers of the columns of the table"}};
+        for (std::size_t j = 1; j <= kMatrixColumns; ++j) {
+            const std::string n = std::to_string(j);
+            s.push_back({"matrix_" + n, "Cell frequencies (matrix), column " + n, "FREQ" + n, "Frequencies of column " + n + " of the table"});
+        }
+        return s;
     }
 
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
@@ -1493,6 +1811,26 @@ public:
             out.plots.push_back(std::move(p));
         }
 
+        if (const auto r = add_table_charts(out, request, ct); !r) return r.error();
+
+        std::vector<double> cells;
+        for (Eigen::Index i = 0; i < ct.counts.rows(); ++i) {
+            for (Eigen::Index j = 0; j < ct.counts.cols(); ++j) cells.push_back(ct.counts(i, j));
+        }
+        using st::model::Column;
+        out.saveable_columns.push_back({"cell_frequencies", Column::make_numeric("CELLFREQS", std::move(cells))});
+        out.saveable_columns.push_back({"row_labels", Column::make_text("ROWLABELS", ct.row_levels)});
+        out.saveable_columns.push_back({"column_labels", Column::make_text("COLLABELS", ct.col_levels)});
+        for (std::size_t j = 0; j < std::min(C, kMatrixColumns); ++j) {
+            const auto col = ct.counts.col(static_cast<Eigen::Index>(j));
+            const std::string n = std::to_string(j + 1);
+            out.saveable_columns.push_back({"matrix_" + n, Column::make_numeric("FREQ" + n, {col.begin(), col.end()})});
+        }
+        if (C > kMatrixColumns) {
+            out.warnings.push_back("Only the first " + std::to_string(kMatrixColumns) + " of " + std::to_string(C) +
+                                   " columns of the matrix of frequencies can be saved; the single column holds every cell.");
+        }
+
         out.analysis_summary = std::to_string(R) + "x" + std::to_string(C) + " crosstabulation, total count = " + fmt_num(ct.total) + ".";
         return out;
     }
@@ -1525,7 +1863,7 @@ public:
     }
 
     std::vector<OptionSpec> options() const override {
-        return {
+        std::vector<OptionSpec> o = {
             {"level_order", "Order of text categories", OptionKind::Enum, "sorted", 0.0, 0.0, false,
              {"sorted", "appearance"},
              "Ordinal measures depend on this order: alphabetical, or as first met in the data. Numeric categories always ascend"},
@@ -1534,6 +1872,8 @@ public:
             {"denominator_row", "Row for denominator (2x2)", OptionKind::Int, 2, 1.0, 2.0, true, {},
              "Row used as the denominator of the odds ratio and relative risk"}
         };
+        append(o, table_chart_options());
+        return o;
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
@@ -1545,7 +1885,9 @@ public:
             {"mean_ranks", "Mean Ranks by Column", OutputKind::Table, true, {}},
             {"rank_comparisons", "Bonferroni Comparisons of Mean Ranks", OutputKind::Table, true, {}},
             {"odds", "Odds Ratio and Relative Risk (2x2)", OutputKind::Table, true, {}},
-            {"mosaic", "Adjusted Residuals Heatmap", OutputKind::Plot, true, {}}
+            {"mosaic", "Adjusted Residuals Heatmap", OutputKind::Plot, true, {}},
+            {"mosaic_chart", "Mosaic Chart", OutputKind::Plot, false, {}},
+            {"sky_chart", "SkyChart", OutputKind::Plot, false, {}}
         };
     }
 
@@ -1790,6 +2132,8 @@ public:
             out.plots.push_back(std::move(p));
         }
 
+        if (const auto r = add_table_charts(out, request, ct); !r) return r.error();
+
         out.analysis_summary = "Chi-square = " + fmt_num(res.chi2) + ", df = " + fmt_num(res.df, 2) +
                                ", p = " + fmt_num(res.p_value) + ", Cramér's V = " + fmt_num(res.cramers_v) + ".";
         drop_undefined_scalars(out);
@@ -1821,10 +2165,18 @@ public:
         };
     }
 
+    static constexpr const char* kInterval = "ConfidenceLimits";
+
+    std::vector<OptionSpec> options() const override { return group_pane_options(kInterval); }
+
     std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"table", "Rowwise Statistics", OutputKind::Table, true, {}}
-        };
+        std::vector<OutputPaneSpec> o = {{"table", "Rowwise Statistics", OutputKind::Table, true, {}}};
+        append(o, group_panes());
+        for (auto& pane : o) {
+            if (pane.key == "percentiles") pane.default_enabled = false;
+        }
+        o.push_back({"boxplot", "Box-and-Whisker Plot", OutputKind::Plot, false, {}});
+        return o;
     }
 
     std::vector<SaveItemSpec> save_items() const override {
@@ -1835,7 +2187,9 @@ public:
             {"max", "Row Maximum", "ROW_MAX", "Row-wise maximum"},
             {"median", "Row Median", "ROW_MEDIAN", "Row-wise median"},
             {"sum", "Row Sum", "ROW_SUM", "Row-wise sum"},
-            {"count", "Row Count", "ROW_COUNT", "Count of non-missing values per row"}
+            {"count", "Row Count", "ROW_COUNT", "Count of non-missing values per row"},
+            {"data_column", "Data column", "ROW_DATA", "All values in a single column, one row after another"},
+            {"code_column", "Code column", "ROW_CODE", "Row of the file that each value of the data column comes from"}
         };
     }
 
@@ -1862,6 +2216,8 @@ public:
         std::vector<double> r_mean(nrows, nan), r_sd(nrows, nan), r_min(nrows, nan),
                             r_max(nrows, nan), r_med(nrows, nan), r_sum(nrows, nan), r_cnt(nrows, nan);
         std::size_t n_used = 0;
+        LabeledGroups groups;
+        std::vector<double> data, code;
 
         TableOutput t;
         t.key = "table";
@@ -1879,6 +2235,11 @@ public:
                 }
             }
             r_cnt[r] = static_cast<double>(vals.size());
+            groups.emplace_back(std::to_string(r + 1), vals);
+            for (double v : vals) {
+                data.push_back(v);
+                code.push_back(static_cast<double>(r + 1));
+            }
             if (!vals.empty()) {
                 const auto s = st::math::compute_summary_stats(vals);
                 r_mean[r] = s.mean;
@@ -1916,6 +2277,24 @@ public:
         out.scalars["rows"] = static_cast<double>(n_used);
         out.scalars["cols"] = static_cast<double>(cols.size());
         if (request.output_enabled("table")) out.tables.push_back(std::move(t));
+        const auto panes = add_group_panes(out, request, groups, "Row", "Value", kInterval, false);
+        if (!panes) return panes.error();
+        if (request.output_enabled("boxplot", false)) {
+            PlotSpec p;
+            p.key = "boxplot";
+            p.title = "Box-and-Whisker Plot by Row";
+            p.kind = PlotKind::BoxWhisker;
+            p.x_label = "Row";
+            p.y_label = "Value";
+            BoxSeries boxes(palette_color(0));
+            for (const auto& [label, v] : groups) {
+                if (!v.empty()) boxes.add(label, describe_stats(v), v);
+            }
+            boxes.append_to(p);
+            out.plots.push_back(std::move(p));
+        }
+        out.saveable_columns.push_back({"data_column", st::model::Column::make_numeric("ROW_DATA", std::move(data))});
+        out.saveable_columns.push_back({"code_column", st::model::Column::make_numeric("ROW_CODE", std::move(code))});
         out.saveable_columns.push_back({"mean", st::model::Column::make_numeric("ROW_MEAN", std::move(r_mean))});
         out.saveable_columns.push_back({"stddev", st::model::Column::make_numeric("ROW_SD", std::move(r_sd))});
         out.saveable_columns.push_back({"min", st::model::Column::make_numeric("ROW_MIN", std::move(r_min))});
@@ -1954,11 +2333,26 @@ public:
         };
     }
 
+    static constexpr const char* kInterval = "StandardErrors";
+
+    std::vector<OptionSpec> options() const override { return group_pane_options(kInterval); }
+
     std::vector<OutputPaneSpec> outputs() const override {
-        return {
+        std::vector<OutputPaneSpec> o = {
             {"summary", "Summary by Group", OutputKind::Table, true, {}},
             {"boxplot", "Comparison Boxplot", OutputKind::Plot, true, {}}
         };
+        append(o, group_panes());
+        return o;
+    }
+
+    std::vector<SaveItemSpec> save_items() const override {
+        return {{"labels", "Labels", "LABELS", "Label of each group"},
+                {"counts", "Counts", "COUNTS", "Group sizes"},
+                {"means", "Means", "MEANS", "Group means"},
+                {"std_errors", "Standard errors", "SERRORS", "Standard errors of the group means"},
+                {"std_deviations", "Standard deviations", "SIGMAS", "Group standard deviations"},
+                {"medians", "Medians", "MEDIANS", "Group medians"}};
     }
 
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
@@ -1989,6 +2383,8 @@ public:
         p.y_label = gd.data_name;
 
         BoxSeries boxes(palette_color(0));
+        LabeledGroups groups;
+        std::vector<double> counts, means, errors, sigmas, medians;
         for (const auto& grp : gd.group_order) {
             const auto sorted = st::math::clean_and_sort(gd.groups.at(grp));
             const auto s = describe_stats(sorted);
@@ -1999,12 +2395,27 @@ public:
             });
 
             boxes.add(grp, s, sorted);
+            counts.push_back(static_cast<double>(s.count));
+            means.push_back(s.mean);
+            errors.push_back(s.std_error);
+            sigmas.push_back(s.stddev);
+            medians.push_back(s.median);
+            groups.emplace_back(grp, sorted);
         }
         boxes.append_to(p);
 
         if (gd.missing_count > 0) t.footnotes.push_back(dropped_rows_note(gd.missing_count));
         if (request.output_enabled("summary")) out.tables.push_back(std::move(t));
         if (request.output_enabled("boxplot")) out.plots.push_back(std::move(p));
+        const auto panes = add_group_panes(out, request, groups, gd.group_name, gd.data_name, kInterval);
+        if (!panes) return panes.error();
+        using st::model::Column;
+        out.saveable_columns.push_back({"labels", Column::make_text("LABELS", gd.group_order)});
+        out.saveable_columns.push_back({"counts", Column::make_numeric("COUNTS", std::move(counts))});
+        out.saveable_columns.push_back({"means", Column::make_numeric("MEANS", std::move(means))});
+        out.saveable_columns.push_back({"std_errors", Column::make_numeric("SERRORS", std::move(errors))});
+        out.saveable_columns.push_back({"std_deviations", Column::make_numeric("SIGMAS", std::move(sigmas))});
+        out.saveable_columns.push_back({"medians", Column::make_numeric("MEDIANS", std::move(medians))});
         out.analysis_summary = "Summarized " + gd.data_name + " across " +
                                std::to_string(gd.group_order.size()) + " subsets of " + gd.group_name + ".";
         return out;

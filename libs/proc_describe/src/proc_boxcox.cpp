@@ -2,6 +2,8 @@
 //  proc_boxcox.cpp — BOXCOXREG, POWERTRANS
 // =============================================================================
 
+#include "describe_fitpanes.hpp"
+#include "describe_gof.hpp"
 #include "describe_helpers.hpp"
 
 #include "st/engine/registry.hpp"
@@ -301,6 +303,37 @@ PlotSpec mse_plot(const PowerFit& fit, const PowerOptions& o, const std::functio
     return p;
 }
 
+// Z scores of the skewness and kurtosis of the transformed values (or residuals) against the power.
+PlotSpec skewness_kurtosis_plot(const PowerFit& fit, const PowerOptions& o, const std::function<std::vector<double>(double)>& values) {
+    PlotSpec p;
+    p.key = "skewness_kurtosis_plot";
+    p.title = "Skewness and Kurtosis Plot (shift = " + fmt_num(o.shift) + ")";
+    p.kind = PlotKind::Line;
+    p.x_label = "lambda1";
+    p.y_label = "Z-score";
+    std::array<std::vector<double>, 2> xs, ys;
+    for (int i = 0; i <= 100; ++i) {
+        const double lam = o.lambda_min + (o.lambda_max - o.lambda_min) * i / 100.0;
+        const auto v = values(lam);
+        if (!std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); })) continue;
+        const std::array<ZTest, 2> tests = {skewness_z_test(v), kurtosis_z_test(v)};
+        for (std::size_t j = 0; j < 2; ++j) {
+            if (!tests[j].valid) continue;
+            xs[j].push_back(lam);
+            ys[j].push_back(tests[j].z);
+        }
+    }
+    if (xs[0].empty()) p.subtitle = "Not computable: at least 8 varying values are required";
+    else if (xs[1].empty()) p.subtitle = "Kurtosis is not computable: at least 20 values are required";
+    if (!xs[0].empty()) p.series.push_back(curve("skewness", std::move(xs[0]), std::move(ys[0]), palette_color(0)));
+    if (!xs[1].empty()) p.series.push_back(curve("kurtosis", std::move(xs[1]), std::move(ys[1]), palette_color(1)));
+    for (double y : {-2.0, 0.0, 2.0}) p.ref_lines.push_back({true, y, "", "#475569", "dash"});
+    p.ref_lines.push_back({false, fit.lambda, "Power", "#DC2626", "dash"});
+    if (std::isfinite(fit.ci_lower)) p.ref_lines.push_back({false, fit.ci_lower, "Lower 95%", "#16A34A", "dot"});
+    if (std::isfinite(fit.ci_upper)) p.ref_lines.push_back({false, fit.ci_upper, "Upper 95%", "#16A34A", "dot"});
+    return p;
+}
+
 PlotSeries line_series(const std::string& name, std::vector<double> x, std::vector<double> y, const char* color,
                        const char* style = "solid") {
     PlotSeries s;
@@ -378,6 +411,14 @@ public:
                      "For prediction and confidence limits; blank = system preference"});
         o.push_back({"forecast_at", "Forecast at X", OptionKind::String, "", 0.0, 0.0, false, {},
                      "Comma-separated values of X; blank = minimum and maximum of X"});
+        append(o, std::vector<OptionSpec>{
+            {"limit_type", "Type of limits", OptionKind::Enum, "Two-sided", 0.0, 0.0, false, {"Two-sided", "Lower", "Upper"},
+             "Prediction and confidence limits, or a one-sided bound; applies to the forecasts, the plot and the saved limits"},
+            {"prediction_limits", "Plot prediction limits", OptionKind::Bool, true, 0.0, 0.0, false, {}, "Plot of Fitted Model"},
+            {"confidence_limits", "Plot confidence limits", OptionKind::Bool, true, 0.0, 0.0, false, {}, "Plot of Fitted Model"},
+            {"shade_limits", "Shade 2-sided limits", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Plot of Fitted Model"},
+            {"x_resolution", "X-axis resolution", OptionKind::Int, 101, 2.0, 1001.0, true, {}, "Number of points in the Plot of Fitted Model"},
+            {"residual_type", "Residuals to plot", OptionKind::Enum, "Ordinary", 0.0, 0.0, false, {"Ordinary", "Studentized"}, "Residual plots"}});
         return o;
     }
 
@@ -396,7 +437,8 @@ public:
             {"residual_x_plot", "Residuals versus X", OutputKind::Plot, true, {}},
             {"residual_pred_plot", "Residuals versus Predicted", OutputKind::Plot, false, {}},
             {"residual_row_plot", "Residuals versus Row", OutputKind::Plot, false, {}},
-            {"qq_plot", "Residual Probability Plot", OutputKind::Plot, false, {}}
+            {"qq_plot", "Residual Probability Plot", OutputKind::Plot, false, {}},
+            {"skewness_kurtosis_plot", "Skewness and Kurtosis Plot", OutputKind::Plot, false, {}}
         };
     }
 
@@ -406,7 +448,11 @@ public:
             {"predicted", "Predicted Y", "PREDICTED", "Prediction in the original units"},
             {"residuals", "Residuals (W)", "RESIDUALS", "Residuals in the transformed metric"},
             {"studentized", "Studentized residuals", "SRESIDUALS", "Externally studentized residuals"},
-            {"leverage", "Leverages", "LEVERAGES", "Leverage of each observation"}
+            {"leverage", "Leverages", "LEVERAGES", "Leverage of each observation"},
+            {"prediction_lower", "Lower limits for predictions", "LPLIMS", "Lower prediction limit of Y at each X"},
+            {"prediction_upper", "Upper limits for predictions", "UPLIMS", "Upper prediction limit of Y at each X"},
+            {"mean_lower", "Lower limits for forecast means", "LCLIMS", "Lower confidence limit for the mean at each X"},
+            {"mean_upper", "Upper limits for forecast means", "UCLIMS", "Upper confidence limit for the mean at each X"}
         };
     }
 
@@ -599,26 +645,43 @@ public:
 
         // Limits are computed for W and transformed back. A limit with no counterpart in Y is blank.
         const double conf = normalize_conf_level(request.option_double("confidence_level", request.preferences.confidence_level));
-        const double tq = st::math::t_quantile(0.5 + 0.5 * conf, df);
+        const std::string limit_type = to_lower_ascii(request.option_str("limit_type", "Two-sided"));
+        if (limit_type != "two-sided" && limit_type != "lower" && limit_type != "upper") {
+            return make_error(ErrorCode::InvalidArgument, "limit_type must be Two-sided, Lower or Upper");
+        }
+        const bool lower = limit_type != "upper", upper = limit_type != "lower", two_sided = lower && upper;
+        const double tq = st::math::t_quantile(two_sided ? 0.5 + 0.5 * conf : conf, df);
         struct Forecast { double y, pred_lo, pred_hi, conf_lo, conf_hi; };
         const auto forecast = [&](double at) {
             const double c = line.mean + b1 * (at - x_mean);
             const double h = 1.0 / nd + (at - x_mean) * (at - x_mean) / sxx;
             const double hp = tq * std::sqrt(mse * (1.0 + h)), hc = tq * std::sqrt(mse * h);
-            return Forecast{model.inverse(c, lam), model.inverse(c - hp, lam), model.inverse(c + hp, lam),
-                            model.inverse(c - hc, lam), model.inverse(c + hc, lam)};
+            const auto low = [&](double v) { return lower ? model.inverse(v, lam) : kNaN; };
+            const auto high = [&](double v) { return upper ? model.inverse(v, lam) : kNaN; };
+            return Forecast{model.inverse(c, lam), low(c - hp), high(c + hp), low(c - hc), high(c + hc)};
         };
         if (request.output_enabled("forecasts")) {
             TableOutput t;
             t.key = "forecasts";
             t.title = "Predicted Values of " + y_name;
             const std::string pct = fmt_num(100.0 * conf, 5) + "% ";
-            t.headers = {x_name, "Predicted " + y_name, pct + "Pred. Lower", pct + "Pred. Upper", pct + "Conf. Lower", pct + "Conf. Upper"};
+            t.headers = {x_name, "Predicted " + y_name};
+            for (const char* kind : {"Pred. ", "Conf. "}) {
+                if (lower) t.headers.push_back(pct + kind + (two_sided ? "Lower" : "Lower Bound"));
+                if (upper) t.headers.push_back(pct + kind + (two_sided ? "Upper" : "Upper Bound"));
+            }
             bool open = false;
             for (double at : fx) {
                 const auto v = forecast(at);
-                t.rows.push_back({at, num_cell(v.y), num_cell(v.pred_lo), num_cell(v.pred_hi), num_cell(v.conf_lo), num_cell(v.conf_hi)});
-                open = open || std::isnan(v.y + v.pred_lo + v.pred_hi + v.conf_lo + v.conf_hi);
+                t.rows.push_back({at, num_cell(v.y)});
+                open = open || std::isnan(v.y);
+                const auto add = [&](double lo, double hi) {
+                    if (lower) t.rows.back().push_back(num_cell(lo));
+                    if (upper) t.rows.back().push_back(num_cell(hi));
+                    open = open || (lower && std::isnan(lo)) || (upper && std::isnan(hi));
+                };
+                add(v.pred_lo, v.pred_hi);
+                add(v.conf_lo, v.conf_hi);
             }
             if (open) t.footnotes.push_back("Blank: the value of W lies outside the range of the transformation, so no finite Y corresponds to it.");
             out.tables.push_back(std::move(t));
@@ -655,15 +718,36 @@ public:
             const auto [mn, mx] = std::minmax_element(x.begin(), x.end());
             std::vector<double> gx;
             std::array<std::vector<double>, 5> gy;
-            for (int i = 0; i <= 100; ++i) {
-                const double at = *mn + (*mx - *mn) * i / 100.0;
+            const int points = std::clamp(request.option_int("x_resolution", 101), 2, 1001);
+            for (int i = 0; i < points; ++i) {
+                const double at = *mn + (*mx - *mn) * i / (points - 1.0);
                 const auto v = forecast(at);
                 gx.push_back(at);
                 std::size_t k = 0;
                 for (double val : {v.y, v.pred_lo, v.pred_hi, v.conf_lo, v.conf_hi}) gy[k++].push_back(val);
             }
             static constexpr const char* kNames[] = {"Fitted", "Prediction lower", "Prediction upper", "Confidence lower", "Confidence upper"};
+            const std::array<bool, 5> show = {true, request.option_bool("prediction_limits", true), request.option_bool("prediction_limits", true),
+                                              request.option_bool("confidence_limits", true),
+                                              request.option_bool("confidence_limits", true)};
+            if (two_sided && request.option_bool("shade_limits", false)) {
+                p.kind = PlotKind::Line;  // the kind of plot in which bands are filled
+                p.series.front().show_line = false;
+                for (std::size_t k : {std::size_t{1}, std::size_t{3}}) {
+                    if (!show[k]) continue;
+                    PlotSeries s = curve(k == 1 ? "Prediction limits" : "Confidence limits", {}, {}, k == 1 ? "#94A3B8" : "#16A34A");
+                    for (std::size_t i = 0; i < gx.size(); ++i) {
+                        if (!std::isfinite(gy[0][i] + gy[k][i] + gy[k + 1][i])) continue;
+                        s.x.push_back(gx[i]);
+                        s.y.push_back(gy[0][i]);
+                        s.lower.push_back(gy[k][i]);
+                        s.upper.push_back(gy[k + 1][i]);
+                    }
+                    p.series.push_back(std::move(s));
+                }
+            }
             for (std::size_t k = 0; k < gy.size(); ++k) {
+                if (!show[k] || (k > 0 && !(k % 2 == 1 ? lower : upper))) continue;
                 std::vector<double> sx, sy;
                 for (std::size_t i = 0; i < gx.size(); ++i) {
                     if (!std::isfinite(gy[k][i])) continue;
@@ -688,9 +772,22 @@ public:
             p.series.push_back(line_series("y = x", {*mn, *mx}, {*mn, *mx}, "#DC2626", "dash"));
             out.plots.push_back(std::move(p));
         }
+        if (request.output_enabled("skewness_kurtosis_plot", false)) {
+            out.plots.push_back(skewness_kurtosis_plot(fit, po, [&](double l) {
+                auto v = model.scaled(l);
+                const Line m = regress(v);
+                for (std::size_t i = 0; i < n; ++i) v[i] -= m.mean + m.slope * (x[i] - x_mean);
+                return v;
+            }));
+        }
+        const std::string residual_type = to_lower_ascii(request.option_str("residual_type", "Ordinary"));
+        if (residual_type != "ordinary" && residual_type != "studentized") {
+            return make_error(ErrorCode::InvalidArgument, "residual_type must be Ordinary or Studentized");
+        }
+        const bool studentized = residual_type == "studentized";
         const auto residual_plot = [&](const char* key, const std::string& title, const std::string& label, std::vector<double> px, bool def) {
             if (!request.output_enabled(key, def)) return;
-            auto p = scatter_plot(key, title, label, "Residual (W)", std::move(px), resid);
+            auto p = scatter_plot(key, title, label, studentized ? "Studentized residual" : "Residual (W)", std::move(px), studentized ? stud : resid);
             p.ref_lines.push_back({true, 0.0, "", "#475569", "dash"});
             out.plots.push_back(std::move(p));
         };
@@ -699,7 +796,11 @@ public:
         for (std::size_t i = 0; i < n; ++i) pred_true[i] = pred_w[i] + offset;
         residual_plot("residual_pred_plot", "Residuals versus Predicted", "Predicted W", pred_true, false);
         residual_plot("residual_row_plot", "Residuals versus Row", "Row", rows, false);
-        if (request.output_enabled("qq_plot", false)) out.plots.push_back(normal_qq_plot(resid, "residuals"));
+        if (request.output_enabled("qq_plot", false)) out.plots.push_back([&] {
+            std::vector<double> v = studentized ? stud : resid;
+            std::erase_if(v, [](double e) { return std::isnan(e); });
+            return normal_qq_plot(std::move(v), studentized ? "Studentized residuals" : "residuals");
+        }());
 
         const auto save = [&](const char* key, const std::string& name, const std::vector<double>& v) {
             std::vector<double> full(md.total_rows, kNaN);
@@ -711,6 +812,16 @@ public:
         save("residuals", "RESID_", resid);
         save("studentized", "SRESID_", stud);
         save("leverage", "LEVER_", lever);
+        std::array<std::vector<double>, 4> limits;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto v = forecast(x[i]);
+            std::size_t k = 0;
+            for (double b : {v.pred_lo, v.pred_hi, v.conf_lo, v.conf_hi}) limits[k++].push_back(b);
+        }
+        if (lower) save("prediction_lower", "LPLIMS_", limits[0]);
+        if (upper) save("prediction_upper", "UPLIMS_", limits[1]);
+        if (lower) save("mean_lower", "LCLIMS_", limits[2]);
+        if (upper) save("mean_upper", "UCLIMS_", limits[3]);
 
         out.analysis_summary = "Power = " + fmt_num(lam, 4) +
                                (std::isfinite(fit.ci_lower) && std::isfinite(fit.ci_upper)
@@ -744,13 +855,19 @@ public:
         };
     }
 
-    std::vector<OptionSpec> options() const override { return power_options(); }
+    std::vector<OptionSpec> options() const override {
+        auto o = power_options();
+        o.push_back({"normality_chi2", "Include chi-squared test", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Tests for Normality"});
+        return o;
+    }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Box-Cox Transformation", OutputKind::Table, true, {}},
             {"comparison", "Transformation Comparison", OutputKind::Table, true, {}},
             {"mse_table", "MSE Comparison Table", OutputKind::Table, true, {}},
+            {"normality", "Tests for Normality", OutputKind::Table, true, {}},
+            {"skewness_kurtosis_plot", "Skewness and Kurtosis Plot", OutputKind::Plot, false, {}},
             {"skew_plot", "Absolute Skewness Comparison", OutputKind::Plot, true, {}},
             {"mse_plot", "MSE Comparison Plot", OutputKind::Plot, true, {}},
             {"qq_plot", "Normal Q-Q Plot (Box-Cox)", OutputKind::Plot, true, {}}
@@ -910,6 +1027,12 @@ public:
             if (request.output_enabled("mse_table")) out.tables.push_back(mse_table(po, mse));
             if (request.output_enabled("mse_plot")) out.plots.push_back(mse_plot(*fit, po, mse));
             const auto transformed = model->transform(fit->lambda);
+            auto normality = normality_table(model->scaled(fit->lambda), "transformed " + col.name,
+                                             request.option_bool("normality_chi2", false), &out.scalars);
+            if (request.output_enabled("normality")) out.tables.push_back(std::move(normality));
+            if (request.output_enabled("skewness_kurtosis_plot", false)) {
+                out.plots.push_back(skewness_kurtosis_plot(*fit, po, [&](double lam) { return model->scaled(lam); }));
+            }
             if (request.output_enabled("qq_plot")) out.plots.push_back(normal_qq_plot(transformed, "transformed " + col.name));
             if (std::all_of(transformed.begin(), transformed.end(), [](double v) { return std::isfinite(v); })) {
                 std::vector<double> full(col.total_rows, std::numeric_limits<double>::quiet_NaN());

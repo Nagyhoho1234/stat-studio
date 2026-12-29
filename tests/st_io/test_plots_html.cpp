@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +23,7 @@
 namespace {
 
 using Catch::Approx;
+using st::engine::PlotFrame;
 using st::engine::PlotKind;
 using st::engine::PlotSeries;
 using st::engine::PlotSpec;
@@ -294,6 +297,49 @@ TEST_CASE("Surfaces are drawn from the matrix", "[io][plots]") {
     CHECK(tags(render_plot_svg(p), "polygon", "st-surface").size() == 3);
 }
 
+TEST_CASE("The part of a surface outside the limits is marked", "[io][plots]") {
+    PlotSpec p;
+    p.kind = PlotKind::Surface3D;
+    p.matrix = {{0, 1, 2}, {1, 2, 3}, {2, 3, 4}};
+    p.col_labels = {"10", "20", "30"};
+    p.row_labels = {"1", "2", "3"};
+    const auto plain = render_plot_svg(p);
+    CHECK(tags(plain, "polygon", "st-surface").size() == 4);
+    CHECK(tags(plain, "polygon", "st-outside").empty());
+    CHECK(tags(plain, "rect", "st-region-key").empty());
+
+    // x <= 15 cuts the first column of patches in halves: 2 inside, 2 + 2 outside.
+    p.region_x_upper = 15.0;
+    const auto one = render_plot_svg(PlotSpec::from_json(p.to_json()));
+    CHECK(tags(one, "polygon", "st-surface").size() == 6);
+    CHECK(tags(one, "polygon", "st-outside").size() == 4);
+    CHECK(tags(one, "rect", "st-region-key").size() == 2);
+    CHECK(one.find("Outside limits") != std::string::npos);
+
+    // A window inside the central four patches: 4 parts inside, each patch in 4 parts.
+    p.region_x_lower = 15.0;
+    p.region_x_upper = 25.0;
+    p.region_y_lower = 1.5;
+    p.region_y_upper = 2.5;
+    auto svg = render_plot_svg(p);
+    CHECK(tags(svg, "polygon", "st-surface").size() == 16);
+    CHECK(tags(svg, "polygon", "st-outside").size() == 12);
+    p.has_x_bounds = p.has_y_bounds = true;  // evenly spaced positions instead of labels
+    p.x_min = 10;
+    p.x_max = 30;
+    p.y_min = 1;
+    p.y_max = 3;
+    p.col_labels = p.row_labels = {"a", "b", "c"};
+    CHECK(tags(render_plot_svg(p), "polygon", "st-outside").size() == 12);
+    p.region_x_lower = p.region_y_lower = -1e300;  // limits beyond the grid leave everything inside
+    p.region_x_upper = p.region_y_upper = 1e300;
+    CHECK(tags(render_plot_svg(p), "polygon", "st-outside").empty());
+    p.region_x_upper = -5.0;
+    CHECK(tags(render_plot_svg(p), "polygon", "st-outside").size() == 4);
+    p.has_x_bounds = p.has_y_bounds = false;  // positions unknown: nothing is claimed
+    CHECK(tags(render_plot_svg(p), "rect", "st-region-key").empty());
+}
+
 TEST_CASE("Diagram captions are drawn", "[io][plots]") {
     auto line = series(PlotKind::Line, {0, 1}, {0, 1}, kA);
     line.show_line = true;
@@ -301,6 +347,67 @@ TEST_CASE("Diagram captions are drawn", "[io][plots]") {
     names.show_markers = false;
     names.labels = {"Case <1>"};
     CHECK(render_plot_svg(spec_of(PlotKind::Diagram, {line, names})).find("Case &lt;1&gt;") != std::string::npos);
+}
+
+TEST_CASE("Diagrams have no axes and keep their proportions", "[io][plots]") {
+    auto square = series(PlotKind::Line, {0, 1, 1, 0, 0}, {0, 0, 1, 1, 0}, kA);
+    square.show_line = true;
+    square.show_markers = false;
+    auto p = spec_of(PlotKind::Diagram, {square});
+    p.x_label = "never shown";
+    const auto svg = render_plot_svg(p, 900, 400);
+    CHECK(svg.find("<line") == std::string::npos);  // neither grid nor ticks
+    CHECK(svg.find("<text") == std::string::npos);
+    const auto lines = tags(svg, "polyline", kA);
+    REQUIRE(lines.size() == 1);
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    REQUIRE(std::sscanf(lines[0].substr(lines[0].find("points=\"") + 8).c_str(), "%lf,%lf %lf,%lf %lf,%lf", &x0, &y0, &x1, &y1, &x2, &y2) == 6);
+    CHECK(x1 - x0 == Approx(y1 - y2).epsilon(1e-3));
+    CHECK(x1 - x0 > 200.0);
+    CHECK(y2 >= 0.0);
+    CHECK(y0 <= 400.0);
+    CHECK(render_plot_svg(spec_of(PlotKind::Line, {square})).find("<line") != std::string::npos);  // other plots keep theirs
+    p.series[0].labels = {"", "corner"};  // as in cause-and-effect diagrams
+    CHECK(count(render_plot_svg(p), ">corner</text>") == 1);
+    p.show_legend = true;
+    p.series[0].name = "Set";
+    p.series.push_back(p.series[0]);
+    p.series[1].name = "Other";
+    p.series.push_back(p.series[0]);
+    p.series[2].name = "Captions";
+    p.series[2].show_line = p.series[2].show_markers = false;
+    CHECK(count(render_plot_svg(p), ">Other</text>") == 1);
+    CHECK(count(render_plot_svg(p), ">Captions</text>") == 0);  // captions are not in the legend
+}
+
+TEST_CASE("Heatmap cells can be crossed out, rounded and left blank", "[io][plots]") {
+    PlotSpec p;
+    p.kind = PlotKind::Heatmap;
+    p.matrix = {{1.0, 0.123456, -0.7}, {0.123456, 1.0, -0.0001}, {-0.7, -0.0001, 1.0}};
+    const auto before = render_plot_svg(p);
+    CHECK(before.find(">0.123<") != std::string::npos);
+    CHECK(count(before, ">X<") == 0);
+
+    p.cell_decimals = 2;
+    p.crossed_cells = {{false, true}, {true}};  // shorter rows are allowed
+    p.show_diagonal = false;
+    p.has_z_bounds = true;
+    p.z_min = -1.0;
+    p.z_max = 1.0;
+    const auto svg = render_plot_svg(PlotSpec::from_json(p.to_json()));
+    CHECK(count(svg, ">X<") == 2);
+    CHECK(count(svg, ">0.12<") == 0);
+    CHECK(count(svg, ">-0.70<") == 2);
+    CHECK(count(svg, ">0.00<") == 2);  // not "-0.00"
+    CHECK(count(svg, ">1.00<") == 0);
+    CHECK(tags(svg, "rect", "fill=\"#FFFFFF\" stroke=\"#E2E8F0\"").size() == 3 + tags(before, "rect", "fill=\"#FFFFFF\" stroke=\"#E2E8F0\"").size());
+    CHECK(svg.find(">-1<") != std::string::npos);  // ends of the colour scale
+    p.show_cell_values = false;
+    const auto quiet = render_plot_svg(p);
+    CHECK(count(quiet, ">X<") == 2);
+    CHECK(count(quiet, ">-0.70<") == 0);
+    const auto json = PlotSpec{}.to_json();
+    for (const char* key : {"crossed_cells", "cell_decimals", "show_cell_values", "show_diagonal", "z_min", "frames"}) CHECK_FALSE(json.contains(key));
 }
 
 TEST_CASE("Long labels are cut between characters", "[io][plots][utf8]") {
@@ -412,4 +519,168 @@ TEST_CASE("Generated sample data are labelled as simulated", "[io][samples]") {
     for (const auto& info : st::io::list_sample_datasets()) {
         CHECK(info.description.starts_with("Simulated "));
     }
+}
+
+TEST_CASE("Outlines, rays and labels are drawn where the data are", "[io][html][plot]") {
+    PlotSpec p;
+    p.kind = PlotKind::GeoMap;
+    p.show_axes = false;
+    p.aspect = 2.0;  // a y unit is twice as long as an x unit
+    st::engine::PlotShape a, tiny;
+    a.name = a.label = "Big <A>";
+    a.fill = "#112233";
+    a.rings = {{0, 0, 40, 0, 40, 20, 0, 20}, {10, 5, 20, 5, 20, 10, 10, 10}};
+    a.label_x = 30;
+    a.label_y = 15;
+    a.rays = {0, 0, 40, 20};
+    tiny.name = tiny.label = "Somewhere";
+    tiny.rings = {{41, 0, 42, 0, 42, 1, 41, 1}};
+    tiny.label_x = 41.5;
+    tiny.label_y = 0.5;
+    p.shapes = {a, tiny};
+    p.has_x_bounds = p.has_y_bounds = true;  // room for the label beside the outlines
+    p.x_min = -20;
+    p.x_max = 70;
+    p.y_min = -10;
+    p.y_max = 30;
+    p.legend = {{"Heading", ""}, {"Class & 1", "#112233"}};
+    const auto svg = render_plot_svg(p, 640, 480);
+    const auto paths = tags(svg, "path", "fill-rule=\"evenodd\"");
+    REQUIRE(paths.size() == 2);
+    const auto d = paths[0].substr(paths[0].find(" d=\"") + 4);
+    CHECK(count(d.substr(0, d.find('"')), "Z") == 2);  // the outline and its hole
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    REQUIRE(std::sscanf(d.c_str(), "M%lf %lfL%lf %lfL%lf %lf", &x0, &y0, &x1, &y1, &x2, &y2) == 6);
+    CHECK((y1 - y2) / 20.0 == Approx(2.0 * (x1 - x0) / 40.0).epsilon(1e-3));
+    CHECK(x0 >= 0.0);
+    CHECK(y2 >= 0.0);
+    CHECK(tags(svg, "path", "st-rays").size() == 1);
+    CHECK(tags(svg, "line", "st-leader").size() == 1);  // only the label that does not fit is set aside
+    CHECK(svg.find("Big &lt;A&gt;") != std::string::npos);
+    CHECK(svg.find("Class &amp; 1") != std::string::npos);
+    CHECK(svg.find("<A>") == std::string::npos);
+}
+
+TEST_CASE("Labels moved by the user stay where they were put", "[io][html][plot]") {
+    PlotSpec p;
+    p.show_axes = false;
+    st::engine::PlotShape s;
+    s.label = "Here";
+    s.rings = {{0, 0, 100, 0, 100, 100, 0, 100}};
+    s.label_x = 50;
+    s.label_y = 50;
+    p.shapes = {s};
+    const auto at = [&] {
+        const auto svg = render_plot_svg(p, 640, 480);
+        const auto text = tags(svg, "text", "").back();
+        double x = 0, y = 0;
+        CHECK(std::sscanf(text.c_str() + text.find("x=\""), "x=\"%lf\" y=\"%lf\"", &x, &y) == 2);
+        return std::vector<double>{x, y, static_cast<double>(tags(svg, "line", "st-leader").size())};
+    };
+    const auto before = at();
+    p.shapes[0].label_dx = 25;
+    p.shapes[0].label_dy = 10;
+    const auto after = at();
+    CHECK(after[0] > before[0] + 60.0);
+    CHECK(after[1] < before[1] - 20.0);
+    CHECK(after[2] == 0.0);  // still on its region
+    p.shapes[0].label_dx = 1e9;
+    CHECK(at()[0] < 640.0);
+}
+
+TEST_CASE("Outlines survive the JSON round trip", "[io][html][plot]") {
+    PlotSpec p;
+    st::engine::PlotShape s;
+    s.name = "n";
+    s.label = "l";
+    s.fill = "#010203";
+    s.line_color = "";
+    s.ray_color = "#040506";
+    s.label_x = 1.5;
+    s.label_y = 2.5;
+    s.line_width = 3.0;
+    s.rings = {{0, 1, 2, 3, 4, 5}, {6, 7, 8, 9, 10, 11}};
+    s.rays = {1, 2, 3, 4};
+    s.label_dx = -0.5;
+    p.shapes = {s};
+    p.legend = {{"a", "#111111"}, {"b", ""}};
+    p.aspect = 1.25;
+    p.show_axes = false;
+    PlotFrame first, second;
+    first.label = "1990";
+    second.label = "2000";
+    second.subtitle = "Year = 2000";
+    second.fills = {"#0A0B0C"};
+    second.names = {"n: 5"};
+    second.labels = {""};
+    second.series = {series(PlotKind::Bubble, {1}, {2}, kA)};
+    second.legend = {{"c", "#222222"}};
+    second.annotations = {"note"};
+    p.frames = {first, second};
+    p.frame = 1;
+    p.frame_name = "Year";
+    p.frame_playback = false;
+    const auto q = PlotSpec::from_json(p.to_json());
+    REQUIRE(q.shapes.size() == 1);
+    CHECK(q.shapes[0].rings == s.rings);
+    CHECK(q.shapes[0].rays == s.rays);
+    CHECK(q.shapes[0].line_color.empty());
+    CHECK(q.shapes[0].ray_color == s.ray_color);
+    CHECK(q.shapes[0].label_y == 2.5);
+    CHECK(q.legend.at(1).label == "b");
+    CHECK(q.aspect == 1.25);
+    CHECK(q.shapes[0].label_dx == -0.5);
+    REQUIRE(q.frames.size() == 2);
+    CHECK(q.frame == 1);
+    CHECK(q.frame_name == "Year");
+    CHECK_FALSE(q.frame_playback);
+    CHECK(q.frames[0].series.empty());
+    CHECK(q.frames[1].label == "2000");
+    CHECK(q.frames[1].subtitle == "Year = 2000");
+    CHECK(q.frames[1].fills == second.fills);
+    CHECK(q.frames[1].names == second.names);
+    CHECK(q.frames[1].labels == second.labels);
+    CHECK(q.frames[1].series.at(0).y == std::vector<double>{2});
+    CHECK(q.frames[1].legend.at(0).color == "#222222");
+    CHECK(q.frames[1].annotations == second.annotations);
+    // A damaged file must not lead outside the list.
+    auto j = p.to_json();
+    j["frame"] = 99;
+    j["frames"].push_back(5);
+    CHECK(PlotSpec::from_json(j).frame == 0);
+    j["frame"] = "x";
+    j["frames"][1]["fills"] = 3;
+    CHECK(PlotSpec::from_json(j).frames.size() == 2);
+    CHECK_FALSE(q.show_axes);
+    CHECK_FALSE(PlotSpec{}.to_json().contains("shapes"));  // other plots are stored as before
+    CHECK(PlotSpec::from_json(PlotSpec{}.to_json()).show_axes);
+}
+
+TEST_CASE("Labels of neighbouring vertical lines do not overlap", "[io][html][plot]") {
+    PlotSpec p;
+    p.kind = PlotKind::Line;
+    PlotSeries s;
+    s.x = {0, 100};
+    s.y = {0, 1};
+    p.series = {s};
+    p.ref_lines = {{false, 50.0, "Alternative", "#ABCDEF", "solid"}, {false, 51.0, "Upper limit", "#ABCDEF", "dash"}, {false, 99.9, "At the edge", "#ABCDEF", "dash"}};
+    const auto texts = tags(render_plot_svg(p, 640, 480), "text", "#ABCDEF");
+    REQUIRE(texts.size() == 3);
+    CHECK(attr(texts[1], "y") >= attr(texts[0], "y") + 10.0);
+    CHECK(attr(texts[2], "y") == attr(texts[0], "y"));
+    CHECK(attr(texts[2], "x") < 640.0 - 50.0);
+}
+
+TEST_CASE("Histogram heights do not depend on the class limits", "[plots][html]") {
+    PlotSeries s;
+    s.kind = PlotKind::Histogram;
+    s.x = {1005, 1015, 1025};
+    s.y = {2, 5, 1};
+    s.lower = {1000, 1010, 1020};
+    s.upper = {1010, 1020, 1030};
+    const std::string svg = render_plot_svg(spec_of(PlotKind::Histogram, {s}));
+    double tallest = 0.0;
+    const std::regex bar("<rect x=\"[^\"]*\" y=\"[^\"]*\" width=\"[^\"]*\" height=\"([0-9.]+)\" fill=\"[^\"]*\" fill-opacity=\"0.75\"");
+    for (std::sregex_iterator it(svg.begin(), svg.end(), bar), end; it != end; ++it) tallest = std::max(tallest, std::stod((*it)[1]));
+    CHECK(tallest > 100.0);
 }

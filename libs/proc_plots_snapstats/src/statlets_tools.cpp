@@ -4,6 +4,7 @@
 #include "st/math/descriptive.hpp"
 #include "st/math/distributions.hpp"
 #include "st/math/goodness_of_fit.hpp"
+#include "st/math/kriging.hpp"
 #include "st/math/linalg.hpp"
 #include "st/math/nonparametric.hpp"
 #include "st/math/timeseries.hpp"
@@ -12,6 +13,7 @@
 #include <functional>
 #include <boost/math/distributions/non_central_f.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -583,29 +585,52 @@ class StatletKrigingProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("STATLETKRIGING", "Kriging Statlet", "Statlets/Spatial/Kriging", "Statlets",
-                         "Ordinary kriging spatial interpolation with spherical variogram model returning estimate and variance grids.",
+                         "Ordinary kriging of a spatial variable: sample variogram, fitted variogram model, and maps of the estimate and its variance.",
                          {"statlet", "kriging", "spatial", "geostat"});
     }
     std::vector<InputFieldSpec> inputs() const override {
         return {
             {"X", "X Coordinate", InputKind::NumericColumn, true, "Easting / X", {}},
             {"Y", "Y Coordinate", InputKind::NumericColumn, true, "Northing / Y", {}},
-            {"Z", "Variable (Z)", InputKind::NumericColumn, true, "Measured value", {}}
+            {"Z", "Variable (Z)", InputKind::NumericColumn, true, "Measured value", {}},
+            {"XBoundary", "X Boundaries", InputKind::NumericColumn, false, "Corner points of the region along X, in order", {}},
+            {"YBoundary", "Y Boundaries", InputKind::NumericColumn, false, "Corner points of the region along Y, in order", {}}
         };
     }
     std::vector<OptionSpec> options() const override {
+        const auto automatic = [](const char* key, const char* label, const char* text) {
+            return OptionSpec{key, label, OptionKind::Double, nullptr, 0.0, 0.0, false, {}, text};
+        };
         return {
-            {"grid_size", "Grid Size", OptionKind::Int, 18, 5, 50, true, {}, "Grid points per axis"},
+            {"grid_size", "Grid Size", OptionKind::Int, 18, 5, 50, true, {}, "Grid points per axis, if no response increment is given"},
             {"nugget", "Nugget", OptionKind::Double, -1.0, -1.0, 1e9, false, {}, "Negative: estimate from the data"},
             {"sill", "Sill", OptionKind::Double, -1.0, -1.0, 1e9, false, {}, "Negative: estimate from the data"},
-            {"range", "Range", OptionKind::Double, -1.0, -1.0, 1e9, false, {}, "Negative: estimate from the data"}
+            {"range", "Range", OptionKind::Double, -1.0, -1.0, 1e9, false, {}, "Negative: estimate from the data"},
+            {"variogram", "Variogram Model", OptionKind::Enum, "Spherical", 0, 0, false,
+             {"Circular", "Exponential", "Gaussian", "Pentaspherical", "Power", "Spherical"}, "Model fitted to the sample variogram"},
+            {"weights", "Variogram Weights", OptionKind::Enum, "CountsAndModel", 0, 0, false,
+             {"None", "Counts", "Model", "CountsAndModel", "CountsSampleAndModel"}, "Weights of the least squares fit"},
+            {"include_nugget", "Include Nugget", OptionKind::Bool, true, 0, 0, false, {}, "If not, the variogram passes through the origin"},
+            automatic("lag_increment", "Variogram Increment", "Distance between variogram estimates. Unset: 15 classes, each at the mean distance of its pairs"),
+            automatic("max_lag", "Variogram Max Lag", "Unset: half the diagonal of the area"),
+            automatic("response_increment", "Response Increment", "Distance between response estimates in X and Y. Unset: from the grid size"),
+            automatic("max_radius", "Max Radius", "Only observations within this distance are used. Unset: no limit"),
+            {"max_points", "Max Points", OptionKind::Int, nullptr, 1, 1000, true, {},
+             "Unset: all points up to 250 data points, 64 beyond that or with another neighbourhood setting"},
+            {"min_points", "Min Points", OptionKind::Int, nullptr, 1, 1000, true, {},
+             "Nearest points used even if they lie outside the maximum radius. Unset: 1"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"variogram", "Variogram Parameters", OutputKind::Table, true, {}},
+            {"location_plot", "2-D Location Plot", OutputKind::Plot, true, {}},
+            {"scatter3d", "3-D Scatterplot", OutputKind::Plot, false, {}},
+            {"variogram_plot", "Variogram", OutputKind::Plot, true, {}},
             {"estimate", "Kriging Estimate", OutputKind::Plot, true, {}},
-            {"variance", "Kriging Variance", OutputKind::Plot, true, {}}
+            {"estimate_surface", "3-D Response Map", OutputKind::Plot, false, {}},
+            {"variance", "Kriging Variance", OutputKind::Plot, true, {}},
+            {"variance_surface", "3-D Variance Map", OutputKind::Plot, false, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
@@ -613,58 +638,252 @@ public:
                                           st::core::JobContext& job) const override {
         auto mn = get_multi_numeric(db, req, {pick_input(req, {"X"}), pick_input(req, {"Y"}), pick_input(req, {"Z", "Data"})});
         if (!mn) return mn.error();
+        const auto invalid = [](std::string text) { return st::core::make_error(st::core::ErrorCode::InvalidArgument, std::move(text)); };
         const auto g_r = bounded_int(req, "grid_size", 18, 5, 50);
         if (!g_r) return g_r.error();
-        const auto g = static_cast<std::size_t>(*g_r);
-        auto grid = compute_ordinary_kriging(mn->cols[0], mn->cols[1], mn->cols[2], g, g,
-                                             req.option_double("nugget", -1.0),
-                                             req.option_double("sill", -1.0),
-                                             req.option_double("range", -1.0), &job);
-        if (!grid) return grid.error();
+        for (const char* key : {"lag_increment", "max_lag", "response_increment", "max_radius"}) {
+            if (!(req.option_double(key, 1.0) > 0.0)) return invalid(std::string(key) + " must be positive.");
+        }
+        ProcedureOutput out;
+        note_dropped(out, mn->dropped_rows);
+
+        // ---- Data and region
+        const auto xb = resolve_optional(db, req, {"XBoundary"}), yb = resolve_optional(db, req, {"YBoundary"});
+        if (!xb) return xb.error();
+        if (!yb) return yb.error();
+        if ((*xb == nullptr) != (*yb == nullptr)) return invalid("The boundary of the region needs both an X and a Y column.");
+        st::math::KrigingRegion region;
+        if (*xb) {
+            std::vector<double> bx, by;
+            for (std::size_t r = 0; r < (*xb)->size(); ++r) bx.push_back((*xb)->as_double(r));
+            for (std::size_t r = 0; r < (*yb)->size(); ++r) by.push_back((*yb)->as_double(r));
+            auto made = st::math::make_kriging_region(bx, by);
+            if (!made) return made.error();
+            region = std::move(*made);
+            if (region.was_open) out.warnings.push_back("The last boundary point differs from the first one; the polygon was closed with a straight line.");
+        }
+        st::math::OrdinaryKriging engine;
+        engine.x = mn->cols[0];
+        engine.y = mn->cols[1];
+        engine.z = mn->cols[2];
+        if (const auto merged = st::math::merge_same_locations(engine.x, engine.y, engine.z); merged > 0) {
+            out.warnings.push_back(std::to_string(merged) + " point(s) share a location with another one; each such location was replaced by its mean value.");
+        }
+        const std::size_t n = engine.x.size();
+        if (n < 3) return st::core::make_error(st::core::ErrorCode::InsufficientData, "At least 3 points at different locations are required for kriging.");
+        if (n > 50000) return invalid("The Kriging Statlet handles at most 50000 points.");
+        if (is_constant(engine.x) || is_constant(engine.y)) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, "Kriging needs locations that vary in both X and Y.");
+        }
+        const auto sx = st::math::compute_summary_stats(engine.x), sy = st::math::compute_summary_stats(engine.y),
+                   sz = st::math::compute_summary_stats(engine.z);
+        const double span = std::hypot(sx.range, sy.range);
+        const bool flat = is_constant(engine.z);
+
+        // ---- Grid over the region, or over the data
+        const double by_increment = req.option_double("response_increment", 0.0);
+        const auto axis = [&](const std::vector<double>& corners, double lo, double hi) {
+            if (!corners.empty()) {
+                lo = *std::min_element(corners.begin(), corners.end());
+                hi = *std::max_element(corners.begin(), corners.end());
+            }
+            std::vector<double> at;
+            const double steps = by_increment > 0.0 ? std::floor((hi - lo) / by_increment * (1.0 + 1e-12)) : *g_r - 1.0;
+            if (steps > 499.0) return at;
+            for (int i = 0; i <= static_cast<int>(steps); ++i) at.push_back(lo + (by_increment > 0.0 ? by_increment * i : (hi - lo) * i / steps));
+            return at;
+        };
+        const auto gx = axis(region.x, sx.minimum, sx.maximum), gy = axis(region.y, sy.minimum, sy.maximum);
+        if (gx.empty() || gy.empty() || gx.size() * gy.size() > 100000) {
+            return invalid("The response increment is too small: the grid can have at most 500 values per axis and 100000 points.");
+        }
+
+        // ---- Variogram
+        const std::string model_name = req.option_str("variogram", "Spherical"), weight_name = req.option_str("weights", "CountsAndModel");
+        const bool power = model_name == "Power";
+        const double nugget_in = req.option_double("nugget", -1.0), sill_in = req.option_double("sill", -1.0), range_in = req.option_double("range", -1.0);
+        if (power && (sill_in > 0.0 || range_in > 0.0)) return invalid("The power function has no sill or range.");
+        st::math::VariogramRequest vr;
+        vr.model = to_lower_ascii(model_name);
+        vr.weights = to_lower_ascii(weight_name);
+        if (nugget_in >= 0.0) vr.nugget = nugget_in;
+        else if (req.option_bool("include_nugget", true)) vr.nugget.reset();
+        if (nugget_in > 0.0 && !req.option_bool("include_nugget", true)) return invalid("A nugget was entered, but the model is set to have none.");
+        if (sill_in > 0.0) vr.sill = sill_in;
+        if (range_in > 0.0) vr.range = range_in;
+        vr.allow_pure_nugget = true;
+        if (vr.nugget && vr.sill && *vr.nugget >= *vr.sill) {
+            return invalid("Nugget (" + fmt_num(nugget_in) + ") must be smaller than the sill (" + fmt_num(sill_in) + ").");
+        }
+        const double max_lag = req.option_double("max_lag", 0.5 * span), lag_increment = req.option_double("lag_increment", 0.0);
+        if (lag_increment > max_lag) return invalid("The variogram increment is larger than the maximum lag.");
+        if (lag_increment > 0.0 && max_lag / lag_increment > 1000.0) return invalid("The variogram can have at most 1000 lags; use a larger increment.");
+        const auto lags = st::math::sample_variogram(engine.x, engine.y, engine.z, max_lag, lag_increment, job);
+        double pairs = 0.0;
+        for (const auto& l : lags) pairs += l.pairs;
+        const bool entered = vr.nugget && vr.sill && vr.range;
+        st::math::VariogramFit fit;
+        bool fitted = false;
+        if (!entered && !flat && lags.size() >= 4 && pairs >= 30.0) {
+            if (auto f = st::math::fit_variogram(lags, vr, max_lag)) {
+                fit = std::move(*f);
+                fitted = true;
+                if (fit.params.scale == 0.0) {
+                    out.warnings.push_back("The sample variogram shows no spatial correlation: only a nugget was fitted, and the range has no meaning.");
+                } else if (fit.at_largest_range && !power) {
+                    out.warnings.push_back("The sample variogram does not level off, so the fitted range is only the largest value tried and the sill is uncertain.");
+                }
+            }
+        }
+        if (!fitted) {
+            const double sill = vr.sill.value_or(sz.variance), nugget = vr.nugget.value_or(0.1 * sill);
+            if (!flat && nugget >= sill) return invalid("Nugget (" + fmt_num(nugget) + ") must be smaller than the sill (" + fmt_num(sill) + ").");
+            fit.params = {vr.model, nugget, power ? (sill - nugget) / (0.5 * span) : sill - nugget, vr.range.value_or(power ? 1.0 : 0.5 * span)};
+            if (!flat && !lags.empty()) st::math::assess_variogram(lags, fit);
+        }
+        const auto& vp = fit.params;
+
+        // ---- Estimates
+        engine.params = vp;
+        engine.level = power ? vp.gamma(std::hypot(std::max(sx.maximum, gx.back()) - std::min(sx.minimum, gx.front()),
+                                                   std::max(sy.maximum, gy.back()) - std::min(sy.minimum, gy.front())))
+                             : vp.sill();
+        engine.global_limit = 250;
+        engine.max_radius = req.option_double("max_radius", std::numeric_limits<double>::infinity());
+        const int max_points = req.option_int("max_points", 0), min_points = req.option_int("min_points", 0);
+        engine.search = std::isfinite(engine.max_radius) || max_points > 0 || min_points > 0;
+        engine.min_points = static_cast<std::size_t>(std::max(1, min_points));
+        engine.max_points = max_points > 0 ? static_cast<std::size_t>(max_points) : std::max<std::size_t>(64, engine.min_points);
+        if (engine.min_points > engine.max_points) return invalid("The minimum number of points is larger than the maximum.");
+        const std::size_t neighbours = engine.local() ? std::min(n, engine.max_points) : n;
+        if (engine.search && static_cast<double>(gx.size() * gy.size()) * std::pow(static_cast<double>(neighbours), 3) > 2e12) {
+            return invalid("Too many points per estimate for this grid; reduce the maximum number of points or the grid.");
+        }
+        if (!flat) engine.fit();
+        std::vector<std::vector<double>> z_hat(gy.size(), std::vector<double>(gx.size(), std::numeric_limits<double>::quiet_NaN())), variance = z_hat;
+        bool any = false;
+        for (std::size_t j = 0; j < gy.size(); ++j) {
+            for (std::size_t i = 0; i < gx.size(); ++i) {
+                if (i % 16 == 0) job.throw_if_cancelled();
+                if (!region.contains(gx[i], gy[j])) continue;
+                const auto [est, var] = flat ? std::pair{sz.mean, 0.0} : engine.predict(gx[i], gy[j]);
+                if (!std::isfinite(est)) return st::core::make_error(st::core::ErrorCode::SingularMatrix, "The kriging system could not be solved.");
+                z_hat[j][i] = est;
+                variance[j][i] = var;
+                any = true;
+            }
+        }
+        if (!any) out.warnings.push_back("No grid point lies inside the boundary; use a finer grid.");
 
         TableOutput tbl;
         tbl.key = "variogram";
-        tbl.title = "Spherical Variogram Model";
+        tbl.title = model_name + " Variogram Model";
         tbl.headers = {"Parameter", "Value"};
         tbl.rows = {
             {"Input Points", static_cast<std::int64_t>(mn->row_indices.size())},
-            {"Points Used per Grid Node", static_cast<std::int64_t>(grid->neighbours)},
-            {"Automatic Parameters", grid->fitted ? "Fitted (weighted least squares)" : "Default values (not fitted)"},
-            {"Nugget", grid->nugget}, {"Sill", grid->sill}, {"Range", grid->range}
+            {engine.search ? "Most Points Used per Grid Node" : "Points Used per Grid Node", static_cast<std::int64_t>(neighbours)},
+            {"Automatic Parameters", entered ? "None (all entered)" : fitted ? "Fitted (weighted least squares)" : "Default values (not fitted)"},
+            {"Nugget", vp.nugget}
         };
+        if (power) {
+            tbl.rows.push_back({"Factor", vp.scale});
+            tbl.rows.push_back({"Exponent", vp.range});
+        } else {
+            tbl.rows.push_back({"Sill", vp.sill()});
+            tbl.rows.push_back({"Range", vp.range});
+        }
+        tbl.rows.push_back({"R-Squared (%)", 100.0 * fit.r_squared});
+        tbl.rows.push_back({"RMSE", fit.rmse});
+        if (fitted) tbl.footnotes.push_back("Weights of the variogram fit: " + weight_name + ".");
 
-        PlotSpec p1;
-        p1.key = "estimate";
-        p1.title = "Ordinary Kriging Estimate: " + mn->names[2];
-        p1.kind = PlotKind::Contour;
-        p1.x_label = mn->names[0];
-        p1.y_label = mn->names[1];
-        p1.matrix = grid->z_hat;
-        for (double v : grid->gx) p1.col_labels.push_back(fmt_num(v, 4));
-        for (double v : grid->gy) p1.row_labels.push_back(fmt_num(v, 4));
+        const std::string params = "nugget=" + fmt_num(vp.nugget, 3) + (power ? ", factor=" + fmt_num(vp.scale, 3) + ", exponent=" + fmt_num(vp.range, 3)
+                                                                              : ", sill=" + fmt_num(vp.sill(), 3) + ", range=" + fmt_num(vp.range, 3));
+        const auto new_plot = [&](const char* key, std::string title, PlotKind kind) {
+            PlotSpec p;
+            p.key = key;
+            p.title = std::move(title);
+            p.kind = kind;
+            p.x_label = mn->names[0];
+            p.y_label = mn->names[1];
+            return p;
+        };
+        const auto new_series = [](std::string name, PlotKind kind, std::vector<double> xs, std::vector<double> ys, const char* color) {
+            PlotSeries s;
+            s.name = std::move(name);
+            s.kind = kind;
+            s.x = std::move(xs);
+            s.y = std::move(ys);
+            s.show_line = kind == PlotKind::Line;
+            s.show_markers = !s.show_line;
+            s.color = color;
+            return s;
+        };
+        if (req.output_enabled("location_plot")) {
+            PlotSpec p = new_plot("location_plot", "2-D Location Plot", PlotKind::Scatter);
+            p.series.push_back(new_series("Observations", PlotKind::Scatter, engine.x, engine.y, "#2563EB"));
+            if (!region.x.empty()) {
+                auto edge = new_series("Boundary", PlotKind::Line, region.x, region.y, "#64748B");
+                edge.x.push_back(region.x.front());
+                edge.y.push_back(region.y.front());
+                p.series.push_back(std::move(edge));
+            }
+            out.plots.push_back(std::move(p));
+        }
+        if (req.output_enabled("scatter3d", false)) {
+            PlotSpec p = new_plot("scatter3d", "3-D Scatterplot of " + mn->names[2], PlotKind::Bubble);
+            p.z_label = mn->names[2];
+            auto s = new_series(mn->names[2], PlotKind::Bubble, engine.x, engine.y, "#2563EB");
+            s.z = engine.z;
+            for (double v : s.z) s.size.push_back(6.0 + 18.0 * (flat ? 0.0 : (v - sz.minimum) / sz.range));
+            p.series.push_back(std::move(s));
+            out.plots.push_back(std::move(p));
+        }
+        if (req.output_enabled("variogram_plot") && !lags.empty()) {
+            PlotSpec p = new_plot("variogram_plot", "Variogram - " + model_name + ": " + params, PlotKind::Scatter);
+            p.x_label = "Lag distance";
+            p.y_label = "Variance";
+            std::vector<double> h, gamma, mh, mg;
+            for (const auto& l : lags) {
+                h.push_back(l.h);
+                gamma.push_back(l.gamma);
+            }
+            for (int i = 0; i <= 60; ++i) {
+                mh.push_back(max_lag * i / 60.0);
+                mg.push_back(vp.gamma(mh.back()));
+            }
+            p.series.push_back(new_series("Sample", PlotKind::Scatter, std::move(h), std::move(gamma), "#2563EB"));
+            p.series.push_back(new_series("Model", PlotKind::Line, std::move(mh), std::move(mg), "#DC2626"));
+            out.plots.push_back(std::move(p));
+        }
+        const auto map = [&](const char* key, const std::string& title, PlotKind kind, const std::vector<std::vector<double>>& values) {
+            PlotSpec p = new_plot(key, title + mn->names[2], kind);
+            p.matrix = values;
+            for (double v : gx) p.col_labels.push_back(fmt_num(v, 4));
+            for (double v : gy) p.row_labels.push_back(fmt_num(v, 4));
+            out.plots.push_back(std::move(p));
+        };
+        if (req.output_enabled("estimate")) map("estimate", "Ordinary Kriging Estimate: ", PlotKind::Contour, z_hat);
+        if (req.output_enabled("estimate_surface", false)) map("estimate_surface", "3-D Response Map: ", PlotKind::Surface3D, z_hat);
+        if (req.output_enabled("variance")) map("variance", "Kriging Estimation Variance: ", PlotKind::Heatmap, variance);
+        if (req.output_enabled("variance_surface", false)) map("variance_surface", "3-D Variance Map: ", PlotKind::Surface3D, variance);
 
-        PlotSpec p2 = p1;
-        p2.key = "variance";
-        p2.title = "Kriging Estimation Variance: " + mn->names[2];
-        p2.kind = PlotKind::Heatmap;
-        p2.matrix = grid->variance;
-
-        ProcedureOutput out;
         out.procedure_id = "STATLETKRIGING";
-        note_dropped(out, mn->dropped_rows);
-        if (!grid->fitted) {
+        if (!fitted && !entered) {
             out.warnings.push_back("A variogram could not be fitted (too few pairs or no variation in Z); parameters left on automatic are rough defaults.");
         }
         out.title = "Kriging Statlet: " + mn->names[2];
-        out.scalars["nugget"] = grid->nugget;
-        out.scalars["sill"] = grid->sill;
-        out.scalars["range"] = grid->range;
+        out.scalars["nugget"] = vp.nugget;
+        if (power) {
+            out.scalars["power_factor"] = vp.scale;
+            out.scalars["power_exponent"] = vp.range;
+        } else {
+            out.scalars["sill"] = vp.sill();
+            out.scalars["range"] = vp.range;
+        }
+        out.scalars["variogram_r2"] = fit.r_squared;
+        out.scalars["variogram_rmse"] = fit.rmse;
         out.tables.push_back(std::move(tbl));
-        out.plots.push_back(std::move(p1));
-        out.plots.push_back(std::move(p2));
-        out.analysis_summary = "Ordinary kriging completed on " + std::to_string(g) + "x" + std::to_string(g) +
-                               " grid (nugget=" + fmt_num(grid->nugget, 3) + ", sill=" + fmt_num(grid->sill, 3) +
-                               ", range=" + fmt_num(grid->range, 3) + ").";
+        out.analysis_summary = "Ordinary kriging completed on " + std::to_string(gx.size()) + "x" + std::to_string(gy.size()) + " grid (" + params + ").";
         return out;
     }
 };
@@ -971,10 +1190,12 @@ public:
             {"parameter", "Parameter", OptionKind::Enum, "means", 0, 0, false,
              {"means", "sigma", "proportion", "rate", "sigma ratio", "two proportions", "two rates", "several means",
               "correlation", "Cp", "Cpk", "Cpm"}, "Parameter to be estimated or tested; 'means' covers one and two samples"},
-            {"goal", "Base Sample Size On", OptionKind::Enum, "power", 0, 0, false, {"power", "absolute error", "relative error"},
-             "Not used for 'means' (both are shown) and capability indices (always relative error)"},
+            {"goal", "Base Sample Size On", OptionKind::Enum, "power", 0, 0, false, {"power", "absolute error", "relative error", "user input n"},
+             "user input n: power and confidence limits for a given n. For 'means' the other goals are all shown; capability indices always use the relative error"},
+            {"n", "Sample Size (n)", OptionKind::Int, 30, 2, 1000000000, true, {}, "Given sample size for 'user input n'; size of the first sample when two are compared"},
+            {"first_percent", "Percent of Data in First Sample", OptionKind::Double, 50.0, 1.0, 99.0, true, {}, "Two samples only; 50 = equal sizes"},
             {"null_value", "Null Hypothesis / Assumed Value", OptionKind::Double, nullptr, 0, 0, false, {},
-             "Proportion, rate, correlation, sigma ratio or Cpk; the common proportion or rate when two samples are compared"},
+             "Mean, proportion, rate, correlation, sigma ratio or Cpk; the common proportion or rate when two samples are compared"},
             {"relative_error", "Relative Error (%)", OptionKind::Double, 10.0, 0.01, 99.0, true, {}, "Largest error in percent of the parameter"},
             {"samples", "Samples", OptionKind::Int, 3, 3, 200, true, {}, "Number of samples for 'several means'"},
             {"shift", "Shift (Cpm)", OptionKind::Double, 0.0, 0.0, 100.0, true, {}, "Distance between mean and target, in sigmas"},
@@ -990,7 +1211,8 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"table", "Sample Size Table", OutputKind::Table, true, {}},
-            {"power_curve", "Power Curve", OutputKind::Plot, true, {}}
+            {"power_curve", "Power Curve", OutputKind::Plot, true, {}},
+            {"mean_curve", "Power against the True Mean", OutputKind::Plot, true, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook&,
@@ -1012,29 +1234,43 @@ public:
         if (!(power >= 0.5 && power < 1.0)) return bad("Power must be at least 0.5 and below 1.");
         if (type != "two-sided" && type != "one-sided") return bad("Type must be two-sided, one-sided, lower or upper.");
         const double tail = type == "two-sided" ? 0.5 * alpha : alpha;
-        if (parameter != "means") {
-            return other_parameter(parameter, req, job, {sigma, delta, alpha, power, type == "two-sided", lower});
+        const double first = 0.01 * req.option_double("first_percent", 50.0);
+        if (!(first >= 0.01 && first <= 0.99)) return bad("The percent of data in the first sample must be between 1 and 99.");
+        double given = kNaN;
+        if (to_lower_ascii(req.option_str("goal", "power")) == "user input n") {
+            const auto n = bounded_int(req, "n", 30, 2, 1000000000);
+            if (!n) return n.error();
+            given = *n;
         }
+        const Setup setup{sigma, delta, alpha, power, type == "two-sided", lower, given, first};
+        if (parameter != "means") return other_parameter(parameter, req, job, setup);
         const double effect = delta / sigma;
 
         // Student's t shifted by the standardized difference, the calculation of the reference documentation.
         auto cdf = [use_z](double x, double df) { return use_z ? st::math::normal_cdf(x) : st::math::t_cdf(x, df); };
         auto quant = [&](double df) { return use_z ? -st::math::normal_quantile(tail) : -st::math::t_quantile(tail, df); };
         // samples = 1 or 2; n per sample.
-        auto power_at = [&](double n, int samples) {
-            const double df = samples * (n - 1.0);
-            const double shift = effect * std::sqrt(n / samples), q = quant(df);
+        auto power_for = [&](double shift, double df) {
+            const double q = quant(df);
             return cdf(shift - q, df) + (type == "two-sided" ? cdf(-shift - q, df) : 0.0);
         };
+        auto power_at = [&](double n, int samples) {
+            if (samples == 1) return power_for(effect * std::sqrt(n), n - 1.0);
+            const auto [n1, n2] = setup.sizes(n);
+            return power_for(effect * std::sqrt(n1 * (n2 / (n1 + n2))), n1 + n2 - 2.0);
+        };
         auto ci_ok = [&](double n) { return quant(n - 1.0) / std::sqrt(n) <= effect; };
-        const double n_ci = smallest(ci_ok);
-        const double n_1 = smallest([&](double n) { return power_at(n, 1) >= power; });
-        const double n_2 = smallest([&](double n) { return power_at(n, 2) >= power; });
+        const bool user = !std::isnan(given);
+        const double n_ci = user ? given : smallest(ci_ok);
+        const double n_1 = user ? given : smallest([&](double n) { return power_at(n, 1) >= power; });
+        const double n_2 = user ? given : smallest([&](double n) { return power_at(n, 2) >= power; });
         if (std::isnan(n_ci) || std::isnan(n_1) || std::isnan(n_2)) {
             return bad("The shift is too small relative to sigma: more than 1e12 observations would be needed.");
         }
         const auto n_1sam = static_cast<std::int64_t>(n_1);
-        const auto n_2sam = static_cast<std::int64_t>(n_2);
+        const auto [n2_first, n2_second] = setup.sizes(n_2);
+        const auto n_2sam = static_cast<std::int64_t>(n2_first);
+        const bool unequal = n2_first != n2_second;
         const std::string test = use_z ? "Z-Test (" : "t-Test (";
 
         TableOutput tbl;
@@ -1044,8 +1280,19 @@ public:
         tbl.rows = {
             {type == "two-sided" ? "Mean CI Half-Width (+/- delta)" : "Mean Confidence Bound (delta)", static_cast<std::int64_t>(n_ci), std::monostate{}},
             {"One-Sample " + test + type + ")", n_1sam, power_at(n_1, 1)},
-            {"Two-Sample " + test + type + ", per group)", n_2sam, power_at(n_2, 2)}
+            {"Two-Sample " + test + type + (unequal ? ")" : ", per group)"), n_2sam, power_at(n_2, 2)}
         };
+        if (unequal) {
+            tbl.headers = {"Design", "Required n (first sample)", "Achieved Power", "n of the Second Sample"};
+            for (auto& row : tbl.rows) row.push_back(std::monostate{});
+            tbl.rows.back().back() = static_cast<std::int64_t>(n2_second);
+        }
+        const double half_width = quant(n_ci - 1.0) / std::sqrt(n_ci) * sigma;
+        if (user) {
+            tbl.title = "Results for the Given Sample Size";
+            tbl.headers[1] = unequal ? "n (first sample)" : "n (per group)";
+            tbl.footnotes.push_back("Largest error of the mean (distance of the confidence limits) with n = " + fmt_num(given, 10) + ": " + fmt_num(half_width, 6));
+        }
 
         PlotSpec p;
         p.key = "power_curve";
@@ -1067,7 +1314,32 @@ public:
             s.y.push_back(std::clamp(power_at(n, 1), 0.0, 1.0));
         }
         p.series.push_back(std::move(s));
-        p.ref_lines.push_back({true, power, "Target Power", "#DC2626", "dash"});
+        if (!user) p.ref_lines.push_back({true, power, "Target Power", "#DC2626", "dash"});
+
+        // The plot of the reference documentation: power against the true mean for the sample size found above.
+        const double null = req.option_double("null_value", 0.0);
+        const double side = lower ? -1.0 : 1.0;
+        const double reach = quant(n_1 - 1.0) / std::sqrt(n_1) * sigma;
+        PlotSpec curve;
+        curve.key = "mean_curve";
+        curve.title = "Power Curve for One Mean (alpha = " + fmt_num(100.0 * alpha, 4) + "%, n = " + fmt_num(n_1, 10) + ")";
+        curve.kind = PlotKind::Line;
+        curve.x_label = "True Mean (null hypothesis = " + fmt_num(null) + ")";
+        curve.y_label = "Power";
+        PlotSeries c;
+        c.name = "Power";
+        c.kind = PlotKind::Line;
+        c.show_line = true;
+        c.show_markers = false;
+        for (int i = -100; i <= 100; ++i) {
+            const double d = 2.0 * std::max(delta, reach) * i / 100.0;
+            c.x.push_back(null + d);
+            c.y.push_back(std::clamp(power_for(side * d / sigma * std::sqrt(n_1), n_1 - 1.0), 0.0, 1.0));
+        }
+        curve.series.push_back(std::move(c));
+        curve.ref_lines.push_back({false, null + side * delta, "Alternative", "#DC2626", "solid"});
+        if (type == "two-sided" || lower) curve.ref_lines.push_back({false, null - reach, "Lower limit", "#C026D3", "dash"});
+        if (type == "two-sided" || !lower) curve.ref_lines.push_back({false, null + reach, "Upper limit", "#C026D3", "dash"});
 
         ProcedureOutput out;
         out.procedure_id = "STATLETSAMSIZE";
@@ -1076,11 +1348,23 @@ public:
         out.scalars["n_one_sample"] = n_1;
         out.scalars["n_two_sample"] = n_2;
         out.scalars["power_one_sample"] = power_at(n_1, 1);
+        out.scalars["power_two_sample"] = power_at(n_2, 2);
+        out.scalars["n_first"] = n2_first;
+        out.scalars["n_second"] = n2_second;
+        out.scalars["error_limit"] = half_width;
         out.tables.push_back(std::move(tbl));
         out.plots.push_back(std::move(p));
+        out.plots.push_back(std::move(curve));
+        if (user) {
+            out.analysis_summary = "With n=" + fmt_num(given, 10) + " the power against delta=" + fmt_num(delta, 4) + " is " + fmt_num(power_at(n_1, 1), 4) +
+                                   " (1-sample) or " + fmt_num(power_at(n_2, 2), 4) + " (2-sample" +
+                                   (unequal ? ", second sample " + fmt_num(n2_second, 10) : std::string()) + ").";
+            return out;
+        }
         out.analysis_summary = "To detect delta=" + fmt_num(delta, 4) + " with sigma=" + fmt_num(sigma, 4) +
                                " at alpha=" + fmt_num(alpha, 3) + ", power=" + fmt_num(power, 3) +
-                               ": n=" + std::to_string(n_1sam) + " (1-sample) or " + std::to_string(n_2sam) + "/group (2-sample).";
+                               ": n=" + std::to_string(n_1sam) + " (1-sample) or " + std::to_string(n_2sam) +
+                               (unequal ? " and " + fmt_num(n2_second, 10) + " (2-sample)." : "/group (2-sample).");
         return out;
     }
 
@@ -1088,6 +1372,15 @@ private:
     struct Setup {
         double sigma, delta, alpha, power;
         bool two_sided, lower;
+        double given;  // sample size entered by the user, or NaN
+        double first;  // share of the first of two samples
+
+        // Sizes of two samples: n is the smaller one while searching, the first one when it is given.
+        [[nodiscard]] std::pair<double, double> sizes(double n) const {
+            if (!std::isnan(given)) return {n, std::max(2.0, std::round(n * ((1.0 - first) / first)))};
+            const double other = std::ceil(n * (std::max(first, 1.0 - first) / std::min(first, 1.0 - first)) - 1e-9);
+            return first <= 0.5 ? std::pair{n, other} : std::pair{other, n};
+        }
     };
 
     // Smallest n >= 2 meeting a monotone condition; NaN above 1e12.
@@ -1167,7 +1460,9 @@ private:
         using Fn = std::function<double(double, double)>;
         auto bad = [](const std::string& msg) { return st::core::make_error(st::core::ErrorCode::InvalidArgument, msg); };
         const std::string goal = to_lower_ascii(req.option_str("goal", "power"));
-        if (goal != "power" && goal != "absolute error" && goal != "relative error") return bad("Unknown goal: " + goal);
+        const bool user = goal == "user input n";
+        if (goal != "power" && goal != "absolute error" && goal != "relative error" && !user) return bad("Unknown goal: " + goal);
+        const bool two_samples = parameter == "sigma ratio" || parameter == "two proportions" || parameter == "two rates";
         const double tail = in.two_sided ? 0.5 * in.alpha : in.alpha;
         const double z = -st::math::normal_quantile(tail);
         const double null = req.option_double("null_value", kNaN);
@@ -1216,9 +1511,20 @@ private:
             label = "Ratio of two normal sigmas";
             unit = "observations per sample";
             lowest = 0.0;
-            power = [=](double n, double d) { return phi(std::abs(std::log1p(d / centre)) * std::sqrt(n - 1.0) - z); };
-            above = [=](double n) { return centre * (std::sqrt(st::math::f_quantile(1.0 - tail, n - 1.0, n - 1.0)) - 1.0); };
-            below = [=](double n) { return centre * (1.0 - 1.0 / std::sqrt(st::math::f_quantile(1.0 - tail, n - 1.0, n - 1.0))); };
+            power = [=](double n, double d) {
+                const auto [n1, n2] = in.sizes(n);
+                // The documentation solves for the second sample above and for the first one below the null hypothesis.
+                const double size = d > 0.0 ? 2.0 * (n2 - 1.0) * (n1 / (n1 + n2)) : 2.0 * (n1 - 1.0) * (n2 / (n1 + n2));
+                return phi(std::abs(std::log1p(d / centre)) * std::sqrt(size) - z);
+            };
+            above = [=](double n) {
+                const auto [n1, n2] = in.sizes(n);
+                return centre * (std::sqrt(st::math::f_quantile(1.0 - tail, n2 - 1.0, n1 - 1.0)) - 1.0);
+            };
+            below = [=](double n) {
+                const auto [n1, n2] = in.sizes(n);
+                return centre * (1.0 - 1.0 / std::sqrt(st::math::f_quantile(1.0 - tail, n1 - 1.0, n2 - 1.0)));
+            };
         } else if (parameter == "two proportions" || parameter == "two rates") {
             const bool prop = parameter == "two proportions";
             if (!(null > 0.0) || !std::isfinite(null) || (prop && null >= 1.0)) {
@@ -1233,9 +1539,13 @@ private:
                 const double a = std::abs(d);
                 const double s = prop ? 2.0 * (std::asin(std::sqrt(null + 0.5 * a)) - std::asin(std::sqrt(null - 0.5 * a)))
                                       : a / std::pow((null + a) * (null - a), 0.25);
-                return phi(s * std::sqrt(0.5 * n) - z);
+                const auto [n1, n2] = in.sizes(n);
+                return phi(s * std::sqrt(n1 * (n2 / (n1 + n2))) - z);
             };
-            below = above = [=](double n) { return z * std::sqrt((prop ? null * (1.0 - null) : null) * 2.0 / n); };
+            below = above = [=](double n) {
+                const auto [n1, n2] = in.sizes(n);
+                return z * std::sqrt((prop ? null * (1.0 - null) : null) * (1.0 / n1 + 1.0 / n2));
+            };
         } else if (parameter == "several means") {
             const auto k_r = bounded_int(req, "samples", 3, 3, 200);
             if (!k_r) return k_r.error();
@@ -1297,7 +1607,7 @@ private:
         }
 
         // Directions that count: both for a two-sided test, as far as the parameter allows them.
-        const bool by_power = goal == "power" && !capability;
+        const bool by_power = (goal == "power" || user) && !capability;
         const bool symmetric = parameter == "several means";
         bool down = in.two_sided || in.lower, up = in.two_sided || !in.lower;
         if (symmetric) down = false, up = true;
@@ -1305,7 +1615,8 @@ private:
         CountTest count{parameter == "proportion", exact ? null : 0.5, tail};
         if (by_power) {
             const bool can_down = centre - delta > lowest, can_up = centre + delta < highest;
-            if ((down && !can_down && (!up || !can_up)) || (up && !can_up && (!down || !can_down))) {
+            const bool reachable = (down && can_down) || (up && can_up);
+            if (!reachable && !user) {
                 return bad("The difference to detect is too large: the alternative lies outside the range of the parameter.");
             }
             const bool use_down = down && can_down, use_up = up && can_up;
@@ -1321,7 +1632,10 @@ private:
                 }
                 return w;
             };
-            if (exact) {
+            if (user) {
+                n = in.given;
+                if (exact) count.set_n(n);
+            } else if (exact) {
                 constexpr double kMaxScan = 100000.0;
                 // Normal approximation: refuses hopeless requests at once and skips the first half of long scans.
                 const double var = count.binomial ? null * (1.0 - null) : null;
@@ -1339,7 +1653,7 @@ private:
             } else {
                 n = smallest([&](double m) { return worst(m) >= target; });
             }
-            if (!std::isnan(n)) reached = worst(n);
+            if (!std::isnan(n) && reachable) reached = worst(n);
         } else {
             const double rel = req.option_double("relative_error", 10.0);
             if (goal == "relative error" || capability) {
@@ -1351,7 +1665,7 @@ private:
             }
             if (capability) down = true, up = false;
             auto worst = [&](double m) { return std::max(down ? below(m) : 0.0, up ? above(m) : 0.0); };
-            n = smallest([&](double m) {
+            n = user ? in.given : smallest([&](double m) {
                 job.throw_if_cancelled();
                 return worst(m) <= target;
             });
@@ -1363,14 +1677,39 @@ private:
         out.procedure_id = "STATLETSAMSIZE";
         out.title = "Sample Size Determination: " + label;
         out.scalars["n"] = n;
-        out.scalars[by_power ? "achieved_power" : "achieved_error"] = reached;
+        if (!std::isnan(reached)) out.scalars[by_power ? "achieved_power" : "achieved_error"] = reached;
+        const auto [n1, n2] = two_samples ? in.sizes(n) : std::pair{n, n};
+        const bool unequal = n1 != n2;
         TableOutput tbl;
         tbl.key = "table";
-        tbl.title = "Required Sample Size";
+        tbl.title = user ? "Results for the Given Sample Size" : "Required Sample Size";
         tbl.headers = {"Item", "Value"};
-        tbl.rows = {{"Parameter", label}, {"Required n (" + unit + ")", static_cast<std::int64_t>(n)},
-                    {by_power ? "Target power" : (capability ? "Largest relative error" : "Largest error"), target},
-                    {by_power ? "Achieved power" : "Achieved error", reached}, {"Alpha", in.alpha}};
+        const std::string item = user ? "Given n" : "Required n";
+        if (unequal) {
+            tbl.rows = {{"Parameter", label}, {item + " (first sample)", static_cast<std::int64_t>(n1)},
+                        {std::string(user ? "Size" : "Required n") + " (second sample)", static_cast<std::int64_t>(n2)}};
+        } else {
+            tbl.rows = {{"Parameter", label}, {item + " (" + unit + ")", static_cast<std::int64_t>(n)}};
+        }
+        if (two_samples) {
+            out.scalars["n_first"] = n1;
+            out.scalars["n_second"] = n2;
+        }
+        if (!user) tbl.rows.push_back({by_power ? "Target power" : (capability ? "Largest relative error" : "Largest error"), target});
+        tbl.rows.push_back({by_power ? (user ? "Power at the alternative" : "Achieved power") : "Achieved error", std::isnan(reached) ? CellValue{} : CellValue{reached}});
+        tbl.rows.push_back({"Alpha", in.alpha});
+        // Confidence limits when the estimate equals the null hypothesis
+        std::vector<ReferenceLine> limits;
+        if (!capability && !(parameter == "correlation" && n < 4.0)) {
+            const auto add_limit = [&](bool on, double value, const char* name, const char* key) {
+                if (!on || !std::isfinite(value)) return;
+                limits.push_back({false, value, name, "#C026D3", "dash"});
+                tbl.rows.push_back({std::string(name) + " around the null value", value});
+                out.scalars[key] = value;
+            };
+            add_limit(down, centre - below(n), "Lower limit", "lower_limit");
+            add_limit(up, centre + above(n), "Upper limit", "upper_limit");
+        }
         if (!note.empty()) tbl.footnotes.push_back(note);
         out.tables.push_back(std::move(tbl));
 
@@ -1381,7 +1720,8 @@ private:
         s.kind = PlotKind::Line;
         s.show_line = true;
         if (by_power) {
-            p.title = "Power Curve (n = " + fmt_num(n, 10) + ")";
+            s.show_markers = false;
+            p.title = "Power Curve (n = " + (unequal ? fmt_num(n1, 10) + " and " + fmt_num(n2, 10) : fmt_num(n, 10)) + ")";
             p.x_label = "True " + label;
             p.y_label = "Power";
             s.name = "Power";
@@ -1404,10 +1744,14 @@ private:
                 s.x.push_back(centre + d);
                 s.y.push_back(std::clamp(v, 0.0, 1.0));
             }
-            p.ref_lines.push_back({true, target, "Target Power", "#DC2626", "dash"});
+            if (!user) p.ref_lines.push_back({true, target, "Target Power", "#DC2626", "dash"});
+            if (const double alt = centre + (up ? delta : -delta); alt > lowest && alt < highest) {
+                p.ref_lines.push_back({false, alt, "Alternative", "#DC2626", "solid"});
+            }
+            p.ref_lines.insert(p.ref_lines.end(), limits.begin(), limits.end());
         } else {
             p.title = label + ": error against sample size";
-            p.x_label = "Sample Size (n)";
+            p.x_label = unequal ? "Size of the Smaller Sample" : "Sample Size (n)";
             p.y_label = capability ? "Relative Error" : "Error";
             s.name = "Error";
             double last = 0.0;
@@ -1420,12 +1764,13 @@ private:
                 s.x.push_back(m);
                 s.y.push_back(std::max(down ? below(m) : 0.0, up ? above(m) : 0.0));
             }
-            p.ref_lines.push_back({true, target, "Target", "#DC2626", "dash"});
+            if (!user) p.ref_lines.push_back({true, target, "Target", "#DC2626", "dash"});
         }
         p.series.push_back(std::move(s));
         out.plots.push_back(std::move(p));
-        out.analysis_summary = label + ": n = " + fmt_num(n, 10) + " " + unit + " needed (" +
-                               (by_power ? "power " : "error ") + fmt_num(reached, 4) + ").";
+        const std::string sizes = unequal ? "n1 = " + fmt_num(n1, 10) + " and n2 = " + fmt_num(n2, 10) : "n = " + fmt_num(n, 10) + " " + unit;
+        out.analysis_summary = label + ": " + sizes + (user ? "" : " needed") +
+                               (std::isnan(reached) ? "." : std::string(" (") + (by_power ? "power " : "error ") + fmt_num(reached, 4) + ").");
         return out;
     }
 };
@@ -1609,12 +1954,15 @@ public:
             {"y_power", "Y Power", OptionKind::Double, 1.0, -5.0, 5.0, true, {}, "0 = logarithm"},
             {"z_power", "Z Power", OptionKind::Double, 1.0, -5.0, 5.0, true, {}, "0 = logarithm"},
             {"lowess", "Add LOWESS Smooth", OptionKind::Bool, false, 0, 0, false, {}, "Locally weighted linear regression, shown next to the fitted surface"},
-            {"window", "LOWESS Window (%)", OptionKind::Double, 50.0, 5.0, 100.0, true, {}, "Nearest neighbours used at each position, in percent of the data"}
+            {"window", "LOWESS Window (%)", OptionKind::Double, 50.0, 5.0, 100.0, true, {}, "Nearest neighbours used at each position, in percent of the data"},
+            {"optimize", "Optimize Powers", OptionKind::Enum, "none", 0, 0, false, {"none", "predictors", "response", "all"},
+             "Search powers between -5 and 5 (positive data only): predictors X and Y by least squares, response Z by the Box-Cox method; replaces the powers above"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"coeffs", "Surface Model Coefficients", OutputKind::Table, true, {}},
+            {"powers", "Optimal Powers", OutputKind::Table, false, {}},
             {"plot", "Fitted Surface", OutputKind::Plot, true, {}},
             {"lowess", "LOWESS Smooth", OutputKind::Plot, false, {}}
         };
@@ -1632,8 +1980,23 @@ public:
             return st::core::make_error(st::core::ErrorCode::InsufficientData,
                                         "This model needs at least " + std::to_string(terms + 1) + " complete rows.");
         }
-        const double q1 = req.option_double("x_power", 1.0), q2 = req.option_double("y_power", 1.0), pz = req.option_double("z_power", 1.0);
-        auto power = [](double v, double q) { return q == 1.0 ? v : (q == 0.0 ? std::log(v) : std::pow(v, q)); };
+        std::array<double, 3> powers = {req.option_double("x_power", 1.0), req.option_double("y_power", 1.0), req.option_double("z_power", 1.0)};
+        const std::string optimize = to_lower_ascii(req.option_str("optimize", "none"));
+        std::vector<std::string> power_warnings;
+        std::optional<TableOutput> power_table;
+        if (optimize != "none") {
+            const auto found = optimal_powers(*mn, terms, powers, optimize, power_warnings, job);
+            if (!found) return found.error();
+            powers = *found;
+            power_table.emplace();
+            power_table->key = "powers";
+            power_table->title = "Optimal Powers";
+            power_table->headers = {"Variable", "Role", "Power"};
+            for (std::size_t k = 0; k < 3; ++k) power_table->rows.push_back({mn->names[k], std::string(k == 2 ? "response" : "predictor"), powers[k]});
+            power_table->footnotes.push_back("Power 0 is the logarithm. The powers minimize the mean squared error of the Box-Cox transformed response.");
+        }
+        const auto [q1, q2, pz] = powers;
+        const auto power = [](double v, double q) { return q == 1.0 ? v : (q == 0.0 ? std::log(v) : std::pow(v, q)); };
         auto design = [&](double xv, double yv) {
             const double a = power(xv, q1), b = power(yv, q2);
             Eigen::RowVectorXd row(terms);
@@ -1708,6 +2071,12 @@ public:
         std::optional<PlotSpec> smooth_plot;
         ProcedureOutput out;
         out.procedure_id = "STATLETSURFACE";
+        out.warnings = std::move(power_warnings);
+        if (power_table) {
+            out.scalars["x_power"] = q1;
+            out.scalars["y_power"] = q2;
+            out.scalars["z_power"] = pz;
+        }
         note_dropped(out, mn->dropped_rows);
         if (req.option_bool("lowess", false)) {
             const double window = req.option_double("window", 50.0);
@@ -1737,6 +2106,7 @@ public:
         out.scalars["adj_r_squared"] = ols->adj_r_squared;
         out.scalars["rmse"] = ols->rmse;
         out.tables.push_back(std::move(tbl));
+        if (power_table) out.tables.push_back(std::move(*power_table));
         out.plots.push_back(std::move(p));
         if (smooth_plot) out.plots.push_back(std::move(*smooth_plot));
         out.analysis_summary = "Surface fit (" + model + " model) for " + mn->names[2] + " (R^2 = " + fmt_num(ols->r_squared, 4) + ").";
@@ -1744,6 +2114,119 @@ public:
     }
 
 private:
+    // Powers of X, Y (least squares) and Z (Box-Cox) within [-5, 5]. All of them minimize the residual sum of squares of
+    // the response (z^p - 1) / (p g^(p-1)), g = geometric mean, which makes different powers p comparable.
+    static st::core::Result<std::array<double, 3>> optimal_powers(const MultiNum& data, int terms, std::array<double, 3> start, const std::string& which,
+                                                                  std::vector<std::string>& warnings, st::core::JobContext& job) {
+        constexpr double kLimit = 5.0;
+        const auto n = static_cast<Eigen::Index>(data.cols[0].size());
+        std::array<bool, 3> vary = {which != "response", which != "response", which != "predictors"};
+        std::array<Eigen::ArrayXd, 3> logs;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Eigen::Map<const Eigen::ArrayXd> v(data.cols[k].data(), n);
+            if ((v > 0.0).all()) {
+                logs[k] = v.log();
+                logs[k] -= logs[k].mean();  // in units of the geometric mean: the same model, without overflow
+            } else if (vary[k]) {
+                vary[k] = false;
+                warnings.push_back("The power of " + data.names[k] + " was not optimized: this needs positive data.");
+            }
+        }
+        if (!vary[0] && !vary[1] && !vary[2]) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "The powers cannot be optimized: this needs positive data.");
+        }
+        const auto transformed = [&](std::size_t k, double q) -> Eigen::ArrayXd {
+            if (logs[k].size() == 0) return Eigen::Map<const Eigen::ArrayXd>(data.cols[k].data(), n).unaryExpr([q](double v) { return q == 1.0 ? v : (q == 0.0 ? std::log(v) : std::pow(v, q)); });
+            if (std::abs(q) < 1e-12) return logs[k];
+            return logs[k].unaryExpr([q](double l) { return std::expm1(q * l) / q; });
+        };
+        const auto [z_low, z_high] = std::minmax_element(data.cols[2].begin(), data.cols[2].end());
+        if (*z_low == *z_high) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, "The powers cannot be optimized: the response is constant.");
+        }
+        int calls = 0;
+        const auto sse = [&](const std::array<double, 3>& q) {
+            if (++calls % 16 == 0) job.throw_if_cancelled();
+            const Eigen::ArrayXd a = transformed(0, q[0]), b = transformed(1, q[1]);
+            Eigen::MatrixXd X(n, terms);
+            X.col(0).setOnes();
+            X.col(1) = a;
+            X.col(2) = b;
+            if (terms == 4) X.col(3) = a * b;
+            if (terms == 6) {
+                X.col(3) = a * a;
+                X.col(4) = b * b;
+                X.col(5) = a * b;
+            }
+            const Eigen::VectorXd y = transformed(2, q[2]);
+            if (!X.allFinite() || !y.allFinite()) return std::numeric_limits<double>::infinity();
+            for (int j = 0; j < terms; ++j) {
+                if (const double len = X.col(j).norm(); len > 0.0) X.col(j) /= len;
+            }
+            Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(X);
+            qr.setThreshold(1e-10);
+            if (qr.rank() < terms) return std::numeric_limits<double>::infinity();
+            const Eigen::VectorXd rotated = qr.householderQ().adjoint() * y;
+            return rotated.tail(n - terms).squaredNorm();
+        };
+
+        // Whole powers first, then a pattern search from the three best of them.
+        std::vector<std::pair<double, std::array<double, 3>>> grid;
+        const auto values = [&](std::size_t k) {
+            if (!vary[k]) return std::vector<double>{start[k]};
+            std::vector<double> v;
+            for (double q = -kLimit; q <= kLimit; q += 1.0) v.push_back(q);
+            return v;
+        };
+        for (const double a : values(0)) for (const double b : values(1)) for (const double c : values(2)) {
+            const std::array<double, 3> q = {a, b, c};
+            if (const double s = sse(q); std::isfinite(s)) grid.emplace_back(s, q);
+        }
+        if (grid.empty()) {
+            return st::core::make_error(st::core::ErrorCode::SingularMatrix,
+                                        "The powers cannot be optimized: the model terms are linearly dependent (X or Y constant, collinear, or too few distinct values).");
+        }
+        std::sort(grid.begin(), grid.end());
+        auto best = grid.front();
+        for (std::size_t g = 0; g < std::min<std::size_t>(3, grid.size()); ++g) {
+            auto at = grid[g];
+            const auto attempt = [&](std::array<double, 3> q) {
+                for (auto& v : q) v = std::clamp(v, -kLimit, kLimit);
+                const double s = sse(q);
+                if (!(s < at.first)) return false;
+                at = {s, q};
+                return true;
+            };
+            for (double step = 0.5; step > 1e-7; step *= 0.5) {
+                for (int round = 0; round < 60; ++round) {
+                    const auto before = at.second;
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        if (!vary[k]) continue;
+                        auto q = at.second;
+                        q[k] += step;
+                        if (attempt(q)) continue;
+                        q = at.second;
+                        q[k] -= step;
+                        attempt(q);
+                    }
+                    if (at.second == before) break;
+                    // Along the direction of the last improvement: valleys need not follow the axes.
+                    std::array<double, 3> further = at.second;
+                    for (std::size_t k = 0; k < 3; ++k) if (vary[k]) further[k] += at.second[k] - before[k];
+                    attempt(further);
+                }
+            }
+            if (at.first < best.first) best = at;
+        }
+        for (std::size_t k = 0; k < 3; ++k) {
+            if (vary[k] && std::abs(best.second[k]) > kLimit - 1e-6) {
+                warnings.push_back("The optimal power of " + data.names[k] + " lies at the end of the searched range (-5 to 5).");
+            }
+            if (std::abs(best.second[k]) < 1e-9) best.second[k] = 0.0;
+        }
+        return best.second;
+    }
+
     // Local linear fit at (x0, y0) with tricube weights over the q nearest points; distances in standard deviations.
     static double lowess_at(const std::vector<double>& x, const std::vector<double>& y, const std::vector<double>& z,
                             double scale_x, double scale_y, double x0, double y0, std::size_t q) {
@@ -1992,131 +2475,6 @@ public:
         out.analysis_summary = "Trivariate Gaussian KDE computed at " + std::to_string(n) + " points (peak=" + fmt_num(dmax, 4) + ").";
         return out;
     }
-};
-
-// ============================================================================
-// 16. STATLETUSMAP, 21. STATLETVISUALIZEUS, 22. STATLETVISUALIZEUS2
-// ============================================================================
-class StatletGeoMapProc final : public IProcedure {
-public:
-    StatletGeoMapProc(std::string id, std::string title, std::string summary, bool locations = false)
-        : id_(std::move(id)), title_(std::move(title)), summary_(std::move(summary)), locations_(locations) {}
-    ProcedureMetadata metadata() const override {
-        return make_meta(id_, title_, "Statlets/Mapping/" + title_, "Statlets", summary_, {"statlet", "map", "us", "geo"});
-    }
-    std::vector<InputFieldSpec> inputs() const override {
-        std::vector<InputFieldSpec> f = {
-            {"Region", "State / Region", InputKind::AnyColumn, true,
-             locations_ ? "Location name; US states are placed automatically" : "US state code or name", {}},
-            {"Value", "Value", InputKind::NumericColumn, true, "Mapped value", {}}
-        };
-        if (locations_) {
-            f.push_back({"Longitude", "Longitude", InputKind::NumericColumn, false, "Degrees, west negative; needed for cities", {}});
-            f.push_back({"Latitude", "Latitude", InputKind::NumericColumn, false, "Degrees; needed for cities", {}});
-        }
-        return f;
-    }
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"table", "Mapped Summary", OutputKind::Table, true, {}},
-            {"plot", title_, OutputKind::Plot, true, {}}
-        };
-    }
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
-                                          const ProcedureRequest& req,
-                                          st::core::JobContext&) const override {
-        const auto* rc = db.resolve_column(pick_input(req, {"Region", "State", "Location"}));
-        const auto* vc = db.resolve_column(pick_input(req, {"Value", "Data"}));
-        if (!rc || !vc) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Missing Region or Value column.");
-        const std::size_t n = std::min(rc->size(), vc->size());
-        const auto lon_r = resolve_optional(db, req, {"Longitude"});
-        if (!lon_r) return lon_r.error();
-        const auto lat_r = resolve_optional(db, req, {"Latitude"});
-        if (!lat_r) return lat_r.error();
-        if ((*lon_r == nullptr) != (*lat_r == nullptr)) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Give both Longitude and Latitude, or neither.");
-        }
-        const bool coords = locations_ && *lon_r;
-        std::size_t missing = 0, unknown = 0;
-        std::string unknown_names, duplicates;
-        std::set<std::string> seen, unknown_seen, repeated;
-
-        TableOutput tbl;
-        tbl.key = "table";
-        tbl.title = "Mapped Values";
-        tbl.headers = {"Region", "Lon", "Lat", "Value"};
-        PlotSpec p;
-        p.key = "plot";
-        p.title = title_;
-        p.kind = PlotKind::GeoMap;
-        PlotSeries s;
-        s.name = vc->name;
-        s.kind = PlotKind::GeoMap;
-        std::vector<double> vals;
-        for (std::size_t r = 0; r < n; ++r) {
-            if (req.is_row_excluded(r)) continue;
-            const double v = vc->as_double(r);
-            if (rc->is_missing(r) || !st::core::is_finite_data(v)) {
-                ++missing;
-                continue;
-            }
-            const std::string key = rc->as_string(r);
-            std::string label = key, code = key;
-            double lon = kNaN, lat = kNaN;
-            if (coords) {
-                lon = (*lon_r)->as_double(r);
-                lat = (*lat_r)->as_double(r);
-                if (!(std::abs(lon) <= 180.0 && std::abs(lat) <= 90.0)) {
-                    ++missing;
-                    continue;
-                }
-            } else {
-                const auto* st_info = find_us_state(key);
-                if (!st_info) {
-                    ++unknown;
-                    if (unknown_seen.insert(key).second && unknown_seen.size() <= 5) unknown_names += (unknown_names.empty() ? "" : ", ") + key;
-                    continue;
-                }
-                label = st_info->name;
-                code = st_info->abbr;
-                lon = st_info->lon;
-                lat = st_info->lat;
-                if (!seen.insert(code).second && repeated.insert(code).second) duplicates += (duplicates.empty() ? "" : ", ") + code;
-            }
-            vals.push_back(v);
-            tbl.rows.push_back({label, lon, lat, v});
-            s.x.push_back(lon);
-            s.y.push_back(lat);
-            s.z.push_back(v);
-            s.labels.push_back(code);
-        }
-        if (vals.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No recognized US states found; other places need Longitude and Latitude (STATLETVISUALIZEUS2).");
-        const auto sv = st::math::compute_summary_stats(vals);
-        const double span = sv.range > 0.0 ? sv.range : 1.0;
-        for (double v : s.z) s.size.push_back(8.0 + 20.0 * (v - sv.minimum) / span);
-        p.series.push_back(std::move(s));
-
-        ProcedureOutput out;
-        out.procedure_id = id_;
-        note_dropped(out, missing);
-        if (unknown > 0) {
-            out.warnings.push_back(std::to_string(unknown) + " row(s) not recognized as US states and not mapped: " + unknown_names +
-                                   (unknown_seen.size() > 5 ? " and others." : "."));
-        }
-        if (!duplicates.empty()) out.warnings.push_back("States listed more than once are drawn on top of each other: " + duplicates + ".");
-        out.title = title_;
-        out.scalars["matched"] = static_cast<double>(vals.size());
-        out.scalars["mean"] = sv.mean;
-        out.tables.push_back(std::move(tbl));
-        out.plots.push_back(std::move(p));
-        out.analysis_summary = title_ + " matched " + std::to_string(vals.size()) + " locations (mean=" + fmt_num(sv.mean, 4) + ").";
-        return out;
-    }
-private:
-    std::string id_;
-    std::string title_;
-    std::string summary_;
-    bool locations_;  // accepts coordinates
 };
 
 // ============================================================================
@@ -2683,16 +3041,10 @@ void register_statlets_tools_procedures(st::engine::ProcedureRegistry& registry)
     registry.register_procedure(std::make_shared<StatletSurfaceProc>());
     registry.register_procedure(std::make_shared<StatletTransformProc>());
     registry.register_procedure(std::make_shared<StatletTrivariateProc>());
-    registry.register_procedure(std::make_shared<StatletGeoMapProc>(
-        "STATLETUSMAP", "Demographic Map Brushing", "Bubble map of a value by US state."));
     registry.register_procedure(std::make_shared<StatletVisualize1dProc>());
     registry.register_procedure(std::make_shared<StatletVisualize2dProc>());
     registry.register_procedure(std::make_shared<StatletVisualize3dProc>());
     registry.register_procedure(std::make_shared<StatletVisualizeMvProc>());
-    registry.register_procedure(std::make_shared<StatletGeoMapProc>(
-        "STATLETVISUALIZEUS", "Demographic Map Visualizer (Regions)", "Bubble map of a value by US state."));
-    registry.register_procedure(std::make_shared<StatletGeoMapProc>(
-        "STATLETVISUALIZEUS2", "Demographic Map Visualizer (Locations)", "Bubble map of a value at US states or at given coordinates.", true));
     registry.register_procedure(std::make_shared<StatletWindRoseProc>());
     registry.register_procedure(std::make_shared<DataTableProc>());
     registry.register_procedure(std::make_shared<BigDataProc>());

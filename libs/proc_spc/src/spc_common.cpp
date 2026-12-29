@@ -925,7 +925,7 @@ st::engine::PlotSpec make_control_chart_plot(
         if (v.empty()) return false;
         const double ref = v[0];
         for (double val : v) {
-            if (std::abs(val - ref) > 1e-9 * (1.0 + std::abs(ref))) return false;
+            if (!(std::abs(val - ref) <= 1e-9 * (1.0 + std::abs(ref)))) return false;  // NaN: the limit exists in places only
         }
         return true;
     };

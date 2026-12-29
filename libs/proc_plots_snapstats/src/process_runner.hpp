@@ -43,7 +43,7 @@ struct ProcessResult {
 // New empty folder below the system temporary folder, removed with its contents by the destructor.
 class TempFolder {
 public:
-    TempFolder();
+    explicit TempFolder(std::filesystem::path base = {});  // empty: the usual place for temporary files
     ~TempFolder();
     TempFolder(const TempFolder&) = delete;
     TempFolder& operator=(const TempFolder&) = delete;

@@ -3,6 +3,12 @@ st_add_library(proc_forecast_life
         src/forecast_life_arima.cpp
         src/forecast_life_ts.cpp
         src/forecast_life_life.cpp
+        src/forecast_life_lifereg.cpp
+        src/forecast_life_kriging.cpp
+        src/forecast_life_x13_model.cpp
+        src/forecast_life_x13_x11.cpp
+        src/forecast_life_x13_seats.cpp
+        src/forecast_life_x13.cpp
         src/forecast_life_rel.cpp
         src/forecast_life_sim.cpp
         src/forecast_life_register.cpp

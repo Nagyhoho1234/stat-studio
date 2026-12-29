@@ -1081,45 +1081,6 @@ std::string dist_kind_label(st::math::DistKind kind) {
     }
 }
 
-const StateCentroid* find_us_state(std::string_view key) {
-    static constexpr std::array<StateCentroid, 51> kStates = {{
-        {"AL", "Alabama", -86.79, 32.81}, {"AK", "Alaska", -152.40, 61.37},
-        {"AZ", "Arizona", -111.43, 33.73}, {"AR", "Arkansas", -92.37, 34.97},
-        {"CA", "California", -119.68, 36.12}, {"CO", "Colorado", -105.31, 39.06},
-        {"CT", "Connecticut", -72.76, 41.60}, {"DE", "Delaware", -75.51, 39.32},
-        {"DC", "District of Columbia", -77.01, 38.90}, {"FL", "Florida", -81.69, 27.77},
-        {"GA", "Georgia", -83.64, 33.04}, {"HI", "Hawaii", -157.50, 21.09},
-        {"ID", "Idaho", -114.48, 44.24}, {"IL", "Illinois", -88.99, 40.35},
-        {"IN", "Indiana", -86.26, 39.85}, {"IA", "Iowa", -93.21, 42.01},
-        {"KS", "Kansas", -96.73, 38.53}, {"KY", "Kentucky", -84.67, 37.67},
-        {"LA", "Louisiana", -91.87, 31.17}, {"ME", "Maine", -69.38, 44.69},
-        {"MD", "Maryland", -76.80, 39.06}, {"MA", "Massachusetts", -71.53, 42.23},
-        {"MI", "Michigan", -84.54, 43.33}, {"MN", "Minnesota", -93.90, 45.69},
-        {"MS", "Mississippi", -89.68, 32.74}, {"MO", "Missouri", -92.29, 38.46},
-        {"MT", "Montana", -110.45, 46.92}, {"NE", "Nebraska", -98.27, 41.13},
-        {"NV", "Nevada", -117.06, 38.31}, {"NH", "New Hampshire", -71.56, 43.45},
-        {"NJ", "New Jersey", -74.52, 40.30}, {"NM", "New Mexico", -106.25, 34.84},
-        {"NY", "New York", -74.95, 42.17}, {"NC", "North Carolina", -79.81, 35.63},
-        {"ND", "North Dakota", -99.78, 47.53}, {"OH", "Ohio", -82.76, 40.39},
-        {"OK", "Oklahoma", -96.93, 35.57}, {"OR", "Oregon", -122.07, 44.57},
-        {"PA", "Pennsylvania", -77.21, 40.59}, {"RI", "Rhode Island", -71.51, 41.68},
-        {"SC", "South Carolina", -80.95, 33.86}, {"SD", "South Dakota", -99.44, 44.30},
-        {"TN", "Tennessee", -86.69, 35.75}, {"TX", "Texas", -97.56, 31.05},
-        {"UT", "Utah", -111.86, 40.15}, {"VT", "Vermont", -72.71, 44.05},
-        {"VA", "Virginia", -78.17, 37.77}, {"WA", "Washington", -121.49, 47.40},
-        {"WV", "West Virginia", -80.95, 38.49}, {"WI", "Wisconsin", -89.62, 44.27},
-        {"WY", "Wyoming", -107.30, 42.76}
-    }};
-    const auto first = key.find_first_not_of(" \t\r\n");
-    if (first == std::string_view::npos) return nullptr;
-    key = key.substr(first, key.find_last_not_of(" \t\r\n") - first + 1);
-    const std::string up = to_upper_ascii(key);
-    for (const auto& s : kStates) {
-        if (up == s.abbr || up == to_upper_ascii(s.name)) return &s;
-    }
-    return nullptr;
-}
-
 std::string csv_escape(std::string_view field) {
     bool needs_quote = false;
     for (char ch : field) {

@@ -79,7 +79,7 @@ inline st::engine::CellValue cell_int(int64_t v) {
 }
 
 inline st::engine::CellValue cell_str(std::string s) {
-    return std::move(s);
+    return s;
 }
 
 inline st::engine::CellValue cell_blank() {

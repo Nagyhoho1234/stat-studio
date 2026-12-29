@@ -2,9 +2,14 @@ st_add_library(proc_compare
     SOURCES
         src/compare_samples.cpp
         src/compare_anova.cpp
+        src/compare_linear_model.cpp
+        src/compare_glm_tools.cpp
+        src/compare_response_plots.cpp
+        src/compare_glm.cpp
         src/compare_hyptest.cpp
         src/compare_equiv.cpp
         src/compare_misc.cpp
+        src/compare_tolerance.cpp
         src/compare_register.cpp
     HEADERS
         include/st/proc/compare.hpp

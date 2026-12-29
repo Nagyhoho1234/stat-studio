@@ -276,15 +276,6 @@ struct OneWayAnova {
 [[nodiscard]] st::core::Result<st::math::DistKind> parse_dist_kind(const std::string& name);
 [[nodiscard]] std::string dist_kind_label(st::math::DistKind kind);
 
-// US state centroid lookup (2-letter code or full name -> (name, abbr, lon, lat)).
-struct StateCentroid {
-    const char* abbr;
-    const char* name;
-    double lon;
-    double lat;
-};
-[[nodiscard]] const StateCentroid* find_us_state(std::string_view key);
-
 // CSV text (header + rows). Numbers are written in shortest round-trip form, missing cells are empty.
 [[nodiscard]] std::string csv_escape(std::string_view field);
 [[nodiscard]] std::string columns_to_csv(const std::vector<const st::model::Column*>& cols,

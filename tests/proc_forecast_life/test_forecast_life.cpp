@@ -162,7 +162,7 @@ TEST_CASE("TSFORECAST AR(1) and X13ARIMASEATS", "[proc_forecast_life][TSFORECAST
     db.active_sheet().add_column(Column::make_numeric("SEAS", seas));
     ProcedureRequest xreq;
     xreq.inputs = {{"Data", "SEAS"}};
-    xreq.options = {{"SeasonLength", 12}, {"Multiplicative", true}};
+    xreq.options = {{"SeasonLength", 12}, {"Multiplicative", true}, {"Method", "X11Filters"}};
     const auto xout = run_ok(reg, db, "X13ARIMASEATS", xreq);
     REQUIRE(xout.scalars.at("sa_std") < xout.scalars.at("orig_std"));
 }

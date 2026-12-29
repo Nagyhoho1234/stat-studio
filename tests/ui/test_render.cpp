@@ -9,10 +9,17 @@
 #include "st/proc/plots_snapstats.hpp"
 #include "st/ui/plot_canvas_widget.hpp"
 
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QLabel>
+#include <QPixmap>
 #include <QRect>
+#include <QSignalSpy>
+#include <QSlider>
+#include <QSpinBox>
 #include <QTest>
+#include <QToolButton>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -90,6 +97,14 @@ const std::string kBlue = "#0000FF";
 class RenderTests : public QObject {
     Q_OBJECT
 private slots:
+    void initTestCase() {
+        QFont f = QApplication::font();
+        f.setStyleStrategy(QFont::NoSubpixelAntialias);  // the tests look for colours, and such text has coloured fringes
+        QApplication::setFont(f);
+    }
+    void shapesKeepAspectAndHoles();
+    void shapeLabelsStayInside();
+    void sunflowerPlotIsDrawn();
     void stackedBars();
     void histogramShowsSpecLimits();
     void extremeRangesFinish();
@@ -112,6 +127,18 @@ private slots:
     void realProcedures();
     void scaledExport();
     void wheelNeedsCtrlOrFocus();
+    void confidenceBandIsFilled();
+    void heatmapCellOptions();
+    void diagramHasNoAxes();
+    void sliderShowsTheFrames();
+    void playbackRunsAndStops();
+    void clickSelectsRegions();
+    void selectedPointFollowsTheFrames();
+    void labelsCanBeMoved();
+    void keyboardControlsTheMap();
+    void controlsLeaveTheWheelToThePage();
+    void hostileNamesStayText();
+    void surfaceRegionIsShaded();
 };
 
 void RenderTests::stackedBars() {
@@ -545,6 +572,76 @@ void RenderTests::realProcedures() {
     QVERIFY(drawn > 20);
 }
 
+void RenderTests::shapesKeepAspectAndHoles() {
+    PlotSpec spec;
+    st::engine::PlotShape s;
+    s.fill = kBlue;
+    s.line_color = "";
+    s.rings = {{0, 0, 30, 0, 30, 10, 0, 10}, {10, 2, 20, 2, 20, 8, 10, 8}};
+    spec.shapes = {s};
+    spec.show_axes = false;
+    spec.aspect = 1.0;
+    for (const double scale : {1.0, 2.0}) {
+        const QImage img = render(spec, 800, 600, scale);
+        const QRect box = boxOf(img, 'b');
+        NEAR(box.width(), 3 * box.height(), 6);
+        QVERIFY(box.left() > 0 && box.right() < img.width() - 1);
+        QCOMPARE(hueOf(img.pixel(box.center())), ' ');  // the hole is not filled
+        QCOMPARE(hueOf(img.pixel(box.left() + box.width() / 6, box.center().y())), 'b');
+    }
+}
+
+void RenderTests::shapeLabelsStayInside() {
+    // A label at the edge is moved, not cut; text pixels are dark on the white page.
+    PlotSpec spec;
+    st::engine::PlotShape s;
+    s.fill = "";
+    s.line_color = "";
+    s.label = "A rather long name";
+    s.rings = {{0, 0, 1, 0, 1, 1, 0, 1}, {99, 99, 100, 99, 100, 100, 99, 100}};
+    s.label_x = 99.5;
+    s.label_y = 99.5;
+    spec.shapes = {s};
+    spec.show_axes = false;
+    const QImage img = render(spec, 400, 300);
+    QRect dark;
+    for (int y = 0; y < img.height(); ++y) for (int x = 0; x < img.width(); ++x) if (qGray(img.pixel(x, y)) < 100) dark |= QRect(x, y, 1, 1);
+    QVERIFY(dark.width() > 60);
+    QVERIFY(dark.right() < 400 - 5);
+    QVERIFY(dark.top() > 2);
+}
+
+void RenderTests::sunflowerPlotIsDrawn() {
+    st::engine::ProcedureRegistry reg;
+    st::proc::register_plots_snapstats_procedures(reg);
+    st::model::DataBook book;
+    std::vector<double> x, y;
+    for (int i = 0; i < 60; ++i) {
+        x.push_back(i < 5 ? 0.0 : 1.0);  // 5 observations: yellow, 55: green
+        y.push_back(i < 5 ? 0.0 : 1.0);
+    }
+    book.active_sheet().add_column(st::model::Column::make_numeric("X", x));
+    book.active_sheet().add_column(st::model::Column::make_numeric("Y", y));
+    st::engine::ProcedureRequest req;
+    req.inputs = {{"X", "X"}, {"Y", "Y"}};
+    req.options = {{"bins", 4}};
+    st::core::JobContext job;
+    const auto res = st::engine::execute_procedure(*reg.find("SUNFLOWERPLOT"), book, req, job);
+    QVERIFY(res.has_value());
+    const QImage img = render(res->plots.at(0));
+    const QRect green = boxOf(img, 'g');
+    QVERIFY(green.width() > 40);
+    // Upright hexagon: the slanted sides take the upper quarter, so halfway down them it has half its width.
+    const auto width_at = [&](double part) {
+        int n = 0;
+        const int row = green.top() + static_cast<int>(part * green.height());
+        for (int k = green.left(); k <= green.right(); ++k) n += img.pixelColor(k, row).green() > 180 && img.pixelColor(k, row).red() < 140;
+        return n;
+    };
+    NEAR(width_at(0.125), green.width() / 2, 8);
+    NEAR(width_at(0.45), green.width(), 12);
+}
+
 void RenderTests::scaledExport() {
     PlotSpec spec;
     spec.series.push_back(series(PlotKind::Scatter, kBlue, {1, 2}, {1, 2}));
@@ -568,6 +665,417 @@ void RenderTests::wheelNeedsCtrlOrFocus() {
     };
     QVERIFY(!wheel(Qt::NoModifier));  // left to the scroll area around it
     QVERIFY(wheel(Qt::ControlModifier));
+}
+
+void RenderTests::confidenceBandIsFilled() {
+    auto s = series(PlotKind::Line, "#0000FF", {0, 10}, {5, 5});
+    s.lower = {0, 0};
+    s.upper = {10, 10};
+    s.show_line = true;
+    s.show_markers = false;
+    const auto shaded = [&](PlotKind kind, double x, double y) {
+        PlotSpec spec;
+        spec.kind = kind;
+        spec.series = {s};
+        spec.has_x_bounds = spec.has_y_bounds = true;
+        spec.x_min = spec.y_min = 0;
+        spec.x_max = spec.y_max = 10;
+        const QImage img = render(spec);
+        const QColor c = img.pixelColor(68 + static_cast<int>(x / 10.0 * (800 - 68 - 24)), 550 - static_cast<int>(y / 10.0 * (550 - 20)));
+        return c.blue() > c.red() + 15;  // 12 % blue on the page
+    };
+    for (const PlotKind kind : {PlotKind::Line, PlotKind::ProbabilityPlot, PlotKind::QuantilePlot}) {
+        for (const double x : {1.0, 4.0, 9.0}) for (const double y : {1.0, 8.0}) QVERIFY(shaded(kind, x, y));
+    }
+    QVERIFY(!shaded(PlotKind::Scatter, 4.0, 8.0));  // error bars, as before
+    QVERIFY(!shaded(PlotKind::ErrorBar, 4.0, 8.0));
+
+    // Where the limits are missing there is no band.
+    s.x = {0, 2, 4, 10};
+    s.y = {5, 5, 5, 5};
+    s.lower = {kNaN, kNaN, 0, 0};
+    s.upper = {kNaN, kNaN, 10, 10};
+    QVERIFY(!shaded(PlotKind::Line, 1.0, 8.0));
+    QVERIFY(shaded(PlotKind::Line, 7.0, 8.0));
+}
+
+void RenderTests::heatmapCellOptions() {
+    PlotSpec spec;
+    spec.kind = PlotKind::Heatmap;
+    spec.matrix = {{1.0, 0.5}, {0.5, 1.0}};
+    const QImage before = render(spec);
+    const QRect area(68, 20, 800 - 68 - 74, 530);
+    const auto cell = [&](int row, int column) { return QPoint(area.left() + (2 * column + 1) * area.width() / 4 - 60, area.top() + (2 * row + 1) * area.height() / 4 - 60); };
+    // Pixels in the middle of a cell that differ from its fill, i.e. the text
+    const auto ink = [&](const QImage& img, int row, int column) {
+        const QPoint c = cell(row, column) + QPoint(60, 60);
+        QRect box;
+        for (int y = c.y() - 20; y <= c.y() + 20; ++y) {
+            for (int x = c.x() - 60; x <= c.x() + 60; ++x) if (std::abs(qGray(img.pixel(x, y)) - qGray(img.pixel(cell(row, column)))) > 40) box |= QRect(x, y, 1, 1);
+        }
+        return box.width();
+    };
+    QVERIFY(before.pixelColor(cell(0, 0)) != QColor(Qt::white));
+    const int normal = ink(before, 0, 1);
+    QVERIFY(normal > 12);
+
+    spec.show_diagonal = false;
+    spec.has_z_bounds = true;
+    spec.z_min = -1.0;
+    spec.z_max = 1.0;
+    spec.crossed_cells = {{false, true}, {false, false}};
+    spec.cell_decimals = 6;
+    const QImage img = render(spec);
+    QCOMPARE(img.pixelColor(cell(0, 0)), QColor(Qt::white));
+    QCOMPARE(img.pixelColor(cell(1, 1)), QColor(Qt::white));
+    QCOMPARE(ink(img, 0, 0), 0);
+    QVERIFY(ink(img, 0, 1) > 3 && ink(img, 0, 1) < 12);  // X
+    QVERIFY(ink(img, 1, 0) > normal + 10);               // 0.500000
+    QVERIFY(img.pixelColor(cell(1, 0)) != before.pixelColor(cell(1, 0)));  // the scale now runs from -1 to 1
+    spec.show_cell_values = false;
+    QCOMPARE(ink(render(spec), 1, 0), 0);
+}
+
+void RenderTests::diagramHasNoAxes() {
+    PlotSpec spec;
+    spec.kind = PlotKind::Diagram;
+    auto s = series(PlotKind::Line, "#0000FF", {0, 1, 1, 0, 0}, {0, 0, 1, 1, 0});
+    s.show_line = true;
+    s.show_markers = false;
+    spec.series = {s};
+    spec.x_label = spec.y_label = "never shown";
+    const QImage img = render(spec, 900, 400);
+    const QRect box = boxOf(img, 'b');
+    NEAR(box.width(), box.height(), 3);
+    for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) if (!box.adjusted(-3, -3, 3, 3).contains(x, y)) QVERIFY(qGray(img.pixel(x, y)) > 200);
+    }
+}
+
+// Two squares side by side, "west" and "east". In frame k = 0, 1, 2 the western one is red, green, blue.
+[[nodiscard]] static PlotSpec framedMap() {
+    PlotSpec spec;
+    spec.title = "Map";
+    spec.show_axes = false;
+    spec.aspect = 1.0;
+    st::engine::PlotShape a, b;
+    a.name = "west: 0";
+    b.name = "east: 9";
+    a.rings = {{0, 0, 10, 0, 10, 10, 0, 10}};
+    b.rings = {{20, 0, 30, 0, 30, 10, 20, 10}};
+    a.fill = "#FF0000";
+    b.fill = "#E2E8F0";
+    a.label = "W";
+    a.label_x = a.label_y = 5;
+    spec.shapes = {a, b};
+    for (int k = 0; k < 3; ++k) {
+        st::engine::PlotFrame f;
+        f.label = std::to_string(2000 + k);
+        f.subtitle = "Year = " + f.label;
+        f.fills = {k == 0 ? "#FF0000" : k == 1 ? "#00FF00" : "#0000FF", "#E2E8F0"};
+        f.names = {"west: " + std::to_string(k), "east: 9"};
+        spec.frames.push_back(f);
+    }
+    spec.subtitle = "Year = 2000";
+    spec.frame_name = "Year";
+    return spec;
+}
+
+struct ShownCanvas {
+    st::ui::PlotCanvasWidget w;
+    explicit ShownCanvas(const PlotSpec& spec, int width = 800, int height = 600) {
+        w.resize(width, height);
+        w.setPlotSpec(spec);
+        w.show();
+        (void)QTest::qWaitForWindowExposed(&w);
+        (void)w.grab();
+    }
+    QImage grab() { return w.grab().toImage(); }
+    QToolButton* button(const char* name) {
+        for (auto* b : w.findChildren<QToolButton*>()) if (b->accessibleName() == QLatin1String(name)) return b;
+        return nullptr;
+    }
+};
+
+void RenderTests::sliderShowsTheFrames() {
+    ShownCanvas c(framedMap());
+    auto* slider = c.w.findChild<QSlider*>();
+    QVERIFY(slider);
+    QCOMPARE(slider->accessibleName(), QStringLiteral("Year"));
+    QCOMPARE(slider->maximum(), 2);
+    QSignalSpy changed(&c.w, &st::ui::PlotCanvasWidget::frameChanged);
+    const QRect red = boxOf(c.grab(), 'r');
+    QVERIFY(red.width() > 100);
+    QVERIFY(red.top() > slider->mapTo(&c.w, QPoint(0, slider->height())).y());  // the controls do not cover the plot
+    slider->setFocus();
+    QTest::keyClick(slider, Qt::Key_Right);
+    QCOMPARE(c.w.currentFrame(), 1);
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(boxOf(c.grab(), 'g'), red);  // same place, other colour
+    slider->setValue(2);
+    QCOMPARE(c.w.currentFrame(), 2);
+    QVERIFY(slider->accessibleDescription().startsWith(QStringLiteral("2002 (3 of 3)")));
+    // The plot handed out, and with it every export, shows this frame.
+    QCOMPARE(c.w.plotSpec().frame, std::size_t{2});
+    QCOMPARE(c.w.plotSpec().subtitle, std::string("Year = 2002"));
+    QCOMPARE(c.w.plotSpec().shapes[0].fill, std::string("#0000FF"));
+    QVERIFY(boxOf(c.w.renderToImage(800, 600), 'b').width() > 100);
+    c.w.setCurrentFrame(-5);
+    QCOMPARE(c.w.currentFrame(), 0);
+
+    PlotSpec quiet = framedMap();
+    quiet.frame_playback = false;
+    c.w.setPlotSpec(quiet);
+    QCOMPARE(c.w.findChildren<QSlider*>().size(), 1);
+    QVERIFY(c.w.findChildren<QToolButton*>().isEmpty());
+    quiet.frames.clear();
+    c.w.setPlotSpec(quiet);
+    QVERIFY(!c.w.findChild<QSlider*>());
+    c.w.setPlotSpec(PlotSpec{});  // a plot without anything to control has no controls
+    QVERIFY(c.w.findChildren<QLabel*>().isEmpty());
+
+    // Narrow windows: two rows, everything inside
+    ShownCanvas n(framedMap(), 340, 300);
+    for (auto* b : n.w.findChildren<QToolButton*>()) QVERIFY(n.w.rect().contains(QRect(b->mapTo(&n.w, QPoint(0, 0)), b->size())));
+    QVERIFY(boxOf(n.grab(), 'r').width() > 40);
+}
+
+void RenderTests::playbackRunsAndStops() {
+    ShownCanvas c(framedMap());
+    auto* rate = c.w.findChild<QSpinBox*>();
+    QVERIFY(rate);
+    QCOMPARE(rate->value(), 5);
+    rate->setValue(30);
+    QSignalSpy changed(&c.w, &st::ui::PlotCanvasWidget::frameChanged);
+    c.button("Play forward")->click();
+    QVERIFY(c.w.isPlaying());
+    QTRY_VERIFY_WITH_TIMEOUT(!c.w.isPlaying(), 5000);  // ends at the last frame
+    QCOMPARE(c.w.currentFrame(), 2);
+    QCOMPARE(changed.count(), 2);
+    c.button("Play backward")->click();
+    QTRY_VERIFY_WITH_TIMEOUT(!c.w.isPlaying(), 5000);
+    QCOMPARE(c.w.currentFrame(), 0);
+
+    changed.clear();
+    c.w.findChild<QComboBox*>()->setCurrentIndex(1);  // down
+    c.button("Replay over and over")->click();
+    QCOMPARE(c.w.currentFrame(), 2);  // starts at the other end
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() >= 7, 5000);
+    QVERIFY(c.w.isPlaying());
+    QCOMPARE(changed.at(1).at(0).toInt(), 1);
+    QCOMPARE(changed.at(2).at(0).toInt(), 0);
+    QCOMPARE(changed.at(3).at(0).toInt(), 2);
+    c.button("Stop")->click();
+    QVERIFY(!c.w.isPlaying());
+    c.button("Last")->click();
+    QCOMPARE(c.w.currentFrame(), 2);
+    c.button("First")->click();
+    QCOMPARE(c.w.currentFrame(), 0);
+    c.w.play(1, true);
+    c.w.hide();
+    QVERIFY(!c.w.isPlaying());  // nothing runs behind other tabs
+}
+
+void RenderTests::clickSelectsRegions() {
+    ShownCanvas c(framedMap());
+    QSignalSpy chosen(&c.w, &st::ui::PlotCanvasWidget::selectionChanged);
+    const QRect west = boxOf(c.grab(), 'r');
+    const QPoint in_west = west.topLeft() + QPoint(15, 15), in_east = in_west + QPoint(2 * west.width(), 0);
+    const int dark_before = [&] {
+        const QImage img = c.grab();
+        int n = 0;
+        for (int x = west.left() - 6; x <= west.left() + 6; ++x) n += qGray(img.pixel(x, west.center().y())) < 60;
+        return n;
+    }();
+    QTest::mouseClick(&c.w, Qt::LeftButton, {}, in_west);
+    QCOMPARE(c.w.selectedItems(), QStringList{"west: 0"});
+    QCOMPARE(chosen.count(), 1);
+    const QImage img = c.grab();
+    int dark = 0;
+    for (int x = west.left() - 6; x <= west.left() + 6; ++x) dark += qGray(img.pixel(x, west.center().y())) < 60;
+    QVERIFY(dark > dark_before);  // outlined
+    const auto readout = [&] {
+        for (auto* l : c.w.findChildren<QLabel*>()) if (l->text().contains(QStringLiteral("west"))) return l->text();
+        return QString();
+    };
+    QVERIFY(readout().contains(QStringLiteral("west: 0")));
+    c.w.setCurrentFrame(2);
+    QVERIFY(readout().contains(QStringLiteral("west: 2")));
+    QVERIFY(readout().contains(QStringLiteral("Year = 2002")));
+    QTest::mouseClick(&c.w, Qt::LeftButton, Qt::ControlModifier, in_east);
+    QCOMPARE(c.w.selectedItems(), (QStringList{"west: 2", "east: 9"}));
+    QTest::mouseClick(&c.w, Qt::LeftButton, Qt::ControlModifier, in_west);
+    QCOMPARE(c.w.selectedItems(), QStringList{"east: 9"});
+    QTest::mouseClick(&c.w, Qt::LeftButton, {}, QPoint(west.right() + west.width() / 2, west.center().y()));  // between them
+    QVERIFY(c.w.selectedItems().isEmpty());
+
+    // Dragging moves the map and selects nothing. Exports do not show the selection.
+    const QImage clean = c.w.renderToImage(640, 480);
+    QTest::mouseClick(&c.w, Qt::LeftButton, {}, in_west);
+    QCOMPARE(c.w.renderToImage(640, 480), clean);
+    chosen.clear();
+    QTest::mousePress(&c.w, Qt::LeftButton, {}, in_west);
+    QTest::mouseMove(&c.w, in_west + QPoint(30, 0));
+    QTest::mouseMove(&c.w, in_west + QPoint(60, 0));
+    QTest::mouseRelease(&c.w, Qt::LeftButton, {}, in_west + QPoint(60, 0));
+    QCOMPARE(chosen.count(), 0);
+    QVERIFY(boxOf(c.grab(), 'b').left() > west.left() + 30);
+}
+
+void RenderTests::selectedPointFollowsTheFrames() {
+    PlotSpec spec = framedMap();
+    auto s = series(PlotKind::Bubble, "#FF0000", {15}, {5});
+    s.labels = {"Town"};
+    s.z = {7};
+    s.size = {10};
+    spec.series = {s};
+    for (auto& f : spec.frames) f.fills = {"#E2E8F0", "#E2E8F0"};
+    spec.shapes[0].fill = "#E2E8F0";
+    spec.frames[0].series = {s};
+    s.z = {8};
+    spec.frames[1].series = {s};
+    spec.frames[2].series = {series(PlotKind::Bubble, "#FF0000", {}, {})};
+    ShownCanvas c(spec);
+    QTest::mouseClick(&c.w, Qt::LeftButton, {}, boxOf(c.grab(), 'r').center());
+    QCOMPARE(c.w.selectedItems(), QStringList{"Town: 7"});
+    c.w.setCurrentFrame(1);
+    QCOMPARE(c.w.selectedItems(), QStringList{"Town: 8"});
+    c.w.setCurrentFrame(2);
+    QCOMPARE(c.w.selectedItems(), QStringList{"Town: no data"});
+}
+
+void RenderTests::labelsCanBeMoved() {
+    ShownCanvas c(framedMap());
+    const QRect west = boxOf(c.grab(), 'r');
+    const QPoint from = west.center(), to = from + QPoint(50, -40);
+    QTest::mousePress(&c.w, Qt::LeftButton, {}, from);
+    QTest::mouseMove(&c.w, from + QPoint(10, 0));
+    QTest::mouseMove(&c.w, to);
+    QTest::mouseRelease(&c.w, Qt::LeftButton, {}, to);
+    const auto& s = c.w.plotSpec().shapes[0];
+    const double unit = west.width() / 10.0;  // pixels
+    QVERIFY(std::abs(s.label_dx * unit - 50.0) < 3.0);
+    QVERIFY(std::abs(s.label_dy * unit - 40.0) < 3.0);  // y runs upwards in the data
+    QCOMPARE(boxOf(c.grab(), 'r'), west);  // the map stayed
+    QVERIFY(c.w.selectedItems().isEmpty());
+    c.w.setCurrentFrame(1);
+    QVERIFY(c.w.plotSpec().shapes[0].label_dx != 0.0);
+
+    // A new result of the same plot takes the positions over.
+    st::ui::PlotCanvasWidget next;
+    next.setPlotSpec(framedMap());
+    next.keepLabelsOf(c.w.plotSpec());
+    QCOMPARE(next.plotSpec().shapes[0].label_dx, c.w.plotSpec().shapes[0].label_dx);
+    QCOMPARE(next.plotSpec().shapes[1].label_dx, 0.0);
+
+    // A click without movement selects the region of the label.
+    QTest::mouseClick(&c.w, Qt::LeftButton, {}, to);
+    QCOMPARE(c.w.selectedItems(), QStringList{"west: 1"});
+}
+
+void RenderTests::keyboardControlsTheMap() {
+    ShownCanvas c(framedMap());
+    QCOMPARE(c.w.focusPolicy(), Qt::StrongFocus);  // reached with Tab
+    c.w.setFocus(Qt::TabFocusReason);
+    QTest::keyClick(&c.w, Qt::Key_Right);
+    QCOMPARE(c.w.selectedItems(), QStringList{"east: 9"});  // alphabetical order
+    QVERIFY(c.w.accessibleDescription().contains(QStringLiteral("east: 9")));
+    QTest::keyClick(&c.w, Qt::Key_Right);
+    QCOMPARE(c.w.selectedItems(), QStringList{"west: 0"});
+    QTest::keyClick(&c.w, Qt::Key_Right);
+    QCOMPARE(c.w.selectedItems(), QStringList{"east: 9"});
+    QTest::keyClicks(&c.w, QStringLiteral("w"));
+    QCOMPARE(c.w.selectedItems(), QStringList{"west: 0"});
+
+    QTest::keyClick(&c.w, Qt::Key_PageDown);
+    QCOMPARE(c.w.currentFrame(), 1);
+    QTest::keyClick(&c.w, Qt::Key_End);
+    QCOMPARE(c.w.currentFrame(), 2);
+    QTest::keyClick(&c.w, Qt::Key_Home);
+    QCOMPARE(c.w.currentFrame(), 0);
+    QTest::keyClick(&c.w, Qt::Key_Space);
+    QVERIFY(c.w.isPlaying());
+    QTest::keyClick(&c.w, Qt::Key_Space);
+    QVERIFY(!c.w.isPlaying());
+
+    (void)c.grab();
+    QTest::keyClick(&c.w, Qt::Key_Right, Qt::AltModifier);
+    QTest::keyClick(&c.w, Qt::Key_Right, Qt::AltModifier);
+    const double unit = boxOf(c.w.renderToImage(800, 600), 'r').width() / 10.0;
+    const double moved = c.w.plotSpec().shapes[0].label_dx * unit;
+    QVERIFY2(moved > 6.0 && moved < 12.0, qPrintable(QString::number(moved)));  // two steps of 4 pixels
+    (void)c.grab();
+    QTest::keyClick(&c.w, Qt::Key_Backspace);
+    QCOMPARE(c.w.plotSpec().shapes[0].label_dx, 0.0);
+    QTest::keyClick(&c.w, Qt::Key_Escape);
+    QVERIFY(c.w.selectedItems().isEmpty());
+
+    // Every control can be reached and tells its name.
+    for (auto* w : c.w.findChildren<QWidget*>()) {
+        if (!qobject_cast<QToolButton*>(w) && !qobject_cast<QSlider*>(w) && !qobject_cast<QComboBox*>(w) && !qobject_cast<QSpinBox*>(w)) continue;
+        QVERIFY(w->focusPolicy() & Qt::TabFocus);
+        QVERIFY(!w->accessibleName().isEmpty());
+    }
+}
+
+void RenderTests::controlsLeaveTheWheelToThePage() {
+    ShownCanvas c(framedMap());
+    auto* slider = c.w.findChild<QSlider*>();
+    c.button("Stop")->setFocus();
+    const auto wheel = [&] {
+        const QPointF at(slider->rect().center());
+        QWheelEvent e(at, slider->mapToGlobal(at), {}, QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(slider, &e);
+    };
+    wheel();
+    QCOMPARE(c.w.currentFrame(), 0);
+    slider->setFocus();
+    wheel();
+    QVERIFY(c.w.currentFrame() > 0);
+}
+
+void RenderTests::surfaceRegionIsShaded() {
+    PlotSpec spec;
+    spec.kind = PlotKind::Surface3D;
+    spec.matrix.assign(21, std::vector<double>(21, 1.0));  // a flat square seen from above
+    spec.matrix[0][0] = 0.999;
+    spec.has_x_bounds = spec.has_y_bounds = true;
+    spec.x_min = spec.y_min = 0;
+    spec.x_max = spec.y_max = 10;
+    const auto red = [](const QImage& img) {
+        int n = 0;
+        for (int y = 0; y < img.height(); ++y) for (int x = 0; x < img.width(); ++x) n += hueOf(img.pixel(x, y)) == 'r';
+        return n;
+    };
+    QCOMPARE(red(render(spec)), 0);
+    spec.region_x_lower = 2.5;  // a quarter of the square lies outside
+    const QImage quarter = render(spec);
+    const QRect left = boxOf(quarter, 'r');
+    spec.region_x_lower.reset();
+    spec.region_x_upper = 2.5;
+    const QImage rest = render(spec);
+    const double part = static_cast<double>(red(quarter)) / (red(quarter) + red(rest));
+    QVERIFY2(std::abs(part - 0.25) < 0.02, qPrintable(QString::number(part)));
+    QVERIFY(left.left() < boxOf(rest, 'r').left() + 5 && left.right() < boxOf(rest, 'r').right());  // small x lies on the left
+}
+
+void RenderTests::hostileNamesStayText() {
+    // Names come from data and boundary files; frames may have any length.
+    PlotSpec spec = framedMap();
+    spec.shapes[0].name = "<img src='file:///x.png'>";
+    spec.frame_name = "<b>Year</b>";
+    spec.frames[1].fills.assign(50, "#00FF00");
+    spec.frames[1].names = {"<h1>big</h1>"};
+    spec.frames[2].fills.clear();
+    spec.frame = 77;
+    ShownCanvas c(spec);
+    QCOMPARE(c.w.currentFrame(), 0);
+    for (auto* l : c.w.findChildren<QLabel*>()) QCOMPARE(l->textFormat(), Qt::PlainText);
+    c.w.setCurrentFrame(1);
+    QTest::keyClick(&c.w, Qt::Key_Right);
+    for (auto* l : c.w.findChildren<QLabel*>()) QVERIFY(!l->toolTip().contains(QStringLiteral("<h1>")));
+    c.w.setCurrentFrame(2);
+    QCOMPARE(c.w.selectedItems().size(), 1);
 }
 
 QTEST_MAIN(RenderTests)

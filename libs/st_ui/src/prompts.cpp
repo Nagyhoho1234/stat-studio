@@ -8,6 +8,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QRegularExpression>
 
 #include <cmath>
 
@@ -63,7 +64,21 @@ Prompts defaultPrompts() {
         return rememberFolder(QFileDialog::getOpenFileName(w, title, lastFolder(), filter));
     };
     p.saveFile = [](QWidget* w, const QString& title, const QString& filter) {
-        return rememberFolder(QFileDialog::getSaveFileName(w, title, lastFolder(), filter));
+        QString chosen;
+        QString path = QFileDialog::getSaveFileName(w, title, lastFolder(), filter, &chosen);
+        // The dialog asked about the name as typed, not about the one with the extension.
+        static const QRegularExpression pattern(QStringLiteral("\\*(\\.\\w+)"));
+        auto type = pattern.match(chosen);
+        if (!type.hasMatch()) type = pattern.match(filter);  // "All Files"
+        const QString full = withExtension(path, type.captured(1));
+        if (full != path && QFileInfo::exists(full) &&
+            !prompts().confirm(w, title, QStringLiteral("%1 already exists. Replace it?").arg(QFileInfo(full).fileName()),
+                               QStringLiteral("Replace"))) {
+            path.clear();
+        } else {
+            path = full;
+        }
+        return rememberFolder(path);
     };
     p.openDir = [](QWidget* w, const QString& title) {
         return rememberFolder(QFileDialog::getExistingDirectory(w, title, lastFolder()), true);

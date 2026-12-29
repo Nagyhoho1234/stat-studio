@@ -124,7 +124,8 @@ std::string TableOutput::to_plain_text(int sig_digits) const {
     return oss.str();
 }
 
-nlohmann::json PlotSpec::to_json() const {
+namespace {
+nlohmann::json series_to_json(const std::vector<PlotSeries>& series) {
     nlohmann::json series_j = nlohmann::json::array();
     for (const auto& s : series) {
         series_j.push_back({
@@ -148,6 +149,17 @@ nlohmann::json PlotSpec::to_json() const {
             {"stacked", s.stacked}
         });
     }
+    return series_j;
+}
+
+nlohmann::json legend_to_json(const std::vector<PlotLegendEntry>& legend) {
+    nlohmann::json legend_j = nlohmann::json::array();
+    for (const auto& e : legend) legend_j.push_back({{"label", e.label}, {"color", e.color}});
+    return legend_j;
+}
+}  // namespace
+
+nlohmann::json PlotSpec::to_json() const {
     nlohmann::json refs_j = nlohmann::json::array();
     for (const auto& rl : ref_lines) {
         refs_j.push_back({
@@ -160,7 +172,7 @@ nlohmann::json PlotSpec::to_json() const {
     }
     nlohmann::json mat_j = nlohmann::json::array();
     for (const auto& row : matrix) mat_j.push_back(vec_double_to_json(row));
-    return nlohmann::json{
+    nlohmann::json out{
         {"key", key},
         {"title", title},
         {"subtitle", subtitle},
@@ -168,7 +180,7 @@ nlohmann::json PlotSpec::to_json() const {
         {"x_label", x_label},
         {"y_label", y_label},
         {"z_label", z_label},
-        {"series", std::move(series_j)},
+        {"series", series_to_json(series)},
         {"ref_lines", std::move(refs_j)},
         {"matrix", std::move(mat_j)},
         {"row_labels", row_labels},
@@ -182,6 +194,63 @@ nlohmann::json PlotSpec::to_json() const {
         {"show_legend", show_legend},
         {"annotations", annotations}
     };
+    if (!shapes.empty()) {
+        nlohmann::json shapes_j = nlohmann::json::array();
+        for (const auto& s : shapes) {
+            nlohmann::json rings_j = nlohmann::json::array();
+            for (const auto& ring : s.rings) rings_j.push_back(vec_double_to_json(ring));
+            shapes_j.push_back({
+                {"name", s.name},
+                {"label", s.label},
+                {"label_x", s.label_x},
+                {"label_y", s.label_y},
+                {"fill", s.fill},
+                {"line_color", s.line_color},
+                {"line_width", s.line_width},
+                {"rings", std::move(rings_j)},
+                {"rays", vec_double_to_json(s.rays)},
+                {"ray_color", s.ray_color}
+            });
+            if (s.label_dx != 0.0 || s.label_dy != 0.0) {
+                shapes_j.back()["label_dx"] = s.label_dx;
+                shapes_j.back()["label_dy"] = s.label_dy;
+            }
+        }
+        out["shapes"] = std::move(shapes_j);
+        out["aspect"] = aspect;
+        out["show_axes"] = show_axes;
+    }
+    if (!legend.empty()) out["legend"] = legend_to_json(legend);
+    if (!frames.empty()) {
+        nlohmann::json frames_j = nlohmann::json::array();
+        for (const auto& f : frames) {
+            nlohmann::json fj = {{"label", f.label}, {"subtitle", f.subtitle}};
+            if (!f.fills.empty()) fj["fills"] = f.fills;
+            if (!f.names.empty()) fj["names"] = f.names;
+            if (!f.labels.empty()) fj["labels"] = f.labels;
+            if (!f.series.empty()) fj["series"] = series_to_json(f.series);
+            if (!f.legend.empty()) fj["legend"] = legend_to_json(f.legend);
+            if (!f.annotations.empty()) fj["annotations"] = f.annotations;
+            frames_j.push_back(std::move(fj));
+        }
+        out["frames"] = std::move(frames_j);
+        out["frame"] = frame;
+        out["frame_name"] = frame_name;
+        out["frame_playback"] = frame_playback;
+    }
+    if (!crossed_cells.empty()) out["crossed_cells"] = crossed_cells;
+    if (cell_decimals >= 0) out["cell_decimals"] = cell_decimals;
+    if (!show_cell_values) out["show_cell_values"] = false;
+    if (!show_diagonal) out["show_diagonal"] = false;
+    if (has_z_bounds && std::isfinite(z_min) && std::isfinite(z_max)) {
+        out["z_min"] = z_min;
+        out["z_max"] = z_max;
+    }
+    for (const auto& [name, limit] : {std::pair{"region_x_lower", region_x_lower}, {"region_x_upper", region_x_upper},
+                                      {"region_y_lower", region_y_lower}, {"region_y_upper", region_y_upper}}) {
+        if (limit) out[name] = *limit;
+    }
+    return out;
 }
 
 namespace {
@@ -197,24 +266,14 @@ double number_or_nan(const nlohmann::json& j, const char* key, double fallback) 
     if (j.is_object() && j.contains(key) && j[key].is_null()) return std::numeric_limits<double>::quiet_NaN();
     return json_field_or(j, key, fallback);
 }
-}  // namespace
 
-// Never throws: fields of the wrong type take their defaults.
-PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
-    PlotSpec p;
-    if (!j.is_object()) return p;
-    p.key = json_field_or(j, "key", std::string(""));
-    p.title = json_field_or(j, "title", std::string(""));
-    p.subtitle = json_field_or(j, "subtitle", std::string(""));
-    p.kind = plot_kind(j, PlotKind::Scatter);
-    p.x_label = json_field_or(j, "x_label", std::string(""));
-    p.y_label = json_field_or(j, "y_label", std::string(""));
-    p.z_label = json_field_or(j, "z_label", std::string(""));
+std::vector<PlotSeries> series_from_json(const nlohmann::json& j, PlotKind kind) {
+    std::vector<PlotSeries> out;
     if (j.contains("series") && j["series"].is_array()) {
         for (const auto& sj : j["series"]) {
             PlotSeries s;
             s.name = json_field_or(sj, "name", std::string(""));
-            s.kind = plot_kind(sj, p.kind);
+            s.kind = plot_kind(sj, kind);
             if (sj.contains("x")) s.x = json_to_vec_double(sj["x"]);
             if (sj.contains("y")) s.y = json_to_vec_double(sj["y"]);
             if (sj.contains("z")) s.z = json_to_vec_double(sj["z"]);
@@ -231,9 +290,35 @@ PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
             s.show_markers = json_field_or(sj, "show_markers", true);
             s.show_line = json_field_or(sj, "show_line", false);
             s.stacked = json_field_or(sj, "stacked", false);
-            p.series.push_back(std::move(s));
+            out.push_back(std::move(s));
         }
     }
+    return out;
+}
+
+std::vector<PlotLegendEntry> legend_from_json(const nlohmann::json& j) {
+    std::vector<PlotLegendEntry> out;
+    if (j.contains("legend") && j["legend"].is_array()) {
+        for (const auto& ej : j["legend"]) {
+            out.push_back({json_field_or(ej, "label", std::string("")), json_field_or(ej, "color", std::string(""))});
+        }
+    }
+    return out;
+}
+}  // namespace
+
+// Never throws: fields of the wrong type take their defaults.
+PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
+    PlotSpec p;
+    if (!j.is_object()) return p;
+    p.key = json_field_or(j, "key", std::string(""));
+    p.title = json_field_or(j, "title", std::string(""));
+    p.subtitle = json_field_or(j, "subtitle", std::string(""));
+    p.kind = plot_kind(j, PlotKind::Scatter);
+    p.x_label = json_field_or(j, "x_label", std::string(""));
+    p.y_label = json_field_or(j, "y_label", std::string(""));
+    p.z_label = json_field_or(j, "z_label", std::string(""));
+    p.series = series_from_json(j, p.kind);
     if (j.contains("ref_lines") && j["ref_lines"].is_array()) {
         for (const auto& rj : j["ref_lines"]) {
             p.ref_lines.push_back(ReferenceLine{
@@ -262,6 +347,61 @@ PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
     p.jitter_y = json_field_or(j, "jitter_y", 0.0);
     p.show_legend = json_field_or(j, "show_legend", true);
     p.annotations = json_field_or(j, "annotations", std::vector<std::string>{});
+    if (j.contains("shapes") && j["shapes"].is_array()) {
+        for (const auto& sj : j["shapes"]) {
+            PlotShape s;
+            s.name = json_field_or(sj, "name", std::string(""));
+            s.label = json_field_or(sj, "label", std::string(""));
+            s.label_x = number_or_nan(sj, "label_x", 0.0);
+            s.label_y = number_or_nan(sj, "label_y", 0.0);
+            s.fill = json_field_or(sj, "fill", std::string(""));
+            s.line_color = json_field_or(sj, "line_color", s.line_color);
+            s.line_width = json_field_or(sj, "line_width", s.line_width);
+            if (sj.contains("rings") && sj["rings"].is_array()) {
+                for (const auto& ring : sj["rings"]) s.rings.push_back(json_to_vec_double(ring));
+            }
+            if (sj.contains("rays")) s.rays = json_to_vec_double(sj["rays"]);
+            s.ray_color = json_field_or(sj, "ray_color", s.ray_color);
+            s.label_dx = json_field_or(sj, "label_dx", 0.0);
+            s.label_dy = json_field_or(sj, "label_dy", 0.0);
+            p.shapes.push_back(std::move(s));
+        }
+    }
+    p.legend = legend_from_json(j);
+    p.aspect = json_field_or(j, "aspect", 0.0);
+    if (!(p.aspect > 0.0 && std::isfinite(p.aspect))) p.aspect = 0.0;
+    p.show_axes = json_field_or(j, "show_axes", true);
+    if (j.contains("frames") && j["frames"].is_array()) {
+        for (const auto& fj : j["frames"]) {
+            if (!fj.is_object()) continue;
+            PlotFrame f;
+            f.label = json_field_or(fj, "label", std::string(""));
+            f.subtitle = json_field_or(fj, "subtitle", std::string(""));
+            f.fills = json_field_or(fj, "fills", std::vector<std::string>{});
+            f.names = json_field_or(fj, "names", std::vector<std::string>{});
+            f.labels = json_field_or(fj, "labels", std::vector<std::string>{});
+            f.series = series_from_json(fj, p.kind);
+            f.legend = legend_from_json(fj);
+            f.annotations = json_field_or(fj, "annotations", std::vector<std::string>{});
+            p.frames.push_back(std::move(f));
+        }
+        p.frame = json_field_or(j, "frame", std::size_t{0});
+        if (p.frame >= p.frames.size()) p.frame = 0;
+        p.frame_name = json_field_or(j, "frame_name", std::string(""));
+        p.frame_playback = json_field_or(j, "frame_playback", true);
+    }
+    p.crossed_cells = json_field_or(j, "crossed_cells", std::vector<std::vector<bool>>{});
+    p.cell_decimals = std::clamp(json_field_or(j, "cell_decimals", -1), -1, 15);
+    p.show_cell_values = json_field_or(j, "show_cell_values", true);
+    p.show_diagonal = json_field_or(j, "show_diagonal", true);
+    p.z_min = json_field_or(j, "z_min", 0.0);
+    p.z_max = json_field_or(j, "z_max", 0.0);
+    for (const auto& [name, limit] : {std::pair{"region_x_lower", &p.region_x_lower}, {"region_x_upper", &p.region_x_upper},
+                                      {"region_y_lower", &p.region_y_lower}, {"region_y_upper", &p.region_y_upper}}) {
+        if (j.contains(name) && j[name].is_number()) *limit = j[name].get<double>();
+    }
+    const auto given = [&](const char* key) { return j.contains(key) && j[key].is_number(); };
+    p.has_z_bounds = given("z_min") && given("z_max") && std::isfinite(p.z_min) && std::isfinite(p.z_max) && p.z_min < p.z_max;
     return p;
 }
 

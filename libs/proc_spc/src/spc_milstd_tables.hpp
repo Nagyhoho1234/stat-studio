@@ -51,6 +51,15 @@ struct VariablesPlan {
 [[nodiscard]] st::core::Result<VariablesPlan> plan_414(double lot_size, const std::string& level, double aql,
                                                        Inspection inspection, bool sigma_known);
 
+// Normal inspection under the revised code letters (ANSI/ASQC Z1.9-1980 and later). The letter and
+// the sample size are those of the revised scheme. k and M are NOT its tabled values: they are taken
+// from the plan of MIL-STD-414 (1957) with the same sample size and AQL, so the last digits may differ.
+// The operating characteristics of these plans reproduce the 95, 50 and 10% points of Z1.9-1980 that
+// Cook (1983) lists in Table V, within the rounding of k.
+// level: "S3", "S4", "I", "II" or "III"; aql: one of the 11 values from 0.10 to 10.
+[[nodiscard]] st::core::Result<VariablesPlan> plan_414_revised(double lot_size, const std::string& level, double aql,
+                                                               bool sigma_known);
+
 // ---- MIL-STD-1916 -------------------------------------------------------------
 struct Plan1916 {
     char letter{'A'};
@@ -64,5 +73,9 @@ struct Plan1916 {
 
 // level: verification level 1..7.
 [[nodiscard]] Plan1916 plan_1916(double lot_size, int level, Inspection inspection);
+
+// Appendix 30.5, Figure 5: with a clearance number below the one of Table IV, the sampling fraction
+// must be greater than this value (f0). 1 or more: no sampling phase is possible.
+[[nodiscard]] double min_sampling_fraction_1916(int n_attributes, int clearance);
 
 }  // namespace st::proc::spc::milstd

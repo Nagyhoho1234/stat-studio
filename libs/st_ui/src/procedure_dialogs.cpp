@@ -1,5 +1,6 @@
 #include "st/ui/procedure_dialogs.hpp"
 
+#include "st/ui/look.hpp"
 #include "st/ui/prompts.hpp"
 
 #include <QApplication>
@@ -10,9 +11,12 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QPlainTextEdit>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSpinBox>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -102,7 +106,7 @@ ProcedureInputDialog::ProcedureInputDialog(
     : QDialog(parent), meta_(meta), fields_(fields), optionSpecs_(std::move(options)),
       options_(initial.options) {
     setWindowTitle(QStringLiteral("%1 — Data Input").arg(QString::fromStdString(meta.display_name)));
-    resize(660, 440);
+    resizeToFit(*this, {720, 480});
 
     auto* mainLayout = new QVBoxLayout(this);
 
@@ -116,9 +120,13 @@ ProcedureInputDialog::ProcedureInputDialog(
     // Left: variables of the sheet, then those of the other sheets as "B.name"
     const std::size_t home = sheet.value_or(databook.active_sheet_index());
     auto* leftCol = new QVBoxLayout();
-    leftCol->addWidget(new QLabel(QStringLiteral("Variables (sheet %1):")
-                                      .arg(QLatin1Char(st::model::DataBook::sheet_letter(home))), this));
+    auto* varLabel = new QLabel(QStringLiteral("&Variables (sheet %1):")
+                                    .arg(QLatin1Char(st::model::DataBook::sheet_letter(home))), this);
+    leftCol->addWidget(varLabel);
     varList_ = new QListWidget(this);
+    varLabel->setBuddy(varList_);
+    varList_->setToolTip(QStringLiteral("Double-click or Enter puts the variable into the input used last."));
+    varList_->installEventFilter(this);
     auto addSheet = [&](std::size_t index, const QString& prefix) {
         struct Var { QString name; QString type; };
         std::vector<Var> vars;
@@ -146,7 +154,13 @@ ProcedureInputDialog::ProcedureInputDialog(
     body->addLayout(leftCol, 2);
 
     // Right: Schema input fields with arrow buttons
-    auto* rightBox = new QGroupBox(QStringLiteral("Analysis Inputs"), this);
+    auto* rightGroup = new QGroupBox(QStringLiteral("Analysis Inputs"), this);
+    auto* scroll = new QScrollArea(rightGroup);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setFocusPolicy(Qt::NoFocus);
+    (new QVBoxLayout(rightGroup))->addWidget(scroll);
+    auto* rightBox = new QWidget(scroll);
     auto* rightForm = new QVBoxLayout(rightBox);
 
     for (const auto& f : fields_) {
@@ -158,17 +172,24 @@ ProcedureInputDialog::ProcedureInputDialog(
         rightForm->addWidget(lbl);
 
         auto* row = new QHBoxLayout();
-        auto* arrowBtn = new QPushButton(QStringLiteral("\u2192"), rightBox);
-        arrowBtn->setAutoDefault(false);
-        arrowBtn->setFixedWidth(34);
+        const QString field = QString::fromStdString(f.label);
+        auto* arrowBtn = new QToolButton(rightBox);
+        arrowBtn->setText(QStringLiteral("\u2192"));
+        arrowBtn->setToolTip(QStringLiteral("Put the chosen variable into %1").arg(field));
+        arrowBtn->setAccessibleName(arrowBtn->toolTip());
         auto* edit = new QLineEdit(rightBox);
         edit->setObjectName(QString::fromStdString(f.key));
         edit->setPlaceholderText(QString::fromStdString(f.description));
         edit->setText(QString::fromStdString(initial.input_str(f.key, f.default_value)));
+        edit->setAccessibleName(field);
+        // Long descriptions do not fit as a placeholder.
+        edit->setToolTip(QString::fromStdString(f.description));
 
-        auto* clearBtn = new QPushButton(QStringLiteral("\u00D7"), rightBox);
-        clearBtn->setAutoDefault(false);
-        clearBtn->setFixedWidth(26);
+        auto* clearBtn = new QToolButton(rightBox);
+        clearBtn->setText(QStringLiteral("\u00D7"));
+        clearBtn->setToolTip(QStringLiteral("Clear %1").arg(field));
+        clearBtn->setAccessibleName(clearBtn->toolTip());
+        for (auto* b : {arrowBtn, clearBtn}) b->setFocusPolicy(Qt::StrongFocus);
 
         row->addWidget(arrowBtn);
         row->addWidget(edit, 1);
@@ -178,8 +199,8 @@ ProcedureInputDialog::ProcedureInputDialog(
         fieldEdits_[f.key] = edit;
         if (lastField_.empty()) lastField_ = f.key;
         connect(edit, &QLineEdit::textChanged, edit, [edit]() { edit->setStyleSheet(QString()); });
-        connect(arrowBtn, &QPushButton::clicked, this, [this, key = f.key]() { insertCurrentVariable(key); });
-        connect(clearBtn, &QPushButton::clicked, edit, &QLineEdit::clear);
+        connect(arrowBtn, &QToolButton::clicked, this, [this, key = f.key]() { insertCurrentVariable(key); });
+        connect(clearBtn, &QToolButton::clicked, edit, &QLineEdit::clear);
     }
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
         for (const auto& [key, edit] : fieldEdits_) {
@@ -189,8 +210,10 @@ ProcedureInputDialog::ProcedureInputDialog(
 
     // Select expression + Transform button
     rightForm->addSpacing(8);
-    rightForm->addWidget(new QLabel(QStringLiteral("Select (row filter expression):"), rightBox));
+    auto* selectLabel = new QLabel(QStringLiteral("&Select (row filter expression):"), rightBox);
+    rightForm->addWidget(selectLabel);
     selectEdit_ = new QLineEdit(rightBox);
+    selectLabel->setBuddy(selectEdit_);
     selectEdit_->setPlaceholderText(QStringLiteral("e.g. Gender = \"Female\" AND Temperature > 98.0"));
     selectEdit_->setText(QString::fromStdString(initial.select_expr));
     rightForm->addWidget(selectEdit_);
@@ -200,8 +223,9 @@ ProcedureInputDialog::ProcedureInputDialog(
     connect(transformBtn, &QPushButton::clicked, this, &ProcedureInputDialog::onTransform);
     rightForm->addWidget(transformBtn);
     rightForm->addStretch(1);
+    scroll->setWidget(rightBox);
 
-    body->addWidget(rightBox, 3);
+    body->addWidget(rightGroup, 3);
     mainLayout->addLayout(body, 1);
 
     error_ = make_error_label(this);
@@ -209,13 +233,24 @@ ProcedureInputDialog::ProcedureInputDialog(
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     if (!optionSpecs_.empty()) {
-        auto* optBtn = buttons->addButton(QStringLiteral("Options..."), QDialogButtonBox::ActionRole);
+        auto* optBtn = buttons->addButton(QStringLiteral("&Options..."), QDialogButtonBox::ActionRole);
         optBtn->setAutoDefault(false);
         connect(optBtn, &QPushButton::clicked, this, &ProcedureInputDialog::onOptions);
     }
     connect(buttons, &QDialogButtonBox::accepted, this, &ProcedureInputDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     mainLayout->addWidget(buttons);
+}
+
+bool ProcedureInputDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == varList_ && event->type() == QEvent::KeyPress) {
+        const int key = static_cast<QKeyEvent*>(event)->key();
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+            insertCurrentVariable(lastField_);
+            return true;  // not the OK button
+        }
+    }
+    return QDialog::eventFilter(watched, event);
 }
 
 void ProcedureInputDialog::insertCurrentVariable(const std::string& key) {
@@ -309,7 +344,7 @@ ProcedureOptionsDialog::ProcedureOptionsDialog(
     QWidget* parent)
     : QDialog(parent), specs_(specs), extra_(json::object()) {
     setWindowTitle(QStringLiteral("%1 — Analysis Options").arg(QString::fromStdString(meta.display_name)));
-    resize(480, 380);
+    resizeToFit(*this, {560, 480});
 
     auto* layout = new QVBoxLayout(this);
     // R and many books write the moving average part with plus signs.
@@ -363,6 +398,8 @@ ProcedureOptionsDialog::ProcedureOptionsDialog(
             te->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
             te->setLineWrapMode(QPlainTextEdit::NoWrap);
             te->setMinimumHeight(220);
+            leaveWithCtrlTab(*te);
+            hint += (hint.isEmpty() ? QString() : QStringLiteral("\n")) + QStringLiteral("Ctrl+Tab leaves this field.");
             connect(te, &QPlainTextEdit::textChanged, te, [te]() { te->setStyleSheet(QString()); });
             w = te;
         } else {
@@ -517,7 +554,7 @@ ScriptConsentDialog::ScriptConsentDialog(const QString& language, const QString&
                                          const QString& interpreter, QWidget* parent)
     : QDialog(parent) {
     setWindowTitle(QStringLiteral("Run %1 Script?").arg(language));
-    resize(640, 480);
+    resizeToFit(*this, {640, 480});
     auto* layout = new QVBoxLayout(this);
     auto* text = new QLabel(
         QStringLiteral("This %1 script will run on your computer with your rights: it can read, change and "
@@ -625,7 +662,7 @@ TablesGraphsDialog::TablesGraphsDialog(
     bool explicitOutputs)
     : QDialog(parent) {
     setWindowTitle(QStringLiteral("%1 — Tables and Graphs").arg(QString::fromStdString(meta.display_name)));
-    resize(420, 360);
+    resizeToFit(*this, {420, 360});
 
     auto* layout = new QVBoxLayout(this);
     auto* scroll = new QScrollArea(this);
@@ -652,6 +689,13 @@ TablesGraphsDialog::TablesGraphsDialog(
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
+
+    // Wide enough for the longest name, next to the vertical scroll bar.
+    ensurePolished();
+    const auto m = layout->contentsMargins();
+    const int needed = box->sizeHint().width() + scroll->verticalScrollBar()->sizeHint().width() +
+                       2 * scroll->frameWidth() + m.left() + m.right();
+    resizeToFit(*this, {std::max(420, needed), 360});
 }
 
 std::vector<std::string> TablesGraphsDialog::enabledOutputs() const {
@@ -672,7 +716,7 @@ SaveResultsDialog::SaveResultsDialog(
     const st::model::Datasheet* target)
     : QDialog(parent) {
     setWindowTitle(QStringLiteral("%1 — Save Results to DataBook").arg(QString::fromStdString(meta.display_name)));
-    resize(460, 300);
+    resizeToFit(*this, {460, 300});
     if (target) {
         for (const auto& c : target->columns) existing_.push_back(c.name);
     }

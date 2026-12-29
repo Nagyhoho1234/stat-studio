@@ -61,16 +61,17 @@ set QT_QPA_PLATFORM=offscreen&& C:\statistics\build\msvc-local\bin\StatStudio.ex
 ```bat
 python tools\generate_spec_catalog.py --verify --statcli C:\statistics\build\msvc-local\bin\statcli.exe
 python tools\oracle_verify.py --statcli C:\statistics\build\msvc-local\bin\statcli.exe --report docs\ORACLE_REPORT.md
-tools\run_msvc.bat powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir C:\statistics\build\msvc-local -StageDir C:\statistics\build\stage
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir C:\statistics\build\msvc-local -StageDir C:\statistics\build\stage
 ```
 
-The tools take their locations from the environment when set: `ST_VCVARS`, `VCPKG_ROOT`, `ST_VCPKG_INSTALLED`, `ST_QT_DIR`, `ST_BUILD_ROOT`, `ST_STATCLI`, `ST_SPEC_DIR`. `package_smoke.ps1` refuses to empty a stage folder it did not create.
+The tools take their locations from the environment when set: `ST_VCVARS`, `VCPKG_ROOT`, `ST_VCPKG_INSTALLED`, `ST_QT_DIR`, `ST_BUILD_ROOT`, `ST_STATCLI`, `ST_SPEC_DIR`. `package_smoke.ps1` loads the Visual Studio environment itself, refuses to replace a stage folder it did not create, and replaces the old package only when the new one passes. Map data: U.S. Census Bureau and Natural Earth, see [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md).
 
 Current verified status:
-- **CTest**: `526 / 526` runnable tests passing (`1` optional external `.gwproj` sample test `SKIP`, `527` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.
+- **CTest**: `699 / 699` runnable tests passing on Windows (`1` optional external `.gwproj` sample test `SKIP`, `700` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.
+- **Linux** (Ubuntu, GCC) and **macOS** (Apple silicon, Clang): built with warnings as errors, `698 / 698` runnable tests passing (`1` optional external `.gwproj` sample test `SKIP`, `699` total), including the R and Python scripts.
 - **CLI / GUI self-tests**: `statcli.exe self-test` (`10 passed, 0 failed`, including `DOEFIT`); `StatStudio.exe --self-test` (`5 passed, 0 failed`).
 - **Exhaustive smoke & oracle** ([docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md)): `261 / 261` procedures smoke-verified + `60 / 60` SciPy/Statsmodels/NumPy/scikit-learn checks passing (`0 FAIL`, `0 SKIP`).
 - **Spec coverage**: `290 / 290` specs indexed, `261` registered procedures, `0` missing.
-- **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`25` files, `71.56 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
+- **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`25` files, `82.89 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
 
 See [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md) for changed results and known gaps, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md), and [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json) for full architectural, verification, and specification details.

@@ -1,6 +1,9 @@
 #include "spc_common.hpp"
 
+#include <array>
+#include <cctype>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -230,19 +233,49 @@ FTest f_test(double ms, double df, double ms_den, double df_den) {
     return t;
 }
 
+using NamedVariance = std::pair<std::string, double>;
+
+// Estimated variance components of a gage study. Negative estimates count as zero.
+struct GrrComponents {
+    double repeatability{0.0};
+    std::vector<NamedVariance> reproducibility;    // operators and other factors
+    std::vector<NamedVariance> part_interactions;  // of those factors with parts
+    std::vector<NamedVariance> parts;
+    bool interactions_in_reproducibility{true};    // otherwise a line of their own; part of R&R either way
+    std::optional<double> process_sigma;           // known total variation
+    double ndc_factor{1.41};
+    bool percent_of_rr{false};                     // add the %R&R column
+};
+
 Result<ProcedureOutput> make_grr_output(
     const std::string& id,
     const std::string& title,
-    double var_ev, double var_av, double var_int, double var_pv,
+    GrrComponents parts,
     double k_mult,
     std::optional<double> tol,
     std::vector<TableOutput> extra_tables = {}) {
-    var_ev = std::max(0.0, var_ev);
-    var_av = std::max(0.0, var_av);
-    var_int = std::max(0.0, var_int);
-    var_pv = std::max(0.0, var_pv);
-    const double var_op_total = var_av + var_int;
-    const double var_grr = var_ev + var_op_total;
+    const auto total = [](std::vector<NamedVariance>& list) {
+        double sum = 0.0;
+        for (auto& c : list) {
+            c.second = std::max(0.0, c.second);
+            sum += c.second;
+        }
+        return sum;
+    };
+    const double var_ev = std::max(0.0, parts.repeatability);
+    const double var_av = total(parts.reproducibility);
+    const double var_int = total(parts.part_interactions);
+    double var_pv = total(parts.parts);
+    const double var_op_total = parts.interactions_in_reproducibility ? var_av + var_int : var_av;
+    const double var_grr = var_ev + var_av + var_int;
+    if (parts.process_sigma) {
+        var_pv = *parts.process_sigma * *parts.process_sigma - var_grr;
+        if (!(var_pv >= 0.0)) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The process sigma is smaller than the estimated measurement error (" + fmt_num(std::sqrt(var_grr), 6) + ").");
+        }
+        parts.parts.clear();
+    }
     const double var_tv = var_grr + var_pv;
     if (!(var_tv > 0.0)) {
         return st::core::make_error(ErrorCode::InsufficientData,
@@ -250,20 +283,19 @@ Result<ProcedureOutput> make_grr_output(
     }
 
     const double sd_ev = std::sqrt(var_ev);
-    const double sd_av = std::sqrt(var_av);
-    const double sd_int = std::sqrt(var_int);
     const double sd_grr = std::sqrt(var_grr);
     const double sd_pv = std::sqrt(var_pv);
     const double sd_tv = std::sqrt(var_tv);
 
     // Not computable without measurement variation.
     const std::optional<double> ndc =
-        (sd_grr > 0.0) ? std::optional<double>(std::max(1.0, std::floor(1.41 * sd_pv / sd_grr))) : std::nullopt;
+        (sd_grr > 0.0) ? std::optional<double>(std::max(1.0, std::floor(parts.ndc_factor * sd_pv / sd_grr))) : std::nullopt;
 
     TableOutput vt;
     vt.key = "components";
     vt.title = "Gage R&R Variance Components";
     vt.headers = {"Source", "Variance", "%Contrib", "StdDev", "StudyVar (" + fmt_num(k_mult, 2) + "*SD)", "%StudyVar", "%Tolerance"};
+    if (parts.percent_of_rr) vt.headers.push_back("%R&R");
     auto add_row = [&](const std::string& name, double var_c, double sd_c) {
         const double pct_c = (var_tv > 0.0) ? 100.0 * var_c / var_tv : 0.0;
         const double sv = k_mult * sd_c;
@@ -271,15 +303,27 @@ Result<ProcedureOutput> make_grr_output(
         CellValue pct_tol = std::monostate{};
         if (tol && *tol > 0.0) pct_tol = 100.0 * sv / *tol;
         vt.rows.push_back({name, var_c, pct_c, sd_c, sv, pct_sv, pct_tol});
+        if (parts.percent_of_rr) {
+            const bool within = name[0] == ' ' && !name.starts_with("    Parts:") && var_grr > 0.0;
+            vt.rows.back().push_back(within ? CellValue{100.0 * var_c / var_grr} : CellValue{std::monostate{}});
+        }
     };
     add_row("Total Gage R&R", var_grr, sd_grr);
     add_row("  Repeatability (EV)", var_ev, sd_ev);
-    add_row("  Reproducibility (AV+Int)", var_op_total, std::sqrt(var_op_total));
-    if (var_av > 0.0 || var_int > 0.0) {
-        add_row("    Operator (AV)", var_av, sd_av);
-        if (var_int > 0.0) add_row("    Part x Operator", var_int, sd_int);
+    add_row(parts.interactions_in_reproducibility ? "  Reproducibility (AV+Int)" : "  Reproducibility", var_op_total,
+            std::sqrt(var_op_total));
+    const auto add_rows = [&](const std::vector<NamedVariance>& list, const std::string& indent) {
+        for (const auto& [name, v] : list) add_row(indent + name, v, std::sqrt(v));
+    };
+    add_rows(parts.reproducibility, "    ");
+    if (parts.interactions_in_reproducibility) {
+        add_rows(parts.part_interactions, "    ");
+    } else if (!parts.part_interactions.empty()) {
+        add_row("  Interactions with Parts", var_int, std::sqrt(var_int));
+        add_rows(parts.part_interactions, "    ");
     }
     add_row("Part-to-Part (PV)", var_pv, sd_pv);
+    if (parts.parts.size() > 1) add_rows(parts.parts, "    Parts: ");
     add_row("Total Variation (TV)", var_tv, sd_tv);
 
     const double pct_grr_sv = (sd_tv > 0.0) ? 100.0 * sd_grr / sd_tv : 0.0;
@@ -299,6 +343,17 @@ Result<ProcedureOutput> make_grr_output(
     if (ndc) {
         out.scalars["ndc"] = *ndc;
         vt.footnotes.push_back("Number of distinct categories (ndc): " + fmt_num(*ndc, 6));
+        const double spread = k_mult * sd_grr;
+        if (parts.percent_of_rr && tol) {
+            // Observed part variation replaced by the tolerance less the measurement error.
+            if (*tol > spread) {
+                const double alt = std::max(1.0, std::floor(std::sqrt(2.0) * std::sqrt(*tol * *tol - spread * spread) / spread));
+                out.scalars["ndc_tolerance"] = alt;
+                vt.footnotes.push_back("Number of distinct categories based on the tolerance: " + fmt_num(alt, 6));
+            } else {
+                vt.footnotes.push_back("The measurement error is wider than the tolerance, so ndc cannot be based on it.");
+            }
+        }
     } else {
         out.warnings.push_back("Repeated measurements are identical. The gage resolution may be too coarse to show "
                                "measurement error, and the number of distinct categories is not computable.");
@@ -330,6 +385,16 @@ Result<ProcedureOutput> make_grr_output(
     plot.ref_lines.push_back({true, 30.0, "30% Marginal", "#DC2626", "dash"});
     out.plots.push_back(std::move(plot));
     return out;
+}
+
+// Study of operators and parts only.
+GrrComponents crossed_components(double var_ev, double var_av, double var_int, double var_pv) {
+    GrrComponents c;
+    c.repeatability = var_ev;
+    if (var_av > 0.0 || var_int > 0.0) c.reproducibility.push_back({"Operator (AV)", var_av});
+    if (var_int > 0.0) c.part_interactions.push_back({"Part x Operator", var_int});
+    c.parts.push_back({"Part", var_pv});
+    return c;
 }
 
 // =============================================================================
@@ -537,7 +602,7 @@ public:
             anova.footnotes.push_back("Part x Operator interaction pooled into error term (p > " + fmt_num(alpha_int, 3) + ").");
         }
 
-        return make_grr_output("GAGE_ANOVA", "Gage R&R (ANOVA Method)", var_ev, var_av, var_int, var_pv,
+        return make_grr_output("GAGE_ANOVA", "Gage R&R (ANOVA Method)", crossed_components(var_ev, var_av, var_int, var_pv),
                                k_mult, tol, {std::move(anova)});
     }
 };
@@ -621,7 +686,7 @@ public:
         const double pv = range_of_means(gd.unique_parts, gd.parts) / d2_star(gd.a, 1);
 
         return make_grr_output("GAGE_AVGRANGE", "Gage R&R (Average and Range)",
-                               ev * ev, std::max(0.0, av2), 0.0, pv * pv, k_mult, tol);
+                               crossed_components(ev * ev, av2, 0.0, pv * pv), k_mult, tol);
     }
 };
 
@@ -693,22 +758,411 @@ public:
         const double var_pv = std::max(0.0, sd_tv * sd_tv - sd_grr * sd_grr);
 
         return make_grr_output("GAGE_RANGE", "Gage R&R (Range Method)",
-                               sd_grr * sd_grr, 0.0, 0.0, var_pv, k_mult, tol);
+                               crossed_components(sd_grr * sd_grr, 0.0, 0.0, var_pv), k_mult, tol);
     }
 };
 
 // =============================================================================
-// 5. GAGE_GLM — Gage R&R for Unbalanced Designs (OLS/GLM Type III)
+// 5. GAGE_GLM — Gage R&R from a general linear model, for unbalanced and nested studies
 // =============================================================================
+struct GlmFactor {
+    std::string name;
+    std::vector<int> level;  // of each reading
+    int levels{0};
+    bool fixed{false};
+};
+
+// "A*B" crosses factors, "C(B A)" nests C within the combinations of B and A. Both have one
+// column per combination of all factors involved; they differ in the terms fitted besides them.
+struct GlmEffect {
+    std::vector<size_t> own;     // sorted factor numbers
+    std::vector<size_t> within;
+    std::vector<size_t> all;     // own and within
+    bool fixed{false};           // no random factor is involved
+    std::string name;
+};
+
+constexpr size_t kOperator = 0;
+constexpr size_t kPart = 1;
+
+std::string factor_letter(size_t f) { return std::string(1, static_cast<char>('A' + f)); }
+
+std::optional<size_t> factor_of_letter(char c, size_t count) {
+    const char up = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (up < 'A' || static_cast<size_t>(up - 'A') >= count) return std::nullopt;
+    return static_cast<size_t>(up - 'A');
+}
+
+// Reads the effects of the model: terms separated by commas, semicolons, line breaks or blanks.
+Result<std::vector<GlmEffect>> parse_effects(const std::string& text, const std::vector<GlmFactor>& factors) {
+    const auto bad = [&](const std::string& term, const std::string& why) {
+        std::string legend;
+        for (size_t f = 0; f < factors.size(); ++f) legend += (f ? ", " : "") + factor_letter(f) + " = " + factors[f].name;
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "Effects: '" + term + "' " + why + ". Write terms such as A, A*C or C(B A), with " + legend + ".");
+    };
+    std::vector<std::string> terms(1);
+    int depth = 0;
+    for (char c : text) {
+        if (c == '(') ++depth;
+        if (c == ')') --depth;
+        const bool blank = std::isspace(static_cast<unsigned char>(c)) != 0;
+        if (depth <= 0 && (c == ',' || c == ';' || blank)) terms.emplace_back();
+        else terms.back() += c;
+    }
+    std::erase(terms, std::string());
+
+    std::vector<GlmEffect> out;
+    std::set<std::vector<size_t>> seen;
+    for (const auto& term : terms) {
+        GlmEffect e;
+        const size_t open = term.find('(');
+        const std::string head = term.substr(0, open);
+        std::string nest;
+        if (open != std::string::npos) {
+            if (term.back() != ')' || term.find('(', open + 1) != std::string::npos) return bad(term, "has unmatched parentheses");
+            nest = term.substr(open + 1, term.size() - open - 2);
+        } else if (term.find(')') != std::string::npos) {
+            return bad(term, "has unmatched parentheses");
+        }
+        for (size_t i = 0; i < head.size(); ++i) {
+            const bool letter_expected = i % 2 == 0;
+            const auto f = factor_of_letter(head[i], factors.size());
+            if (letter_expected ? !f.has_value() : head[i] != '*') return bad(term, "is not a valid term");
+            if (letter_expected) e.own.push_back(*f);
+        }
+        if (head.size() % 2 == 0) return bad(term, "is not a valid term");
+        for (char c : nest) {
+            if (c == ' ' || c == ',' || c == '*' || c == '\t') continue;
+            const auto f = factor_of_letter(c, factors.size());
+            if (!f) return bad(term, "is not a valid term");
+            e.within.push_back(*f);
+        }
+        if (open != std::string::npos && e.within.empty()) return bad(term, "names no factor in parentheses");
+        std::sort(e.own.begin(), e.own.end());
+        std::sort(e.within.begin(), e.within.end());
+        std::merge(e.own.begin(), e.own.end(), e.within.begin(), e.within.end(), std::back_inserter(e.all));
+        if (std::adjacent_find(e.all.begin(), e.all.end()) != e.all.end()) return bad(term, "uses a factor twice");
+        if (!seen.insert(e.all).second) return bad(term, "describes the same groups of data as another term");
+        e.fixed = std::all_of(e.all.begin(), e.all.end(), [&](size_t f) { return factors[f].fixed; });
+        for (size_t f : e.own) e.name += (e.name.empty() ? "" : " x ") + factors[f].name;
+        std::string inside;
+        for (size_t f : e.within) inside += (inside.empty() ? "" : " ") + factors[f].name;
+        if (!inside.empty()) e.name += "(" + inside + ")";
+        out.push_back(std::move(e));
+    }
+    if (out.empty()) return st::core::make_error(ErrorCode::InvalidArgument, "Effects: enter at least one term.");
+    return out;
+}
+
+struct GlmComponents {
+    struct Row { double ss{0.0}; int df{0}; FTest test; double variance{0.0}; };  // variance: random effects only
+    std::vector<Row> effects;
+    double ss_error{0.0}, ss_total{0.0}, ms_error{0.0};
+    int df_error{0};
+    bool exact_tests{true};
+    bool negative{false};
+};
+
+// Orthonormal basis of the columns of `x` that is orthogonal to the orthonormal columns `base`.
+Eigen::MatrixXd added_basis(const Eigen::MatrixXd& base, const Eigen::MatrixXd& x) {
+    Eigen::MatrixXd r = x;
+    for (int pass = 0; pass < 2 && base.cols() > 0; ++pass) r -= base * (base.transpose() * r);
+    for (Eigen::Index j = 0; j < r.cols(); ++j) {  // what is left of a redundant column is rounding noise
+        if (r.col(j).norm() < 1e-9 * x.col(j).norm()) r.col(j).setZero();
+    }
+    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(r);
+    qr.setThreshold(1e-9);
+    const Eigen::Index rank = r.squaredNorm() > 0.0 ? qr.rank() : 0;
+    return qr.householderQ() * Eigen::MatrixXd::Identity(x.rows(), rank);
+}
+
+// Variance components by equating sums of squares to their expectations (Henderson's method 3).
+// Each effect is adjusted for every other effect that does not contain all of its factors, which
+// also removes the fixed effects, so the estimates are unbiased for unbalanced data as well.
+Result<GlmComponents> fit_components(const std::vector<GlmFactor>& factors, const std::vector<GlmEffect>& effects,
+                                     const std::vector<double>& values, const JobContext& job) {
+    const size_t ne = effects.size();
+    std::vector<size_t> used;
+    for (const auto& e : effects) used.insert(used.end(), e.all.begin(), e.all.end());
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+
+    // The design is constant within a combination of all factors, so cell means suffice.
+    struct Cell { std::vector<int> key; double n{0.0}; double sum{0.0}; };
+    std::map<std::vector<int>, size_t> index;
+    std::vector<Cell> cells;
+    std::vector<size_t> cell_of(values.size());
+    const double g_mean = st::math::compute_summary_stats(values).mean;
+    for (size_t i = 0; i < values.size(); ++i) {
+        std::vector<int> key(factors.size(), 0);
+        for (size_t f : used) key[f] = factors[f].level[i];
+        const auto [it, added] = index.emplace(key, cells.size());
+        if (added) cells.push_back({key});
+        cell_of[i] = it->second;
+        cells[it->second].n += 1.0;
+        cells[it->second].sum += values[i] - g_mean;
+    }
+    GlmComponents out;
+    double ss_pure = 0.0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const Cell& c = cells[cell_of[i]];
+        const double dev = values[i] - g_mean;
+        out.ss_total += dev * dev;
+        ss_pure += (dev - c.sum / c.n) * (dev - c.sum / c.n);
+    }
+
+    const auto m = static_cast<Eigen::Index>(cells.size());
+    std::vector<Eigen::MatrixXd> Z(ne);
+    Eigen::Index columns = 1;
+    std::vector<std::vector<Eigen::Index>> group(ne, std::vector<Eigen::Index>(cells.size()));
+    std::vector<Eigen::Index> groups(ne);
+    for (size_t e = 0; e < ne; ++e) {
+        std::map<std::vector<int>, Eigen::Index> level;
+        for (size_t c = 0; c < cells.size(); ++c) {
+            std::vector<int> key;
+            for (size_t f : effects[e].all) key.push_back(cells[c].key[f]);
+            group[e][c] = level.emplace(key, static_cast<Eigen::Index>(level.size())).first->second;
+        }
+        groups[e] = static_cast<Eigen::Index>(level.size());
+        if (groups[e] < 2) {
+            return st::core::make_error(ErrorCode::InsufficientData, "The effect of " + effects[e].name + " needs at least 2 levels.");
+        }
+        columns += groups[e];
+    }
+    if (columns > 1500 || m * columns > 5'000'000) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "The model has " + std::to_string(columns) + " columns for " + std::to_string(m) +
+            " combinations of factor levels, which is too large for this procedure.");
+    }
+    Eigen::VectorXd y(m);
+    Eigen::MatrixXd one(m, 1);
+    for (Eigen::Index i = 0; i < m; ++i) {
+        const Cell& c = cells[static_cast<size_t>(i)];
+        y(i) = c.sum / std::sqrt(c.n);
+        one(i, 0) = std::sqrt(c.n);
+    }
+    for (size_t e = 0; e < ne; ++e) {
+        Z[e] = Eigen::MatrixXd::Zero(m, groups[e]);
+        for (Eigen::Index i = 0; i < m; ++i) Z[e](i, group[e][static_cast<size_t>(i)]) = one(i, 0);
+    }
+    const auto basis = [&](const auto& include) {
+        std::vector<const Eigen::MatrixXd*> blocks = {&one};
+        for (size_t e = 0; e < ne; ++e) if (include(e)) blocks.push_back(&Z[e]);
+        Eigen::Index cols = 0, at = 0;
+        for (const auto* b : blocks) cols += b->cols();
+        Eigen::MatrixXd x(m, cols);
+        for (const auto* b : blocks) {
+            x.middleCols(at, b->cols()) = *b;
+            at += b->cols();
+        }
+        return added_basis(Eigen::MatrixXd(m, 0), x);
+    };
+
+    const double noise = noise_floor(values);
+    const auto clean = [&](double ss) { return ss <= noise ? 0.0 : ss; };
+    const Eigen::MatrixXd full = basis([](size_t) { return true; });
+    const Eigen::VectorXd fitted = full * (full.transpose() * y);
+    out.ss_total = clean(out.ss_total);
+    out.ss_error = clean(ss_pure + (y - fitted).squaredNorm());
+    out.df_error = static_cast<int>(static_cast<Eigen::Index>(values.size()) - full.cols());
+    if (out.df_error <= 0) {
+        return st::core::make_error(ErrorCode::InsufficientData,
+            "The model uses up all observations, so repeatability cannot be estimated. Repeat measurements or leave out effects.");
+    }
+    out.ms_error = out.ss_error / out.df_error;
+
+    std::vector<size_t> random;
+    for (size_t e = 0; e < ne; ++e) if (!effects[e].fixed) random.push_back(e);
+    const auto nr = static_cast<Eigen::Index>(random.size());
+    out.effects.resize(ne);
+    Eigen::MatrixXd coef = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(ne), nr);  // E[SS] = df s^2 + coef * components
+    for (size_t e = 0; e < ne; ++e) {
+        job.throw_if_cancelled();
+        const auto& mine = effects[e].all;
+        const Eigen::MatrixXd base = basis([&](size_t f) {
+            return f != e && !std::includes(effects[f].all.begin(), effects[f].all.end(), mine.begin(), mine.end());
+        });
+        const Eigen::MatrixXd q = added_basis(base, Z[e]);
+        if (q.cols() == 0) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The effect of " + effects[e].name + " cannot be separated from the other effects with these data.");
+        }
+        out.effects[e].df = static_cast<int>(q.cols());
+        out.effects[e].ss = clean((q.transpose() * y).squaredNorm());
+        for (Eigen::Index r = 0; r < nr; ++r) {
+            const double c = (q.transpose() * Z[random[static_cast<size_t>(r)]]).squaredNorm();
+            coef(static_cast<Eigen::Index>(e), r) = c > 1e-9 * static_cast<double>(values.size()) ? c : 0.0;
+        }
+    }
+
+    // Mean squares of the random effects and of error: E[MS] = expect * (components, s^2).
+    Eigen::MatrixXd expect = Eigen::MatrixXd::Zero(nr + 1, nr + 1);
+    Eigen::VectorXd ms(nr + 1), ms_df(nr + 1);
+    for (Eigen::Index r = 0; r < nr; ++r) {
+        const size_t e = random[static_cast<size_t>(r)];
+        const double df = out.effects[e].df;
+        expect.block(r, 0, 1, nr) = coef.row(static_cast<Eigen::Index>(e)) / df;
+        expect(r, nr) = 1.0;
+        ms(r) = out.effects[e].ss / df;
+        ms_df(r) = df;
+    }
+    expect(nr, nr) = 1.0;
+    ms(nr) = out.ms_error;
+    ms_df(nr) = out.df_error;
+    const Eigen::FullPivLU<Eigen::MatrixXd> lu(expect);
+    if (!lu.isInvertible()) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "The variance components cannot be separated with these data. Leave out an effect.");
+    }
+    const Eigen::VectorXd component = lu.solve(ms);
+    for (Eigen::Index r = 0; r < nr; ++r) {
+        out.effects[random[static_cast<size_t>(r)]].variance = component(r);
+        out.negative = out.negative || component(r) < 0.0;
+    }
+
+    // F tests: the denominator is the combination of mean squares that has the same expectation
+    // when the effect is absent; its degrees of freedom follow Satterthwaite.
+    const Eigen::FullPivLU<Eigen::MatrixXd> lu_t(expect.transpose());
+    for (size_t e = 0; e < ne; ++e) {
+        auto& row = out.effects[e];
+        Eigen::VectorXd goal(nr + 1);
+        goal.head(nr) = coef.row(static_cast<Eigen::Index>(e)).transpose() / row.df;
+        goal(nr) = 1.0;
+        for (Eigen::Index r = 0; r < nr; ++r) if (random[static_cast<size_t>(r)] == e) goal(r) = 0.0;
+        const Eigen::VectorXd w = lu_t.solve(goal);
+        double den = 0.0, spread = 0.0;
+        int terms = 0;
+        for (Eigen::Index r = 0; r <= nr; ++r) {
+            if (std::abs(w(r)) < 1e-9) continue;
+            ++terms;
+            den += w(r) * ms(r);
+            spread += w(r) * ms(r) * w(r) * ms(r) / ms_df(r);
+        }
+        if (terms > 1) out.exact_tests = false;
+        double den_df = spread > 0.0 ? den * den / spread : 0.0;
+        if (den == 0.0) den_df = out.df_error;
+        row.test = den >= 0.0 ? f_test(row.ss / row.df, row.df, den, den_df) : FTest{};
+        row.test.ms = row.ss / row.df;
+    }
+    return out;
+}
+
+PlotSeries point_series(const std::string& name, const std::string& color, bool line, bool markers) {
+    PlotSeries s;
+    s.name = name;
+    s.kind = line ? PlotKind::Line : PlotKind::Scatter;
+    s.color = color;
+    s.show_line = line;
+    s.show_markers = markers;
+    return s;
+}
+
+// Run chart, operator and part plot, R&R plot and box plot of the readings.
+void add_study_plots(ProcedureOutput& out, const std::vector<GageReading>& readings) {
+    static const std::array<const char*, 6> kColors = {"#2563EB", "#DC2626", "#16A34A", "#D97706", "#7C3AED", "#0891B2"};
+    std::map<std::string, std::map<std::string, std::vector<double>>> by_op;  // operator -> part -> values
+    std::map<std::string, double> part_x;
+    double mean = 0.0;
+    for (const auto& r : readings) {
+        by_op[r.op][r.part].push_back(r.value);
+        part_x.emplace(r.part, 0.0);
+        mean += r.value / static_cast<double>(readings.size());
+    }
+    double next = 0.0;
+    for (auto& [part, x] : part_x) x = ++next;
+
+    PlotSpec run, ops, rr, box;
+    run.key = "run_chart";
+    run.title = "Run Chart";
+    run.x_label = "Measurement (grouped by operator and part)";
+    run.y_label = "Measurement";
+    run.ref_lines.push_back({true, mean, "Mean = " + fmt_num(mean, 6), "#16A34A", "solid"});
+    ops.key = "operator_part";
+    ops.title = "Gage Measurements by Operator";
+    ops.x_label = "Part";
+    ops.y_label = "Average Measurement";
+    rr.key = "rr_plot";
+    rr.title = "R&R Plot";
+    rr.x_label = "Part (grouped by operator)";
+    rr.y_label = "Deviation from Overall Mean";
+    rr.ref_lines.push_back({true, 0.0, "", "#64748B", "solid"});
+    box.key = "box_plot";
+    box.title = "Box-and-Whisker Plot by Operator";
+    box.kind = PlotKind::BoxWhisker;
+    box.x_label = "Operator";
+    box.y_label = "Measurement";
+    PlotSeries boxes, outside = point_series("Outside points", "#DC2626", false, true);
+    boxes.name = "Operator";
+    boxes.kind = PlotKind::BoxWhisker;
+
+    double run_x = 0.0, rr_x = 0.0, op_number = 0.0;
+    size_t colour = 0;
+    for (const auto& [op, parts] : by_op) {
+        const std::string color = kColors[colour++ % kColors.size()];
+        auto run_s = point_series(op, color, false, true), op_s = point_series(op, color, true, true);
+        auto rr_s = point_series(op, color, false, true), bar = point_series(op + " average", color, true, false);
+        std::vector<double> all;
+        const double rr_start = rr_x + 1.0;
+        for (const auto& [part, values] : parts) {
+            const auto s = st::math::compute_summary_stats(values);
+            op_s.x.push_back(part_x[part]);
+            op_s.y.push_back(s.mean);
+            op_s.labels.push_back(part);
+            rr_x += 1.0;
+            for (double v : values) {
+                run_s.x.push_back(run_x += 1.0);
+                run_s.y.push_back(v);
+                run_s.labels.push_back(part);
+                rr_s.x.push_back(rr_x);
+                rr_s.y.push_back(v - mean);
+                rr_s.labels.push_back(part);
+                all.push_back(v);
+            }
+        }
+        const auto s = st::math::compute_summary_stats(all);
+        bar.x = {rr_start - 0.4, rr_x + 0.4};
+        bar.y = {s.mean - mean, s.mean - mean};
+        rr_x += 1.0;
+        double lo = s.q3, hi = s.q1;  // whiskers: extreme values inside the 1.5 IQR fences
+        const double fence = 1.5 * (s.q3 - s.q1);
+        op_number += 1.0;
+        for (double v : all) {
+            if (v < s.q1 - fence || v > s.q3 + fence) {
+                outside.x.push_back(op_number);
+                outside.y.push_back(v);
+            } else {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+        }
+        boxes.x.push_back(op_number);
+        boxes.y.push_back(s.mean);
+        boxes.lower.push_back(s.q1);
+        boxes.upper.push_back(s.q3);
+        boxes.extra.push_back(s.median);
+        boxes.size.push_back(std::min(lo, s.q1));
+        boxes.z.push_back(std::max(hi, s.q3));
+        boxes.labels.push_back(op);
+        run.series.push_back(std::move(run_s));
+        ops.series.push_back(std::move(op_s));
+        rr.series.push_back(std::move(rr_s));
+        rr.series.push_back(std::move(bar));
+    }
+    box.series.push_back(std::move(boxes));
+    if (!outside.x.empty()) box.series.push_back(std::move(outside));
+    for (auto* p : {&run, &ops, &rr, &box}) out.plots.push_back(std::move(*p));
+}
+
 class GageGlmProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return {
             "GAGE_GLM", "Gage R&R (GLM Method)",
             "SPC/Gage Studies/Gage R&R (GLM)", "SPC",
-            "Gage R&R variance components from a general linear model (Henderson method 3), for balanced and unbalanced studies.",
+            "Gage R&R variance components from a general linear model (Henderson method 3), for balanced and unbalanced studies, with additional crossed or nested factors.",
             "Gage Studies - GLM Method.md",
-            {"spc", "gage", "grr", "glm", "unbalanced"},
+            {"spc", "gage", "grr", "glm", "unbalanced", "nested"},
             {"GRR_GLM"}
         };
     }
@@ -717,7 +1171,9 @@ public:
         return {
             {"Measurement", "Measurement Column(s)", InputKind::NumericColumnList, true, "Measured values. One column, or several columns with one row per part.", ""},
             {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
-            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator IDs. Leave blank with one row per part.", ""}
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator IDs. Leave blank with one row per part.", ""},
+            {"Factors", "Additional Factors", InputKind::AnyColumnList, false,
+             "Other factors varied in the study. They get the letters C, D, ... in this order; A is the operator and B the part.", ""}
         };
     }
 
@@ -727,27 +1183,183 @@ public:
             {"StudyVarMult", "Study Variation Multiplier", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."},
             {"Tolerance", "Tolerance (optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."},
             {"IncludeInteraction", "Include Part x Operator Interaction", OptionKind::Bool, false, 0.0, 0.0, false, {},
-             "Estimates the interaction separately; needs repeated trials."}
+             "Estimates the interaction separately; needs repeated trials. Not used when Effects are entered."},
+            {"Effects", "Effects", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Terms of the model by factor letter, separated by commas: A (operator), B (part), C, D, ... (additional factors); "
+             "A*B for an interaction; C(B) for C nested within B; C(B A) within combinations. Blank: main effects of all factors."},
+            {"FixedFactors", "Fixed Factors", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Letters of the factors whose levels are not a random sample. Their effects are removed but are no source of variation."},
+            {"ProcessSigma", "Process Sigma (optional)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Known process standard deviation: replaces the estimated total variation, and part variation follows from it."},
+            {"InteractionsInReproducibility", "Include Interactions with Parts in Reproducibility", OptionKind::Bool, true, 0.0, 0.0,
+             false, {}, "Off: shown as a separate line. Total R&R contains them either way."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {{"anova", "ANOVA Table", OutputKind::Table, true, {}},
                 {"components", "Variance Components", OutputKind::Table, true, {}},
-                {"plot", "Study Variation Chart", OutputKind::Plot, true, {}}};
+                {"plot", "Study Variation Chart", OutputKind::Plot, true, {}},
+                {"run_chart", "Run Chart", OutputKind::Plot, true, {}},
+                {"operator_part", "Operator and Part Plot", OutputKind::Plot, true, {}},
+                {"rr_plot", "R&R Plot", OutputKind::Plot, true, {}},
+                {"box_plot", "Box-and-Whisker Plot", OutputKind::Plot, true, {}}};
     }
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req);
-        if (!gd_res) return gd_res.error();
-        const auto& gd = *gd_res;
         OptionReader opt(req);
         const double k_mult = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
         const auto tol = opt.optional_positive("Tolerance");
+        const auto process_sigma = opt.optional_positive("ProcessSigma");
         const bool interaction = opt.flag("IncludeInteraction", false);
-        if (opt.failed()) return opt.error();
+        const bool pooled = opt.flag("InteractionsInReproducibility", true);
+        const std::string effects_text = option_text(req, "Effects");
+        const std::string fixed_text = option_text(req, "FixedFactors");
+        const auto given = [](const std::string& s) { return s.find_first_not_of(" \t\r\n,;") != std::string::npos; };
+        const auto factor_names = req.input_list("Factors");
 
+        auto readings = read_gage_study(db, req);
+        if (!readings) return readings.error();
+        std::vector<TableOutput> tables;
+        std::vector<std::string> warnings;
+        Result<GrrComponents> parts = GrrComponents{};
+        if (factor_names.empty() && !given(effects_text) && !given(fixed_text)) {
+            if (opt.failed()) return opt.error();
+            auto gd = extract_gage_data(db, req);
+            if (!gd) return gd.error();
+            parts = crossed_study(*gd, interaction, tables);
+        } else {
+            parts = general_study(db, req, *readings, factor_names, given(effects_text) ? effects_text : std::string(),
+                                  fixed_text, interaction, opt, tables, warnings, job);
+        }
+        if (!parts) return parts.error();
+        parts->interactions_in_reproducibility = pooled;
+        parts->process_sigma = process_sigma;
+        parts->ndc_factor = std::sqrt(2.0);
+        parts->percent_of_rr = true;
+        auto out = make_grr_output("GAGE_GLM", "Gage R&R (GLM Method)", std::move(*parts), k_mult, tol, std::move(tables));
+        if (!out) return out.error();
+        out->warnings.insert(out->warnings.end(), warnings.begin(), warnings.end());
+        add_study_plots(*out, *readings);
+        return out;
+    }
+
+private:
+    static Result<GrrComponents> general_study(const DataBook& db, const ProcedureRequest& req,
+                                               std::vector<GageReading>& readings, const std::vector<std::string>& factor_names,
+                                               std::string effects_text, const std::string& fixed_text, bool interaction,
+                                               OptionReader& opt, std::vector<TableOutput>& tables,
+                                               std::vector<std::string>& warnings, const JobContext& job) {
+        if (req.input_list("Measurement").size() > 1 || (req.input_str("Measurement").empty() && req.input_list("Data").size() > 1)) {
+            if (!factor_names.empty()) {
+                return st::core::make_error(ErrorCode::InvalidArgument,
+                    "Additional factors need one row per measurement, with a single Measurement column.");
+            }
+        }
+        if (factor_names.size() > 24) {
+            return st::core::make_error(ErrorCode::InvalidArgument, "At most 24 additional factors are possible.");
+        }
+        std::vector<const st::model::Column*> cols;
+        for (const auto& name : factor_names) {
+            const auto* c = db.resolve_column(name);
+            if (!c) return st::core::make_error(ErrorCode::InvalidArgument, "Column not found: " + name);
+            cols.push_back(c);
+        }
+        const size_t before = readings.size();
+        std::erase_if(readings, [&](const GageReading& r) {
+            return std::any_of(cols.begin(), cols.end(), [&](const auto* c) { return r.row >= c->size() || c->is_missing(r.row); });
+        });
+        if (readings.size() < before) {
+            warnings.push_back(std::to_string(before - readings.size()) + " measurement(s) with a missing factor level were left out.");
+        }
+        if (readings.size() < 4) return st::core::make_error(ErrorCode::InsufficientData, "Need at least 4 measurements.");
+
+        std::vector<GlmFactor> factors(2 + cols.size());
+        std::vector<double> values;
+        std::vector<std::map<std::string, int>> codes(factors.size());
+        for (const auto& r : readings) {
+            values.push_back(r.value);
+            for (size_t f = 0; f < factors.size(); ++f) {
+                const std::string code = f == kOperator ? r.op : f == kPart ? r.part : cols[f - 2]->as_string(r.row);
+                factors[f].level.push_back(codes[f].emplace(code, static_cast<int>(codes[f].size())).first->second);
+            }
+        }
+        for (size_t f = 0; f < factors.size(); ++f) {
+            factors[f].name = f == kOperator ? "Operator" : f == kPart ? "Part" : cols[f - 2]->name;
+            factors[f].levels = static_cast<int>(codes[f].size());
+        }
+        for (char c : fixed_text) {
+            if (c == ' ' || c == ',' || c == ';' || c == '\t') continue;
+            const auto f = factor_of_letter(c, factors.size());
+            if (!f) opt.fail(std::string("FixedFactors: '") + c + "' is not the letter of a factor in this study.");
+            else if (*f == kPart) opt.fail("Parts must be a random factor: part-to-part variation is what the gage is compared with.");
+            else factors[*f].fixed = true;
+        }
+        if (opt.failed()) return opt.error();
+        if (effects_text.empty()) {
+            effects_text = interaction ? "A,B,A*B" : "A,B";
+            for (size_t f = 2; f < factors.size(); ++f) effects_text += "," + factor_letter(f);
+        }
+        auto effects = parse_effects(effects_text, factors);
+        if (!effects) return effects.error();
+        const auto is_part = [](const GlmEffect& e) { return e.own.size() == 1 && e.own[0] == kPart; };
+        if (std::none_of(effects->begin(), effects->end(), is_part)) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "Effects: include the parts, as B or nested, for example B(A).");
+        }
+        for (size_t f = 0; f < factors.size(); ++f) {
+            const bool used = std::any_of(effects->begin(), effects->end(), [&](const GlmEffect& e) {
+                return std::find(e.all.begin(), e.all.end(), f) != e.all.end();
+            });
+            if (!used) warnings.push_back("Factor " + factor_letter(f) + " (" + factors[f].name + ") is in no effect, so its variation counts as repeatability.");
+        }
+
+        auto fit = fit_components(factors, *effects, values, job);
+        if (!fit) return fit.error();
+
+        TableOutput anova;
+        anova.key = "anova";
+        anova.title = "ANOVA Table (each effect adjusted for the effects that do not contain it)";
+        anova.headers = {"Source", "DF", "SS", "MS", "F", "p-value"};
+        GrrComponents parts;
+        parts.repeatability = fit->ms_error;
+        std::string fixed_names, legend;
+        for (size_t f = 0; f < factors.size(); ++f) {
+            legend += (f ? ", " : "Factors: ") + factor_letter(f) + " = " + factors[f].name + " (" +
+                      std::to_string(factors[f].levels) + " levels, " + (factors[f].fixed ? "fixed" : "random") + ")";
+        }
+        for (size_t e = 0; e < effects->size(); ++e) {
+            const auto& effect = (*effects)[e];
+            const auto& row = fit->effects[e];
+            anova.rows.push_back({effect.name, static_cast<int64_t>(row.df), row.ss, row.test.ms, row.test.f, row.test.p});
+            if (effect.all.size() == 1 && row.df < factors[effect.all[0]].levels - 1) {
+                warnings.push_back("The design is not connected: the levels of " + effect.name +
+                                   " can only be compared within groups of data, which leaves " + std::to_string(row.df) + " degrees of freedom.");
+            }
+            if (effect.fixed) fixed_names += (fixed_names.empty() ? "" : ", ") + effect.name;
+            else if (is_part(effect)) parts.parts.push_back({effect.name, row.variance});
+            else if (std::find(effect.own.begin(), effect.own.end(), kPart) != effect.own.end()) parts.part_interactions.push_back({effect.name, row.variance});
+            else parts.reproducibility.push_back({effect.name, row.variance});
+        }
+        anova.rows.push_back({"Repeatability (Error)", static_cast<int64_t>(fit->df_error), fit->ss_error, fit->ms_error,
+                              std::monostate{}, std::monostate{}});
+        anova.rows.push_back({"Total (Corr.)", static_cast<int64_t>(values.size() - 1), fit->ss_total, std::monostate{},
+                              std::monostate{}, std::monostate{}});
+        anova.footnotes.push_back(legend + ".");
+        if (!fit->exact_tests) {
+            anova.footnotes.push_back("Some F-ratios use a combination of mean squares as denominator (Satterthwaite) and are approximate.");
+        }
+        if (fit->negative) anova.footnotes.push_back("Negative estimates of variance components were set to zero.");
+        tables.push_back(std::move(anova));
+        if (!fixed_names.empty()) {
+            warnings.push_back("Fixed effects (" + fixed_names + ") are removed from the data and are not counted in R&R or in the total variation.");
+        }
+        return parts;
+    }
+
+    // Operators and parts only, crossed.
+    static Result<GrrComponents> crossed_study(const GageData& gd, bool interaction, std::vector<TableOutput>& tables) {
         if (gd.b < 2) {
             return st::core::make_error(ErrorCode::InsufficientData, "Need at least 2 operators to estimate reproducibility.");
         }
@@ -859,8 +1471,8 @@ public:
         }
         anova.rows.push_back({"Repeatability (Error)", static_cast<int64_t>(df_err), ss_err, var_ev, std::monostate{}, std::monostate{}});
 
-        return make_grr_output("GAGE_GLM", "Gage R&R (GLM Method)", var_ev, var_av, var_int, var_pv, k_mult, tol,
-                               {std::move(anova)});
+        tables.push_back(std::move(anova));
+        return crossed_components(var_ev, var_av, var_int, var_pv);
     }
 };
 

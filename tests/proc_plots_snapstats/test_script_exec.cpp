@@ -204,6 +204,71 @@ TEST_CASE("Timeout and cancellation kill the whole process tree", "[proc_plots_s
     CHECK(b.clean());
 }
 
+TEST_CASE("The data frame name is a plain identifier", "[proc_plots_snapstats][script]") {
+    ScriptBench b;
+    const auto run = [&](const char* id, const std::string& name, const std::string& script) {
+        b.req.options = {{"script", script}, {"dataframe", name}};
+        return execute_procedure(*b.reg.find(id), b.db, b.req, b.job);
+    };
+    for (const char* id : {"PYTHON_EXEC", "R_EXEC"}) {
+        for (const std::string name : {"x': 1}); open('trace.txt', 'w'); ({'y", "x\ny", "a b", "1x", "_load", "x;y", "x\"", "x'", "a.b", "x\\", "d\xC3\xA9", "", "if", "#"}) {
+            INFO(id << ": " << name);
+            const auto r = run(id, name, "1");
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error().code == st::core::ErrorCode::InvalidArgument);
+        }
+        CHECK_FALSE(run(id, std::string(101, 'x'), "1").has_value());
+    }
+    CHECK_FALSE(run("PYTHON_EXEC", "lambda", "1").has_value());
+    CHECK_FALSE(run("R_EXEC", "NULL", "1").has_value());
+    CHECK(b.clean());
+
+    if (b.available("PYTHON_EXEC")) {
+        const auto r = run("PYTHON_EXEC", "sales_2024", "print(len(sales_2024['x']), 'data' in globals())");
+        REQUIRE(r.has_value());
+        CHECK(has(text_of(*r, "output"), "4 False"));
+    }
+    if (b.available("R_EXEC")) {
+        // Names of functions that the driver itself calls must not break it.
+        for (const std::string name : {"sales_2024", "c", "names", "list"}) {
+            const auto r = run("R_EXEC", name, "cat(nrow(" + name + "), names(" + name + ")[1])");
+            INFO((r ? std::string() : r.error().message + r.error().detail));
+            REQUIRE(r.has_value());
+            CHECK(has(text_of(*r, "output"), "4 x"));
+        }
+    }
+}
+
+TEST_CASE("The timeout option only shortens the time limit", "[proc_plots_snapstats][script]") {
+    ScriptBench b;
+    NEED(b, "PYTHON_EXEC");
+    const auto run = [&](const nlohmann::json& timeout, int policy, const char* script) {
+        b.req.external_code.timeout_seconds = policy;
+        b.req.options = {{"script", script}, {"timeout", timeout}};
+        return execute_procedure(*b.reg.find("PYTHON_EXEC"), b.db, b.req, b.job);
+    };
+    const char* sleeper = "import time\ntime.sleep(40)";
+    auto r = run(2, 60, sleeper);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(has(r.error().message, "after 2 seconds"));
+    r = run(86400, 2, sleeper);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(has(r.error().message, "after 2 seconds"));
+    r = run(nullptr, 2, sleeper);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(has(r.error().message, "after 2 seconds"));
+    r = run(500, 60, "pass");
+    REQUIRE(r.has_value());
+    std::string limit;
+    for (const auto& row : r->find_table("status")->rows) if (std::get<std::string>(row[0]) == "Time limit (seconds)") limit = std::get<std::string>(row[1]);
+    CHECK(limit.starts_with("60 "));
+    for (const double bad : {0.0, -5.0, 1e9}) {
+        r = run(bad, 2, sleeper);  // refused, or limited all the same
+        CHECK_FALSE(r.has_value());
+    }
+    CHECK(b.clean());
+}
+
 TEST_CASE("A missing or relative interpreter path is a clear error", "[proc_plots_snapstats][script]") {
     ScriptBench b;
     for (const char* path : {"C:/no/such/python.exe", "python.exe", "/no/such/python"}) {
@@ -289,6 +354,70 @@ TEST_CASE("Open matplotlib figures are saved once", "[proc_plots_snapstats][scri
     CHECK(r->images[0].title == "figure_002.png");
     CHECK(r->images[1].title == "mine.png");
     CHECK(b.clean());
+}
+
+namespace {
+// Width and height from the header of a PNG file
+std::vector<int> png_size(const std::string& data) {
+    const auto at = [&](std::size_t i) {
+        int v = 0;
+        for (std::size_t k = 0; k < 4; ++k) v = 256 * v + static_cast<unsigned char>(data.at(i + k));
+        return v;
+    };
+    return {at(16), at(20)};
+}
+}  // namespace
+
+TEST_CASE("Unselected rows can be passed as missing values", "[proc_plots_snapstats][script]") {
+    for (const std::string id : {"PYTHON_EXEC", "R_EXEC"}) {
+        ScriptBench b;
+        if (!b.available(id)) continue;
+        const bool python = id == "PYTHON_EXEC";
+        const std::string script = python ? "import csv\nrows = len(data['x'])\nwith open('results.csv', 'w', newline='') as f:\n    w = csv.writer(f)\n    w.writerow(['x'])\n"
+                                            "    w.writerows([[('' if v is None or v != v else v)] if v == v and v is not None else ['NA'] for v in data['x']])\nprint('rows', rows)\n"
+                                          : "cat('rows', nrow(data))\nwrite.csv(data.frame(x = data$x), 'results.csv', row.names = FALSE)\n";
+        b.req.excluded_rows = {1};
+        auto r = b.run(id, script);
+        INFO((r ? std::string() : r.error().message));
+        REQUIRE(r.has_value());
+        CHECK(has(text_of(*r, "output"), "rows 3"));
+
+        b.req.options = {{"script", script}, {"remove_unselected_rows", false}};
+        r = execute_procedure(*b.reg.find(id), b.db, b.req, b.job);
+        INFO((r ? std::string() : r.error().message));
+        REQUIRE(r.has_value());
+        CHECK(has(text_of(*r, "output"), "rows 4"));
+        const auto& x = r->saveable_columns.at(0).column;
+        REQUIRE(x.size() == 4);
+        CHECK(x.numeric.at(0) == 1.0);
+        CHECK(x.is_missing(1));  // the unselected row
+        CHECK(x.numeric.at(2) == 3.0);
+        CHECK(b.clean());
+    }
+}
+
+TEST_CASE("The graph size reaches Python and R", "[proc_plots_snapstats][script]") {
+    ScriptBench b;
+    const auto size = [&](const std::string& id, const std::string& script, nlohmann::json options) {
+        options["script"] = script;
+        b.req.options = std::move(options);
+        const auto r = execute_procedure(*b.reg.find(id), b.db, b.req, b.job);
+        INFO((r ? std::string() : r.error().message));
+        REQUIRE(r.has_value());
+        REQUIRE(r->images.size() == 1);
+        return png_size(r->images[0].bytes);
+    };
+    if (b.available("R_EXEC")) {
+        CHECK(size("R_EXEC", "plot(1:3)", {}) == std::vector{960, 720});
+        CHECK(size("R_EXEC", "plot(1:3)", {{"graph_width", 5.0}, {"graph_height", 4.5}}) == std::vector{600, 540});
+        CHECK(size("R_EXEC", "plot(1:3)", {{"graph_width", 5.0}}) == std::vector{600, 720});
+    }
+    if (b.available("PYTHON_EXEC") && b.run("PYTHON_EXEC", "import matplotlib.pyplot").has_value()) {
+        const std::string script = "import matplotlib.pyplot as plt\nplt.figure(dpi=100)\nplt.plot([1, 2])\n";
+        CHECK(size("PYTHON_EXEC", script, {{"graph_width", 5.0}, {"graph_height", 3.0}}) == std::vector{500, 300});
+    }
+    b.req.options = {{"script", "1"}, {"graph_width", 1000.0}};
+    CHECK_FALSE(execute_procedure(*b.reg.find("R_EXEC"), b.db, b.req, b.job).has_value());
 }
 
 TEST_CASE("R plots on the default device are returned", "[proc_plots_snapstats][script]") {

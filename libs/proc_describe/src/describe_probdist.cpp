@@ -91,6 +91,52 @@ DistFunctions from_boost(D d, double lo, double hi) {
         [=](double p) { return checked([&] { return static_cast<double>(bm::quantile(d, p)); }); }};
 }
 
+// Density of the noncentral t distribution. The series in Boost returns 0 at the mode from a noncentrality of about 1000 on
+// and takes seconds for one value there. This integrates
+//   f(t) = C int_0^inf y^v exp(-(y - m)^2 / 2) dy,  m = delta t / sqrt(t^2 + v),
+// over w = ln y with the trapezoidal rule, which converges geometrically for this integrand.
+double noncentral_t_pdf(double t, double v, double delta) {
+    if (v > 1e7) {  // t (1 - 1/(4v)) - delta is normal with variance 1 + t^2 / (2v)
+        const double c = 1.0 - 0.25 / v, s2 = 1.0 + t * t / (2.0 * v), z = (t * c - delta) / std::sqrt(s2);
+        return std::exp(-0.5 * z * z) / std::sqrt(2.0 * std::numbers::pi) * std::max(0.0, c + delta * t / (2.0 * v)) / (s2 * std::sqrt(s2));
+    }
+    const double q = t * t + v, m = delta * t / std::sqrt(q), root = std::sqrt(m * m + 4.0 * (v + 1.0));
+    const double y0 = m >= 0.0 ? 0.5 * (m + root) : 2.0 * (v + 1.0) / (root - m);  // mode in w
+    const double step = 0.2 / std::sqrt(y0 * y0 + v + 1.0);
+    const auto term = [&](double w) {  // relative to the mode
+        const double d = y0 * std::expm1(w);
+        return std::exp((v + 1.0) * w - d * (y0 - m) - 0.5 * d * d);
+    };
+    double sum = 1.0;
+    for (const double sign : {-1.0, 1.0}) {
+        for (int k = 1; k < 10000; ++k) {
+            const double a = term(sign * k * step);
+            sum += a;
+            if (!(a > 1e-18)) break;
+        }
+    }
+    const double log_c = -0.5 * v * std::log1p(t * t / v) - 0.5 * std::log(q) - 0.5 * v * delta * delta / q - std::lgamma(0.5 * v) -
+                         0.5 * (v - 1.0) * std::numbers::ln2 - 0.5 * std::log(std::numbers::pi) + (v + 1.0) * std::log(y0) - 0.5 * (y0 - m) * (y0 - m);
+    return std::exp(log_c) * sum * step;
+}
+
+// P(T < t), or P(T > t) with `upper`, of the noncentral t distribution with delta > 100: the mean of P(chi^2_v > v (Z + delta)^2 / t^2)
+// over the normal Z, by the trapezoidal rule.
+double noncentral_t_tail(double t, double v, double delta, bool upper) {
+    if (t <= 0.0) return upper ? 1.0 : 0.0;
+    if (v > 1e7) {
+        const double z = (t * (1.0 - 0.25 / v) - delta) / std::sqrt(1.0 + t * t / (2.0 * v));
+        return upper ? Phi_sf(z) : Phi(z);
+    }
+    const double step = 0.2 * std::min(1.0, delta / std::sqrt(2.0 * v));
+    double sum = 0.0;
+    for (int k = static_cast<int>(-9.0 / step); k * step <= 9.0; ++k) {
+        const double z = k * step, r = (z + delta) / t, x = 0.5 * v * r * r;
+        sum += phi(z) * (upper ? bm::gamma_p(0.5 * v, x, ErrnoPolicy()) : bm::gamma_q(0.5 * v, x, ErrnoPolicy()));
+    }
+    return std::min(1.0, sum * step);
+}
+
 // Smallest integer k in [lo, hi] with cdf(k) >= p, starting from a guess that is off by at most a few units.
 double settle_quantile(const std::function<double(double)>& cdf, double guess, double p, double lo, double hi) {
     if (std::isnan(guess)) return guess;
@@ -377,7 +423,25 @@ const std::vector<LocalDist>& local_dists() {
          }},
         {{"NoncentralT", "Noncentral t", false, {{{"d.f.", 5.0, Positive}, {"noncentrality", 1.0, Noncentrality}}}},
          [](const V& v) {
-             return from_boost(bm::non_central_t_distribution<double, ErrnoPolicy>(v[0], v[1]), -kInf, kInf);
+             auto f = from_boost(bm::non_central_t_distribution<double, ErrnoPolicy>(v[0], v[1]), -kInf, kInf);
+             if (v[1] <= 100.0) return f;
+             f.pdf = [df = v[0], delta = v[1]](double x) { return noncentral_t_pdf(x, df, delta); };
+             f.cdf = [df = v[0], delta = v[1]](double x) { return noncentral_t_tail(x, df, delta, false); };
+             f.sf = [df = v[0], delta = v[1]](double x) { return noncentral_t_tail(x, df, delta, true); };
+             f.quantile = [cdf = f.cdf, sf = f.sf, delta = v[1]](double p) {
+                 double lo = 0.0, hi = 2.0 * delta;
+                 while (p < 0.5 ? cdf(hi) < p : sf(hi) > 1.0 - p) {
+                     lo = hi;
+                     hi *= 2.0;
+                     if (!std::isfinite(hi)) return hi;
+                 }
+                 for (int i = 0; i < 60 && hi - lo > 1e-14 * hi; ++i) {
+                     const double mid = 0.5 * (lo + hi);
+                     ((p < 0.5 ? cdf(mid) < p : sf(mid) > 1.0 - p) ? lo : hi) = mid;
+                 }
+                 return hi;
+             };
+             return f;
          }},
         {{"Rayleigh", "Rayleigh", false, {{{"scale", 1.0, Positive}, {"threshold", 0.0, Any}}}},
          [](const V& v) {

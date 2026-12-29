@@ -2,10 +2,22 @@ st_add_library(proc_describe
     SOURCES
         src/describe_helpers.cpp
         src/describe_censored.cpp
+        src/describe_censfit.cpp
+        src/describe_censfit_special.cpp
+        src/describe_edftables.cpp
+        src/describe_tolerance.cpp
+        src/describe_charts.cpp
         src/describe_probdist.cpp
         src/describe_association.cpp
+        src/describe_fitpanes.cpp
+        src/describe_gof.cpp
+    src/describe_gofpane.cpp
+    src/describe_groups.cpp
+        src/describe_mixture.cpp
         src/proc_basic.cpp
         src/proc_dist.cpp
+        src/proc_censored.cpp
+        src/proc_mixture.cpp
         src/proc_calc.cpp
         src/proc_boxcox.cpp
         src/register.cpp

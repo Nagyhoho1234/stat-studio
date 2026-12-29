@@ -3,6 +3,8 @@
 //  Offscreen; every dialog is answered by the Script below, none ever waits.
 // =============================================================================
 
+#include "ui_script.hpp"
+
 #include "st/ui/analysis_window.hpp"
 #include "st/ui/job_runner.hpp"
 #include "st/ui/main_window.hpp"
@@ -44,51 +46,9 @@ using st::model::Column;
 using st::model::ColumnType;
 using st::model::Datasheet;
 using namespace st::ui;
+using namespace st::ui::test;
 
 namespace {
-
-// Answers for the dialogs, and a record of what was shown.
-struct Script {
-    QStringList warnings;
-    QStringList questions;
-    int choice{0};
-    QString openPath, savePath;
-    QStringList texts, items;                  // consumed front to back
-    std::function<int(QDialog&)> exec = [](QDialog&) { return int(QDialog::Rejected); };
-
-    Script() {
-        auto& p = prompts();
-        p.warn = [this](QWidget*, const QString&, const QString& t) { warnings << t; };
-        p.info = [](QWidget*, const QString&, const QString&) {};
-        p.choose = [this](QWidget*, const QString&, const QString& t, const QStringList&) {
-            questions << t;
-            return choice;
-        };
-        p.openFile = [this](QWidget*, const QString&, const QString&) { return openPath; };
-        p.saveFile = [this](QWidget*, const QString&, const QString&) { return savePath; };
-        p.openDir = [this](QWidget*, const QString&) { return openPath; };
-        p.getText = [this](QWidget*, const QString&, const QString&, const QString&) -> std::optional<QString> {
-            if (texts.isEmpty()) return std::nullopt;
-            return texts.takeFirst();
-        };
-        p.getItem = [this](QWidget*, const QString&, const QString&, const QStringList& all) -> std::optional<QString> {
-            if (items.isEmpty()) return std::nullopt;
-            const QString want = items.takeFirst();
-            for (const auto& i : all) if (i.contains(want)) return i;
-            return std::nullopt;
-        };
-        p.exec = [this](QDialog& d) { return exec(d); };
-    }
-    ~Script() { prompts() = defaultPrompts(); }
-    Script(const Script&) = delete;
-    Script& operator=(const Script&) = delete;
-};
-
-void put(AppService& app, std::size_t sheet, std::vector<Column> cols) {
-    QVERIFY(app.apply_sheet_edit(sheet, "Fill", [&](Datasheet& s) { s.columns = std::move(cols); }));
-}
-
-const Datasheet& sheet(const AppService& app, std::size_t i = 0) { return app.session().databook.sheet(i); }
 
 [[nodiscard]] OptionSpec option(const char* key, OptionKind kind, nlohmann::json def) {
     OptionSpec o;
@@ -97,13 +57,6 @@ const Datasheet& sheet(const AppService& app, std::size_t i = 0) { return app.se
     o.kind = kind;
     o.default_value = std::move(def);
     return o;
-}
-
-// Fills the input dialog and presses OK.
-[[nodiscard]] int fill(QDialog& d, const std::map<QString, QString>& values) {
-    for (const auto& [key, text] : values) d.findChild<QLineEdit*>(key)->setText(text);
-    d.accept();
-    return d.result();
 }
 
 // Stands in for PYTHON_EXEC: counts what it was allowed to run.
@@ -173,6 +126,7 @@ private slots:
     void longTablesAreCutWithNote();
     void warningsAreShown();
     void plotExport();
+    void mapsKeepWhatTheUserChose();
 
     void cellEditing();
     void columnsAndRows();
@@ -626,6 +580,51 @@ void WorkflowTests::plotExport() {
     QVERIFY(!QApplication::clipboard()->image().isNull());
 }
 
+void WorkflowTests::mapsKeepWhatTheUserChose() {
+    st::engine::PlotSpec map;
+    map.key = "map";
+    map.title = "Map";
+    st::engine::PlotShape region;
+    region.name = "west";
+    region.label = "W";
+    region.label_x = region.label_y = 5;
+    region.rings = {{0, 0, 10, 0, 10, 10, 0, 10}};
+    region.fill = "#FF0000";
+    map.shapes = {region};
+    for (const char* year : {"2000", "2001"}) {
+        st::engine::PlotFrame f;
+        f.label = year;
+        f.subtitle = std::string("Year = ") + year;
+        map.frames.push_back(f);
+    }
+    st::engine::ProcedureOutput out;
+    out.plots = {map};
+
+    AppService app;
+    AnalysisWindow aw(app, "NOSUCH", {}, out);
+    auto* canvas = aw.findChild<PlotCanvasWidget*>();
+    QVERIFY(canvas);
+    canvas->setCurrentFrame(1);
+    auto moved = map;
+    moved.shapes[0].label_dx = 3.0;
+    canvas->keepLabelsOf(moved);
+
+    // Exports show the chosen slice and the moved label.
+    const auto shown = aw.visibleOutput();
+    QCOMPARE(shown.plots.size(), std::size_t(1));
+    QCOMPARE(shown.plots[0].subtitle, std::string("Year = 2001"));
+    QCOMPARE(shown.plots[0].shapes[0].label_dx, 3.0);
+
+    // A rerun keeps the label where the user has put it.
+    aw.updateOutput(out);
+    QCOMPARE(aw.visibleOutput().plots[0].shapes[0].label_dx, 3.0);
+
+    // A plot that consists of outlines only is shown on the dashboard.
+    DashboardWidget dashboard;
+    dashboard.addCard("Map", "ok", {}, "NOSUCH", map, {});
+    QVERIFY(dashboard.findChild<PlotCanvasWidget*>());
+}
+
 // ---- DataBook -----------------------------------------------------------------------
 
 void WorkflowTests::cellEditing() {
@@ -1074,7 +1073,7 @@ void WorkflowTests::realScriptRunsAfterConsent() {
         if (qobject_cast<ScriptConsentDialog*>(&d)) { ++consents; return int(QDialog::Accepted); }
         if (auto* inputs = qobject_cast<ProcedureInputDialog*>(&d)) {
             for (auto* b : inputs->findChildren<QPushButton*>()) {
-                if (b->text().startsWith(QStringLiteral("Options"))) b->click();
+                if (b->text().remove(QLatin1Char('&')).startsWith(QStringLiteral("Options"))) b->click();
             }
         } else if (auto* edit = d.findChild<QPlainTextEdit*>(QStringLiteral("script"))) {
             edit->setPlainText(QStringLiteral(

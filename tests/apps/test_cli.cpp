@@ -151,7 +151,7 @@ TEST_CASE("CLI: non-ASCII paths and columns; missing values stay valid JSON", "[
     // One observation: SD and friends do not exist.
     write_all(dir.file("one.csv"), "x\n5\n");
     const Run one = statcli(dir, {"run", "ONEVAR", "--data", dir.file("one.csv"), "--input", "Data=x", "--json"});
-    if (one.code == 0) CHECK_NOTHROW(json::parse(one.out));
+    if (one.code == 0) CHECK(json::accept(one.out));
     else CHECK(one.out.empty());
 
     // The same bytes read as Central and Western European
@@ -168,7 +168,7 @@ TEST_CASE("CLI: non-ASCII paths and columns; missing values stay valid JSON", "[
                                   "--input", "Group=g", "--json"});
     INFO(bad.err);
     REQUIRE(bad.code == 0);
-    CHECK_NOTHROW(json::parse(bad.out));
+    CHECK(json::accept(bad.out));
 }
 
 TEST_CASE("CLI: --save writes the data with the result columns", "[cli]") {

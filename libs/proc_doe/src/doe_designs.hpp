@@ -61,7 +61,7 @@ struct OptimalOptions {
     int model_order{2};        // 1=main, 2=2FI, 3=quadratic
     int levels_per_factor{3};  // 2 or 3 for candidate set
     bool is_mixture{false};
-    int n_tries{8};
+    int n_tries{40};
     uint32_t seed{42};
     double alias_weight{0.5};  // used for alias-optimal tradeoff
     std::vector<std::string> factor_names;

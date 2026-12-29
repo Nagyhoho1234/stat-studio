@@ -536,7 +536,7 @@ public:
              0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
             {"levels_per_factor", "Candidate Levels", OptionKind::Int, 3, 2.0, 3.0, true, {}, ""},
             {"is_mixture", "Mixture Space", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
-            {"n_tries", "Random Restarts", OptionKind::Int, 8, 1.0, 100.0, true, {}, ""},
+            {"n_tries", "Random Restarts", OptionKind::Int, 40, 1.0, 100.0, true, {}, "More restarts find better designs"},
             {"alias_weight", "Alias Tradeoff Weight", OptionKind::Double, 0.5, 0.0, 1.0, true, {}, ""},
             {"factor_names", "Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
             {"low_vals", "Low Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, "Comma-separated low value per factor; blank entries mean -1."},

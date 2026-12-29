@@ -5,6 +5,7 @@
 
 #include "compare_common.hpp"
 #include "compare_power.hpp"
+#include "compare_tolerance.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1258,7 +1260,7 @@ public:
             "Compare/Sample Size Determination/Tolerance Limits",
             "Compare",
             "Determines minimum sample size for nonparametric (Wilks order statistics) and "
-            "parametric normal tolerance intervals achieving target coverage and confidence.",
+            "parametric tolerance limits (normal and 11 other distributions) achieving target coverage and confidence.",
             "Sample Size Determination (Tolerance Limits).md",
             {"sample size", "tolerance limits", "wilks", "coverage", "confidence"},
             {"SAMPLE_SIZE_TOL"}
@@ -1270,7 +1272,7 @@ public:
     std::vector<OptionSpec> options() const override {
         return {
             {"Distribution", "Method / Distribution", OptionKind::Enum, "nonparametric", 0.0, 0.0, false,
-             {"nonparametric", "normal"}, "Tolerance limit method"},
+             distributions(), "Assumed distribution. All but nonparametric and normal need specification limits"},
             {"Coverage", "Population Coverage (p)", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Proportion of population covered"},
             {"Confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.99, true, {}, "Confidence level"},
             {"Sided", "Sides", OptionKind::Enum, "two-sided", 0.0, 0.0, false,
@@ -1278,18 +1280,32 @@ public:
             {"TargetK", "Target Normal k-Factor", OptionKind::Double, nullptr, 0.0, 100.0, true, {},
              "Largest acceptable tolerance factor k (normal method). Automatic: 25% above the limit for a very large sample"},
             {"LowerSpec", "Lower Specification Limit", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
-             "Normal method: choose n so that the tolerance limits fall inside the specification limits"},
+             "Choose n so that the tolerance limits fall inside the specification limits"},
             {"UpperSpec", "Upper Specification Limit", OptionKind::Double, nullptr, 0.0, 0.0, false, {}, "See LowerSpec"},
-            {"Mean", "Anticipated Mean", OptionKind::Double, 0.0, 0.0, 0.0, false, {}, "Used with specification limits"},
-            {"StdDev", "Anticipated Std. Dev.", OptionKind::Double, 1.0, 1e-300, 1e300, true, {}, "Used with specification limits"},
+            {"Mean", "Anticipated Mean", OptionKind::Double, 0.0, 0.0, 0.0, false, {},
+             "Used with specification limits. Lognormal: mean of the logarithms; normal after transformation: mean of the transformed values"},
+            {"StdDev", "Anticipated Std. Dev.", OptionKind::Double, 1.0, 1e-300, 1e300, true, {}, "Standard deviation that belongs to Mean"},
+            {"Location", "Location (Mode)", OptionKind::Double, 0.0, 0.0, 0.0, false, {}, "Cauchy, extreme value: mode; Laplace: mean"},
+            {"Scale", "Scale", OptionKind::Double, 1.0, 1e-300, 1e300, true, {},
+             "Cauchy, Laplace, extreme value, gamma, Weibull: scale; exponential: mean distance from the threshold"},
+            {"Shape", "Shape", OptionKind::Double, 1.0, 1e-3, 1e6, true, {}, "Gamma, Weibull, Pareto"},
+            {"Threshold", "Threshold", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "Smallest possible value of a lognormal, Weibull, exponential, gamma (automatic: 0) or Pareto variable (automatic: 1); "
+             "for normal after transformation, the T in (X + T)^Power"},
+            {"Power", "Power", OptionKind::Double, 1.0, -10.0, 10.0, true, {}, "Normal after transformation: (X + Threshold)^Power is normal"},
             {"InclusionPct", "Inclusion Probability (%)", OptionKind::Double, 90.0, 1.0, 99.99, true, {},
-             "Probability that the tolerance limits fall inside the specification limits"}
+             "Probability that the tolerance limits fall inside the specification limits"},
+            {"Trials", "Number of Trials", OptionKind::Int, 10000, 100, 1000000, true, {},
+             "Samples per sample size for the distributions that are simulated (Cauchy, extreme value, gamma, Laplace, Weibull)"},
+            {"MaxN", "Maximum n", OptionKind::Int, nullptr, 5, 1000000, true, {}, "Largest n to consider with specification limits. Automatic: 30000, normal 1000000"},
+            {"Seed", "Random Seed", OptionKind::Int, 42, 0, 2147483647, true, {}, "Seed of the simulation"}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Required Sample Size", OutputKind::Table, true, {}},
+            {"tolerance_plot", "Tolerance Plot (with specification limits)", OutputKind::Plot, true, {}},
             {"curve", "Confidence / k-Factor vs Sample Size", OutputKind::Plot, true, {}}
         };
     }
@@ -1300,7 +1316,7 @@ public:
         st::core::JobContext& job) const override {
         (void)databook;
         if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto method_res = choice_option(req, "Distribution", "nonparametric", {"nonparametric", "normal"});
+        const auto method_res = choice_option(req, "Distribution", "nonparametric", distributions());
         if (!method_res) return method_res.error();
         const std::string method = *method_res;
         const auto side_res = choice_option(req, "Sided", "two-sided", {"two-sided", "one-sided"});
@@ -1318,7 +1334,7 @@ public:
         const bool has_upper = option_given(req, "UpperSpec");
         if (method == "nonparametric" && (has_lower || has_upper)) {
             return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                        "LowerSpec and UpperSpec need Distribution = normal");
+                                        "LowerSpec and UpperSpec cannot be used with nonparametric limits");
         }
         if (method == "nonparametric") {
             auto np_conf = [&](int n) -> double {
@@ -1365,32 +1381,13 @@ public:
             return out;
         }
 
+        if (method != "normal") return for_distribution(req, job, std::move(out), method, two_sided, p, conf);
+
         // Normal parametric tolerance factor k(n)
         const double k_inf = two_sided ? st::math::normal_quantile(0.5 + 0.5 * p) : st::math::normal_quantile(p);
-        // One-sided factor: P(mean + k s covers) >= conf, where
-        //   P = E[ Phi(sqrt(n) (k S - z_p)) ],  S = sqrt(chi-squared(n-1) / (n-1))
-        // This is the exact noncentral t condition, evaluated by quadrature so it stays fast for any n.
-        auto one_sided_conf = [&](double k, double root_n, const std::vector<double>& s, const std::vector<double>& w) {
-            double total = 0.0;
-            for (std::size_t i = 0; i < s.size(); ++i) total += w[i] * st::math::normal_cdf(root_n * (k * s[i] - k_inf));
-            return total;
-        };
-        auto k_at = [&](int n) -> double {
-            const double nd = static_cast<double>(n);
-            const double df = nd - 1.0;
-            if (two_sided) return k_inf * std::sqrt(df * (1.0 + 1.0 / nd) / st::math::chi2_quantile(1.0 - conf, df));  // Howe
-            std::vector<double> s, w;
-            sd_ratio_nodes(df, s, w);
-            double lo = 0.0, hi = std::max(1.0, 2.0 * k_inf);
-            while (one_sided_conf(hi, std::sqrt(nd), s, w) < conf && hi < 1e12) hi *= 2.0;
-            for (int i = 0; i < 100 && hi - lo > 1e-12 * hi; ++i) {
-                const double mid = 0.5 * (lo + hi);
-                (one_sided_conf(mid, std::sqrt(nd), s, w) >= conf ? hi : lo) = mid;
-            }
-            return 0.5 * (lo + hi);
-        };
+        auto k_at = [&](int n) -> double { return two_sided ? howe_factor(p, conf, n) : one_sided_factor(k_inf, conf, n); };
 
-        const int max_n = 1000000;
+        const int max_n = has_lower || has_upper ? req.option_int("MaxN", 1000000) : 1000000;
         if (has_lower || has_upper) {
             const double mu = req.option_double("Mean", 0.0);
             const double sigma = req.option_double("StdDev", 1.0);
@@ -1443,10 +1440,18 @@ public:
                     {cell_str("Target Inclusion Probability (%)"), cell_num(want)},
                     {cell_str("Required Sample Size (n)"), cell_int(n_req)},
                     {cell_str("Achieved Inclusion Probability (%)"), cell_num(ach)},
-                    {cell_str("k-Factor"), cell_num(k_at(n_req))}
+                    {cell_str("k-Factor"), cell_num(k_at(n_req))},
+                    {cell_str("Lower Tolerance Limit"), cell_num(has_lower ? mu - k_at(n_req) * sigma : kNaN)},
+                    {cell_str("Upper Tolerance Limit"), cell_num(has_upper ? mu + k_at(n_req) * sigma : kNaN)}
                 };
+                t.footnotes.push_back("The tolerance limits are those of a sample whose mean and standard deviation equal the anticipated ones.");
                 t.footnotes.push_back("The inclusion probability is computed by numerical integration, not simulation.");
                 out.tables.push_back(std::move(t));
+            }
+            const double tol_lo = has_lower ? mu - k_at(n_req) * sigma : kNaN, tol_hi = has_upper ? mu + k_at(n_req) * sigma : kNaN;
+            if (req.output_enabled("tolerance_plot")) {
+                out.plots.push_back(tolerance_plot("Normal distribution (n = " + std::to_string(n_req) + ")", mu - 5.0 * sigma, mu + 5.0 * sigma, tol_lo, tol_hi,
+                                                   has_lower ? lsl : kNaN, has_upper ? usl : kNaN, [&](double x) { return st::math::normal_pdf(x, mu, sigma); }));
             }
             if (req.output_enabled("curve")) {
                 out.plots.push_back(sample_size_curve(
@@ -1455,6 +1460,8 @@ public:
             }
             out.scalars = {{"required_n", static_cast<double>(n_req)}, {"achieved_inclusion", ach},
                            {"achieved_k", k_at(n_req)}, {"k_inf", k_inf}, {"coverage", p}};
+            if (has_lower) out.scalars["lower_limit"] = tol_lo;
+            if (has_upper) out.scalars["upper_limit"] = tol_hi;
             out.analysis_summary = "Normal Tolerance Sample Size: n = " + std::to_string(n_req) + " gives a " +
                                    fmt_num(ach, 4) + "% chance that the tolerance limits fall inside the specification limits.";
             return out;
@@ -1503,6 +1510,187 @@ public:
         out.analysis_summary =
             "Normal Tolerance Sample Size (k <= " + fmt_num(target_k, 4) + "): n = " +
             std::to_string(n_req) + " (achieved k = " + fmt_num(ach_k, 4) + ").";
+        return out;
+    }
+
+private:
+    static const std::vector<std::string>& distributions() {
+        static const std::vector<std::string> d = [] {
+            std::vector<std::string> v = {"nonparametric", "normal"};
+            v.insert(v.end(), tolerance_distributions().begin(), tolerance_distributions().end());
+            return v;
+        }();
+        return d;
+    }
+
+    template <class Pdf>
+    static PlotSpec tolerance_plot(const std::string& title, double from, double to, double lower, double upper, double lsl, double usl, Pdf pdf) {
+        PlotSpec plot;
+        plot.key = "tolerance_plot";
+        plot.title = "Tolerance Plot";
+        plot.subtitle = title;
+        plot.kind = PlotKind::Line;
+        plot.x_label = "X";
+        plot.y_label = "Density";
+        PlotSeries s;
+        s.name = "Assumed distribution";
+        s.kind = PlotKind::Line;
+        s.color = "#2563EB";
+        s.show_line = true;
+        s.show_markers = false;
+        for (int i = 0; i <= 200; ++i) {
+            const double x = from + (to - from) * i / 200.0;
+            const double y = pdf(x);
+            if (!std::isfinite(y)) continue;
+            s.x.push_back(x);
+            s.y.push_back(y);
+        }
+        plot.series.push_back(std::move(s));
+        for (const auto& [value, name, color] : {std::tuple{lower, "Lower tolerance limit", "#16A34A"}, std::tuple{upper, "Upper tolerance limit", "#16A34A"},
+                                                 std::tuple{lsl, "LSL", "#DC2626"}, std::tuple{usl, "USL", "#DC2626"}}) {
+            if (std::isfinite(value)) plot.ref_lines.push_back({false, value, name, color, "dash"});
+        }
+        return plot;
+    }
+
+    static st::core::Result<ProcedureOutput> for_distribution(const ProcedureRequest& req, st::core::JobContext& job, ProcedureOutput out,
+                                                              const std::string& method, bool two_sided, double coverage, double conf) {
+        using st::core::ErrorCode;
+        using st::core::make_error;
+        ToleranceProblem t;
+        t.distribution = method;
+        t.two_sided = two_sided;
+        t.lower = option_given(req, "LowerSpec");
+        t.upper = option_given(req, "UpperSpec");
+        t.coverage = coverage;
+        t.conf = conf;
+        if (option_given(req, "TargetK")) return make_error(ErrorCode::InvalidArgument, "TargetK needs Distribution = normal; use LowerSpec and UpperSpec");
+        if (!t.lower && !t.upper) return make_error(ErrorCode::InvalidArgument, "Distribution = " + method + " needs specification limits (LowerSpec, UpperSpec)");
+        if (two_sided != (t.lower && t.upper)) {
+            return make_error(ErrorCode::InvalidArgument, two_sided ? "Two-sided limits need both LowerSpec and UpperSpec"
+                                                                    : "One-sided limits need either LowerSpec or UpperSpec, not both");
+        }
+        if (t.lower) t.lsl = req.option_double("LowerSpec", 0.0);
+        if (t.upper) t.usl = req.option_double("UpperSpec", 0.0);
+        t.mean = req.option_double("Mean", 0.0);
+        t.sd = req.option_double("StdDev", 1.0);
+        t.location = req.option_double("Location", 0.0);
+        t.scale = req.option_double("Scale", 1.0);
+        t.shape = req.option_double("Shape", 1.0);
+        t.threshold = req.option_double("Threshold", method == "pareto" ? 1.0 : 0.0);
+        t.power = req.option_double("Power", 1.0);
+        const int trials = req.option_int("Trials", 10000);
+        const int max_n = req.option_int("MaxN", 30000);
+        const auto made = make_tolerance_model(t, trials, static_cast<std::uint64_t>(req.option_int("Seed", 42)));
+        if (!made) return made.error();
+        const ToleranceModel& model = **made;
+
+        const auto show = [&](std::pair<double, double> l) {
+            return t.lower && t.upper ? fmt_num(l.first) + " to " + fmt_num(l.second) : fmt_num(t.lower ? l.first : l.second);
+        };
+        const auto best = model.limits(kInf);
+        if ((t.lower && !(best.first > t.lsl)) || (t.upper && !(best.second < t.usl))) {
+            return make_error(ErrorCode::InvalidArgument, "No sample size is large enough: even an unlimited sample gives tolerance limits of " + show(best) +
+                                                              ", which are not inside the specification limits");
+        }
+        const double want = req.option_double("InclusionPct", 90.0) / 100.0;
+        // The number of steps is not known, so each takes a quarter of what is left of the first 80%.
+        double done = 0.0;
+        const auto enough = [&](int n) {
+            const ProgressSpan span{done, done + 0.25 * (0.8 - done)};
+            done = span.to;
+            return model.inclusion(n, want, job, span).probability >= want;
+        };
+        // Doubling, then bisection. A simulated probability cannot tell sample sizes apart that differ by much less than
+        // 1%, so there the search stops at that resolution.
+        int below = 4, n_req = 5;
+        while (!enough(n_req)) {
+            if (n_req >= max_n) {
+                return make_error(ErrorCode::InvalidArgument, "The desired inclusion percentage is not reached with n = " + std::to_string(max_n) + " (" +
+                                                                  fmt_num(100.0 * model.inclusion(max_n, want, job).probability, 4) +
+                                                                  "%). Raise MaxN, widen the specification limits or lower the target.");
+            }
+            below = n_req;
+            n_req = std::min(max_n, 2 * n_req);
+        }
+        while (n_req - below > (model.simulated() ? std::max(1, n_req / 500) : 1)) {
+            const int mid = below + (n_req - below) / 2;
+            (enough(mid) ? n_req : below) = mid;
+        }
+        const auto achieved = model.inclusion(n_req, -1.0, job, {done, 0.85});
+        const auto actual = model.simulated_confidence(n_req, job, {0.85, 0.9});
+        const bool short_of = actual.probability >= 0.0 && actual.probability + 3.0 * actual.std_error < conf;
+        const std::string shortfall = "The formula for " + method + " limits is a large-sample approximation. With n = " + std::to_string(n_req) +
+                                      " the limits hold the wanted part of the population in only " + fmt_num(100.0 * actual.probability, 3) +
+                                      "% of simulated samples, not " + fmt_num(100.0 * conf, 5) + "%.";
+        if (short_of) out.warnings.push_back(shortfall);
+        const auto limits = model.limits(n_req);
+
+        if (req.output_enabled("summary")) {
+            TableOutput tab;
+            tab.key = "summary";
+            tab.title = "Tolerance Limits Inside Specification Limits";
+            tab.headers = {"Parameter", "Value"};
+            tab.rows = {{cell_str("Distribution"), cell_str(method)}, {cell_str("Coverage (p)"), cell_num(coverage)}, {cell_str("Confidence Level (%)"), cell_num(100.0 * conf)}};
+            const auto add = [&](const char* name, double v) { tab.rows.push_back({cell_str(name), cell_num(v)}); };
+            const bool logs = method == "lognormal", power = method == "normal after transformation", pareto = method == "pareto";
+            if (logs || power) {
+                add(logs ? "Mean of the Logarithms" : "Mean of the Transformed Values", t.mean);
+                add(logs ? "Std. Dev. of the Logarithms" : "Std. Dev. of the Transformed Values", t.sd);
+                if (power) add("Power", t.power);
+            } else {
+                const bool located = method == "cauchy" || method == "laplace" || method.find("extreme") != std::string::npos;
+                if (located) add("Location", t.location);
+                if (method == "gamma" || method == "weibull" || pareto) add("Shape", t.shape);
+                if (!pareto) add("Scale", t.scale);
+            }
+            if (method != "cauchy" && method != "laplace" && method.find("extreme") == std::string::npos) add("Threshold", t.threshold);
+            tab.rows.push_back({cell_str("Specification Limits"), cell_str((t.lower ? fmt_num(t.lsl) : "none") + " to " + (t.upper ? fmt_num(t.usl) : "none"))});
+            add("Target Inclusion Probability (%)", 100.0 * want);
+            tab.rows.push_back({cell_str("Required Sample Size (n)"), cell_int(n_req)});
+            add("Achieved Inclusion Probability (%)", 100.0 * achieved.probability);
+            add("Lower Tolerance Limit", limits.first);
+            add("Upper Tolerance Limit", limits.second);
+            if (actual.probability >= 0.0) add("Simulated Confidence Level (%)", 100.0 * actual.probability);
+            if (short_of) tab.footnotes.push_back(shortfall);
+            tab.footnotes.push_back("The tolerance limits are those of a sample whose estimated parameters equal the assumed ones.");
+            tab.footnotes.push_back(model.simulated() ? "The inclusion probability is simulated with " + std::to_string(trials) + " samples (standard error " +
+                                                            fmt_num(100.0 * achieved.std_error, 2) + "%), so n is approximate."
+                                                      : std::string("The inclusion probability is computed by numerical integration, not simulation."));
+            out.tables.push_back(std::move(tab));
+        }
+        if (req.output_enabled("tolerance_plot")) {
+            double from = model.quantile(0.002), to = model.quantile(0.998);
+            if (!std::isfinite(from)) from = std::isfinite(limits.first) ? limits.first : 0.0;  // heavy tails can overflow
+            if (!std::isfinite(to)) to = std::isfinite(limits.second) ? limits.second : from + 10.0 * std::max(1.0, std::abs(from));
+            for (double v : {limits.first, limits.second}) {
+                if (!std::isfinite(v)) continue;
+                from = std::min(from, v);
+                to = std::max(to, v);
+            }
+            const double margin = 0.05 * (to - from);
+            out.plots.push_back(tolerance_plot(method + " distribution (n = " + std::to_string(n_req) + ")", from - margin, to + margin, limits.first, limits.second,
+                                               t.lower ? t.lsl : kNaN, t.upper ? t.usl : kNaN, [&](double x) { return model.pdf(x); }));
+        }
+        if (req.output_enabled("curve")) {
+            // A tenth of the samples is enough for the plot
+            const auto rough = model.simulated() ? make_tolerance_model(t, std::max(100, trials / 10), 7) : make_tolerance_model(t, trials, 7);
+            out.plots.push_back(sample_size_curve(
+                {"curve", "Inclusion Probability vs Sample Size", "Sample Size (n)", "Inclusion Probability (%)", "Inclusion"},
+                5, std::max(n_req * 2, 30), model.simulated() ? 24 : 60, 100.0 * want, "Target", n_req, "n",
+                [&](int n) {
+                    const double at = 0.9 + 0.09 * n / std::max(n_req * 2, 30);
+                    return 100.0 * (*rough)->inclusion(n, -1.0, job, {at, at + 1e-3}).probability;
+                }));
+        }
+        out.scalars = {{"required_n", static_cast<double>(n_req)}, {"achieved_inclusion", 100.0 * achieved.probability},
+                       {"inclusion_std_error", 100.0 * achieved.std_error}, {"coverage", coverage}};
+        if (t.lower) out.scalars["lower_limit"] = limits.first;
+        if (t.upper) out.scalars["upper_limit"] = limits.second;
+        if (actual.probability >= 0.0) out.scalars["simulated_confidence"] = 100.0 * actual.probability;
+        job.report_progress(1.0, "Completed SAMSIZETOL");
+        out.analysis_summary = "Tolerance Sample Size (" + method + "): n = " + std::to_string(n_req) + " gives a " + fmt_num(100.0 * achieved.probability, 4) +
+                               "% chance that the tolerance limits fall inside the specification limits.";
         return out;
     }
 };

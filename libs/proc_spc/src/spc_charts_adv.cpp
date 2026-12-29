@@ -3,7 +3,6 @@
 #include <optional>
 #include <functional>
 #include "st/math/linalg.hpp"
-#include "st/math/timeseries.hpp"
 
 #include <cmath>
 #include <numeric>
@@ -494,132 +493,7 @@ public:
 };
 
 // =============================================================================
-// 5. ARIMACHART — Autocorrelated Data Control Chart via AR(p) residuals
-// =============================================================================
-class ArimaChartProc final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "ARIMACHART", "ARIMA Control Chart",
-            "SPC/Control Charts/Special/ARIMA Chart", "SPC",
-            "Fits an AR(p) model to autocorrelated process data and monitors one-step-ahead forecast errors on an I-MR chart.",
-            "ARIMA Charts.md",
-            {"spc", "arima", "autocorrelated", "residuals"},
-            {"ARIMA_SPC"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {{"Data", "Time Series", InputKind::NumericColumn, true, "Autocorrelated process observations.", ""}};
-    }
-
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"OrderP", "AR Order (p)", OptionKind::Int, 1, 1.0, 10.0, true, {}, "Autoregressive order p."},
-            {"DiffOrder", "Differencing Order (d)", OptionKind::Int, 0, 0.0, 2.0, true, {}, "Number of regular differences."},
-            {"SigmaMultiplier", "Sigma Multiplier (k)", OptionKind::Double, 3.0, 1.0, 6.0, true, {}, "Control limit multiplier."},
-            {"RunsRules", "Apply Runs Rules", OptionKind::Bool, true, 0.0, 0.0, false, {}, "Evaluate runs rules 2-5."},
-            extended_runs_option()
-        };
-    }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"summary", "Model Summary", OutputKind::Table, true, {}},
-            {"plot", "Residual Control Chart", OutputKind::Plot, true, {}},
-            {"violations", "Out-of-Control Signals", OutputKind::Table, true, {}}
-        };
-    }
-
-    Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto col_res = require_column(db, req, "Data");
-        if (!col_res) return col_res.error();
-        OptionReader opt(req);
-        const int d = opt.integer("DiffOrder", 0, 0, 2);
-        const int p = opt.integer("OrderP", 1, 1, 10);
-        const double k_sig = opt.number("SigmaMultiplier", 3.0, 1.0, 6.0);
-        const RunsOptions rules = read_runs_options(opt);
-        if (opt.failed()) return opt.error();
-        const auto source = extract_series(**col_res, req);
-        const auto& raw = source.values;
-        const bool has_gap = std::find(source.follows_gap.begin(), source.follows_gap.end(), true) !=
-                             source.follows_gap.end();
-        if (raw.size() < static_cast<size_t>(p + d + 5)) {
-            return st::core::make_error(ErrorCode::InsufficientData, "Insufficient data for AR(p) model.");
-        }
-        if (std::all_of(raw.begin(), raw.end(), [&](double v) { return v == raw.front(); })) {
-            return st::core::make_error(ErrorCode::InsufficientData, "The series is constant, so no model can be fitted.");
-        }
-        const auto series = (d > 0) ? st::math::difference(raw, d, 0) : raw;
-        if (series.size() < static_cast<size_t>(p + 5)) {
-            return st::core::make_error(ErrorCode::InsufficientData, "Insufficient data for AR(p) model.");
-        }
-        auto ar = st::math::fit_ar(series, p, 5, 0.95, true);
-        if (!ar) return ar.error();
-
-        std::vector<double> resid, idx;
-        for (size_t i = 0; i < ar->residuals.size(); ++i) {
-            if (std::isfinite(ar->residuals[i])) {
-                resid.push_back(ar->residuals[i]);
-                idx.push_back(static_cast<double>(i + 1));
-            }
-        }
-        double magnitude = 0.0;
-        for (double v : raw) magnitude = std::max(magnitude, std::abs(v));
-        const double sigma_e = std::sqrt(std::max(0.0, ar->sigma2));
-        if (!(sigma_e > 1e-10 * magnitude)) {
-            return st::core::make_error(ErrorCode::InsufficientData,
-                "The model fits the series exactly, so residual sigma cannot be estimated.");
-        }
-        if (!std::isfinite(sigma_e) || !std::isfinite(ar->aic)) {
-            return st::core::make_error(ErrorCode::InvalidArgument,
-                "The model cannot be computed for these data: the values are too large.");
-        }
-        const std::vector<double> lcl(resid.size(), -k_sig * sigma_e);
-        const std::vector<double> ucl(resid.size(), k_sig * sigma_e);
-        const auto runs = check_runs_rules(resid, 0.0, sigma_e, k_sig, rules);
-
-        ProcedureOutput out;
-        out.procedure_id = "ARIMACHART";
-        out.title = "ARIMA Control Chart";
-        if (has_gap) {
-            out.warnings.push_back("The series contains missing or excluded rows; the values around each gap were joined.");
-        }
-        out.scalars["ar_p"] = static_cast<double>(p);
-        out.scalars["diff_d"] = static_cast<double>(d);
-        out.scalars["sigma_residual"] = sigma_e;
-        out.scalars["aic"] = ar->aic;
-        out.scalars["ooc_count"] = static_cast<double>(runs.ooc_indices.size());
-        out.alert_status = alert_status_from_runs(runs);
-        out.analysis_summary = "ARI(" + std::to_string(p) + "," + std::to_string(d) +
-                               ") residual chart: sigma_e=" + fmt_num(sigma_e) +
-                               ", AIC=" + fmt_num(ar->aic) + ".";
-
-        std::vector<std::pair<std::string, CellValue>> kv = {
-            {"Model", "ARI(" + std::to_string(p) + "," + std::to_string(d) + ")"},
-            {"Residual Count", static_cast<int64_t>(resid.size())},
-            {"Residual Std Dev", sigma_e},
-            {"AIC", ar->aic},
-            {"BIC", ar->bic},
-            {"LCL", -k_sig * sigma_e},
-            {"UCL", k_sig * sigma_e},
-            {"OOC Points", static_cast<int64_t>(runs.ooc_indices.size())}
-        };
-        for (size_t j = 0; j < ar->phi.size(); ++j) {
-            kv.push_back({"AR(" + std::to_string(j + 1) + ") phi", ar->phi[j]});
-        }
-        out.tables.push_back(make_kv_table("summary", "ARIMA Chart Summary", kv, out.analysis_summary));
-        out.plots.push_back(make_control_chart_plot("plot", "Forecast Error (Residual) Control Chart",
-                                                    "Index", "Residual", idx, resid, lcl, 0.0, ucl,
-                                                    runs.ooc_indices, "Residual"));
-        out.tables.push_back(make_violations_table("violations", "Residual Signals", resid, runs));
-        return out;
-    }
-};
-
-// =============================================================================
-// 6. CUSCORECHART — Box-Luceno Cuscore Chart for specific fault signatures
+// 5. CUSCORECHART — Box-Luceno Cuscore Chart for specific fault signatures
 // =============================================================================
 class CuscoreChartProc final : public IProcedure {
 public:
@@ -766,7 +640,7 @@ private:
 };
 
 // =============================================================================
-// 7. RUNCHART — Nonparametric Run Chart with two runs tests
+// 6. RUNCHART — Nonparametric Run Chart with two runs tests
 // =============================================================================
 struct RunCount {
     size_t runs{0};
@@ -1042,7 +916,7 @@ public:
 };
 
 // =============================================================================
-// 8. TSQUARED — Hotelling T^2 Multivariate Control Chart
+// 7. TSQUARED — Hotelling T^2 Multivariate Control Chart
 // =============================================================================
 class TSquaredProc final : public IProcedure {
 public:
@@ -1415,7 +1289,7 @@ private:
 };
 
 // =============================================================================
-// 9. MEWMA — Multivariate EWMA Control Chart (Lowry et al. 1992)
+// 8. MEWMA — Multivariate EWMA Control Chart (Lowry et al. 1992)
 // =============================================================================
 class MewmaProc final : public IProcedure {
 public:
@@ -1517,7 +1391,7 @@ public:
 };
 
 // =============================================================================
-// 10. CTRLDESIGN — Control Chart Design (OC Curve & ARL Calculator)
+// 9. CTRLDESIGN — Control Chart Design (OC Curve & ARL Calculator)
 // =============================================================================
 class CtrlDesignProc final : public IProcedure {
 public:
@@ -1647,7 +1521,7 @@ public:
 };
 
 // =============================================================================
-// 11. ACCEPTCHART — Acceptance Control Chart
+// 10. ACCEPTCHART — Acceptance Control Chart
 // =============================================================================
 class AcceptChartProc final : public IProcedure {
 public:
@@ -1802,7 +1676,7 @@ void register_adv_charts(ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<MaChartProc>());
     registry.register_procedure(std::make_shared<CusumVMaskProc>());
     registry.register_procedure(std::make_shared<TabularCusumProc>());
-    registry.register_procedure(std::make_shared<ArimaChartProc>());
+    register_arima_chart(registry);
     registry.register_procedure(std::make_shared<CuscoreChartProc>());
     registry.register_procedure(std::make_shared<RunChartProc>());
     registry.register_procedure(std::make_shared<TSquaredProc>());

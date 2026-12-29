@@ -1,6 +1,7 @@
 #include "st/ui/analysis_window.hpp"
 
 #include "st/ui/procedure_dialogs.hpp"
+#include "st/ui/look.hpp"
 #include "st/ui/prompts.hpp"
 
 #include <QAction>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <map>
 #include <utility>
 
 namespace st::ui {
@@ -29,7 +31,8 @@ namespace {
     if (std::holds_alternative<std::monostate>(cell)) return {};
     if (std::holds_alternative<double>(cell)) {
         const double v = std::get<double>(cell);
-        if (!std::isfinite(v)) return QStringLiteral("NaN");
+        if (std::isinf(v)) return v > 0 ? QStringLiteral("Inf") : QStringLiteral("-Inf");
+        if (std::isnan(v)) return QStringLiteral("NaN");
         return QString::number(v, 'g', std::max(3, sigDigits));
     }
     if (std::holds_alternative<int64_t>(cell)) {
@@ -191,6 +194,9 @@ void AnalysisWindow::init() {
     addAct(QStringLiteral("Export HTML"), &AnalysisWindow::onExportHtml);
     addAct(QStringLiteral("Export PNG/SVG"), &AnalysisWindow::onExportPlot);
     addAct(QStringLiteral("Copy Plot"), &AnalysisWindow::onCopyPlot);
+    tb->actions().front()->setShortcut(QKeySequence::Refresh);
+    tb->actions().front()->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    makeKeyboardAccessible(*tb);
     root->addWidget(tb);
 
     staleBar_ = new QFrame(this);
@@ -261,6 +267,14 @@ st::engine::ProcedureOutput AnalysisWindow::visibleOutput() const {
     std::erase_if(out.tables, [&](const auto& t) { return !paneVisible(t.key); });
     std::erase_if(out.plots, [&](const auto& p) { return !paneVisible(p.key); });
     std::erase_if(out.images, [&](const auto& i) { return !paneVisible(i.key); });
+    // As shown: the slice the user has chosen and the labels where the user has put them.
+    for (int i = 0; i < rightTabs_->count(); ++i) {
+        const auto* canvas = qobject_cast<const PlotCanvasWidget*>(rightTabs_->widget(i));
+        if (!canvas) continue;
+        for (auto& p : out.plots) {
+            if (p.key == canvas->plotSpec().key) p = canvas->plotSpec();
+        }
+    }
     return out;
 }
 
@@ -284,6 +298,12 @@ void AnalysisWindow::updateOutput(const st::engine::ProcedureOutput& output) {
 }
 
 void AnalysisWindow::populatePanes() {
+    std::map<std::string, st::engine::PlotSpec> previous;  // labels the user has moved survive a rerun
+    for (int i = 0; i < rightTabs_->count(); ++i) {
+        if (const auto* canvas = qobject_cast<const PlotCanvasWidget*>(rightTabs_->widget(i))) {
+            previous.insert_or_assign(canvas->plotSpec().key, canvas->plotSpec());
+        }
+    }
     // clear() only detaches the pages. The panes may be rebuilt from a signal of
     // one of them, so they are deleted later.
     for (auto* tabs : {leftTabs_, rightTabs_}) {
@@ -316,6 +336,7 @@ void AnalysisWindow::populatePanes() {
                                      static_cast<int>(t.headers.size()), leftTabs_);
         tbl->setAlternatingRowColors(true);
         tbl->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        tbl->setTabKeyNavigation(false);  // Tab leaves the table
         QStringList hdrs;
         for (const auto& h : t.headers) hdrs.push_back(QString::fromStdString(h));
         tbl->setHorizontalHeaderLabels(hdrs);
@@ -339,7 +360,7 @@ void AnalysisWindow::populatePanes() {
             v->addWidget(new QLabel(note, page));
             v->addWidget(tbl, 1);
         }
-        const int tab = leftTabs_->addTab(page, literalLabel(QString::fromStdString(t.title).left(22)));
+        const int tab = leftTabs_->addTab(page, tabTitle(QString::fromStdString(t.title)));
         leftTabs_->setTabToolTip(tab, QString::fromStdString(t.title));
     }
 
@@ -349,9 +370,10 @@ void AnalysisWindow::populatePanes() {
         auto* canvas = new PlotCanvasWidget(rightTabs_);
         canvas->setGraphicsProfile(app_.session().preferences.graphics_profile);
         canvas->setPlotSpec(pl);
+        if (const auto it = previous.find(pl.key); it != previous.end()) canvas->keepLabelsOf(it->second);
         connect(canvas, &PlotCanvasWidget::plotDoubleClicked,
                 this, &AnalysisWindow::onToggleMaximizePlot);
-        const int tab = rightTabs_->addTab(canvas, literalLabel(QString::fromStdString(pl.title).left(22)));
+        const int tab = rightTabs_->addTab(canvas, tabTitle(QString::fromStdString(pl.title)));
         rightTabs_->setTabToolTip(tab, QString::fromStdString(pl.title));
     }
 
@@ -359,7 +381,7 @@ void AnalysisWindow::populatePanes() {
     for (const auto& image : output_.images) {
         if (!paneVisible(image.key)) continue;
         const QString title = QString::fromStdString(image.title.empty() ? image.key : image.title);
-        const int tab = rightTabs_->addTab(new ImagePane(image, rightTabs_), literalLabel(title.left(22)));
+        const int tab = rightTabs_->addTab(new ImagePane(image, rightTabs_), tabTitle(title));
         rightTabs_->setTabToolTip(tab, title);
     }
 
@@ -392,7 +414,7 @@ QString AnalysisWindow::buildReportHtml() const {
         for (const auto& [k, v] : output_.scalars) {
             html += QStringLiteral("<span style='display:inline-block; margin:2px 6px 2px 0; padding:3px 8px; "
                                    "background:#EFF6FF; border:1px solid #BFDBFE; border-radius:4px; font-size:11px;'>"
-                                   "<b>%1:</b> %2</span>")
+                                   "<b>%1:</b>&nbsp;%2</span>&nbsp;&nbsp; ")
                         .arg(QString::fromStdString(k).toHtmlEscaped(),
                              QString::number(v, 'g', std::max(3, sig)));
         }

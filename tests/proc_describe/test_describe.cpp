@@ -67,7 +67,7 @@ TEST_CASE("ONEVAR computes accurate summary statistics and outputs", "[proc_desc
     REQUIRE(res->find_table("summary") != nullptr);
     CHECK(res->find_table("summary")->rows.size() == 33);
     REQUIRE(res->plots.size() >= 6);
-    REQUIRE(res->saveable_columns.size() == 3);
+    REQUIRE(res->saveable_columns.size() == 10);
 }
 
 TEST_CASE("MULTVAR computes covariance and correlations accurately", "[proc_describe]") {

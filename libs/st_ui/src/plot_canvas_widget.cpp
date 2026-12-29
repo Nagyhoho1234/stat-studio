@@ -1,12 +1,26 @@
 #include "st/ui/plot_canvas_widget.hpp"
 
+#include "st/io/shape_layout.hpp"
+
+#include <QBoxLayout>
+#include <QComboBox>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QIcon>
+#include <QKeyEvent>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPixmap>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
+#include <QStyle>
 #include <QSvgGenerator>
+#include <QTextDocument>
+#include <QToolButton>
 #include <QToolTip>
 #include <QWheelEvent>
 
@@ -152,7 +166,88 @@ void fix_range(double& lo, double& hi) {
 
 }  // namespace
 
+// ---- Controls of plots with frames --------------------------------------------------------------------------
+namespace {
+
+enum class MediaIcon { Stop, First, Back, Forward, Last, Replay };
+
+QIcon media_icon(MediaIcon kind) {
+    constexpr double kScale = 4.0;  // sharp on high resolution screens
+    QPixmap map(static_cast<int>(18 * kScale), static_cast<int>(18 * kScale));
+    map.setDevicePixelRatio(kScale);
+    map.fill(Qt::transparent);
+    QPainter p(&map);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QColor ink("#0F172A");
+    p.setPen(Qt::NoPen);
+    p.setBrush(ink);
+    if (kind == MediaIcon::Back || kind == MediaIcon::First) {  // mirrored
+        p.translate(18.0, 0.0);
+        p.scale(-1.0, 1.0);
+    }
+    switch (kind) {
+        case MediaIcon::Stop: p.drawRect(QRectF(4, 4, 10, 10)); break;
+        case MediaIcon::Back:
+        case MediaIcon::Forward: p.drawPolygon(QPolygonF{{5, 3}, {15, 9}, {5, 15}}); break;
+        case MediaIcon::First:
+        case MediaIcon::Last:
+            p.drawPolygon(QPolygonF{{3, 3}, {12, 9}, {3, 15}});
+            p.drawRect(QRectF(12, 3, 2.5, 12));
+            break;
+        case MediaIcon::Replay:
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(ink, 2.0));
+            p.drawArc(QRectF(3.5, 3.5, 11, 11), 60 * 16, -300 * 16);
+            p.setPen(Qt::NoPen);
+            p.setBrush(ink);
+            p.drawPolygon(QPolygonF{{7, 0.5}, {13, 4}, {7.5, 8}});
+            break;
+    }
+    p.end();
+    return QIcon(map);
+}
+
+// Tooltips take text that looks like HTML for HTML, which could load pictures from anywhere.
+QString plain_tip(const QString& text) {
+    return Qt::mightBeRichText(text) ? QStringLiteral("<p style='white-space:pre'>%1</p>").arg(text.toHtmlEscaped()) : text;
+}
+
+// Two groups side by side, or one above the other where the plot is narrow
+class FrameBar final : public QWidget {
+public:
+    explicit FrameBar(QWidget* parent) : QWidget(parent), groups_(new QBoxLayout(QBoxLayout::LeftToRight, this)) {
+        groups_->setContentsMargins(8, 4, 8, 4);
+        groups_->setSpacing(6);
+        setAttribute(Qt::WA_NoMousePropagation);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+    QHBoxLayout* add_group(int stretch) {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(4);
+        groups_->addLayout(row, stretch);
+        return row;
+    }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        const auto wanted = width() >= 640 ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom;
+        if (groups_->direction() != wanted) groups_->setDirection(wanted);
+        QWidget::resizeEvent(event);
+    }
+
+private:
+    QBoxLayout* groups_;
+};
+
+}  // namespace
+
 PlotCanvasWidget::PlotCanvasWidget(QWidget* parent) : QWidget(parent) {
+    auto* column = new QVBoxLayout(this);
+    column->setContentsMargins(0, 0, 0, 0);
+    column->setSpacing(0);
+    column->addStretch(1);
+    timer_.setTimerType(Qt::PreciseTimer);
+    connect(&timer_, &QTimer::timeout, this, &PlotCanvasWidget::nextFrame);
     setMinimumSize(280, 200);
     setMouseTracking(true);
     setAutoFillBackground(false);
@@ -167,6 +262,12 @@ void PlotCanvasWidget::setPlotSpec(const st::engine::PlotSpec& spec) {
     zoom_ = 1.0;
     panX_ = 0.0;
     panY_ = 0.0;
+    if (spec_.frame >= spec_.frames.size()) spec_.frame = 0;
+    drag_ = Drag::None;
+    const bool had_selection = !selected_.empty();
+    selected_.clear();
+    buildControls();
+    if (had_selection) emit selectionChanged({});
     update();
 }
 
@@ -230,21 +331,360 @@ void PlotCanvasWidget::paintEvent(QPaintEvent* /*event*/) {
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::TextAntialiasing, true);
     hoverPoints_.clear();
-    paintScene(p, rect(), &hoverPoints_);
+    labelBoxes_.clear();
+    const QColor bg(QString::fromStdString(profile_.background_color));
+    p.fillRect(rect(), bg.isValid() ? bg : Qt::white);
+    paintScene(p, plotRect(), &hoverPoints_);
+    if (keyboardFocus_ && hasFocus() && readout_) {
+        p.setPen(QPen(QColor("#2563EB"), 2.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(plotRect().adjusted(1.0, 1.0, -1.0, -1.0));
+    }
+}
+
+QRectF PlotCanvasWidget::plotRect() const {
+    QRectF r = rect();
+    if (bar_) r.setTop(bar_->geometry().bottom() + 1.0);
+    if (readout_) r.setBottom(readout_->geometry().top());
+    return r;
+}
+
+// ---- Frames ---------------------------------------------------------------------------------------------------
+void PlotCanvasWidget::buildControls() {
+    stop();
+    delete bar_;  // with everything on it
+    delete readout_;
+    bar_ = nullptr;
+    readout_ = nullptr;
+    slider_ = nullptr;
+    frameText_ = nullptr;
+    rate_ = nullptr;
+    auto* column = static_cast<QVBoxLayout*>(layout());
+    const bool frames = frameCount() > 1, selectable = !items().empty();
+    setFocusPolicy(frames || selectable ? Qt::StrongFocus : Qt::ClickFocus);
+    setAccessibleName(QString::fromStdString(spec_.title));
+
+    if (frames) {
+        const QString name = spec_.frame_name.empty() ? QStringLiteral("Slice") : QString::fromStdString(spec_.frame_name);
+        auto* bar = new FrameBar(this);
+        bar_ = bar;
+        const auto text = [&](const QString& words) {
+            auto* l = new QLabel(words, bar);
+            l->setTextFormat(Qt::PlainText);
+            l->setStyleSheet(QStringLiteral("border:none; background:transparent; color:#0F172A;"));
+            return l;
+        };
+        auto* row = bar->add_group(1);
+        row->addWidget(text(fontMetrics().elidedText(name, Qt::ElideRight, 120)));
+        frameText_ = text({});
+        int widest = 24;
+        for (const auto& f : spec_.frames) widest = std::max(widest, fontMetrics().horizontalAdvance(QString::fromStdString(f.label)) + 8);
+        frameText_->setFixedWidth(std::min(widest, 140));
+        frameText_->setAlignment(Qt::AlignCenter);
+        row->addWidget(frameText_);
+        slider_ = new QSlider(Qt::Horizontal, bar);
+        slider_->setRange(0, frameCount() - 1);
+        slider_->setPageStep(std::max(1, frameCount() / 10));
+        slider_->setValue(currentFrame());
+        slider_->setAccessibleName(name);
+        slider_->setStyleSheet(QStringLiteral("QSlider{border:none; background:transparent;}"));
+        slider_->setMinimumWidth(80);
+        slider_->installEventFilter(this);
+        connect(slider_, &QSlider::valueChanged, this, [this](int k) { setCurrentFrame(k); });
+        connect(slider_, &QSlider::sliderPressed, this, &PlotCanvasWidget::stop);
+        row->addWidget(slider_, 1);
+
+        if (spec_.frame_playback) {
+            row = bar->add_group(0);
+            const auto button = [&](MediaIcon icon, const QString& what, auto&& action) {
+                auto* b = new QToolButton(bar);
+                b->setIcon(media_icon(icon));
+                b->setIconSize(QSize(18, 18));
+                b->setToolTip(what);
+                b->setAccessibleName(what);
+                b->setFocusPolicy(Qt::StrongFocus);
+                b->setAutoRaise(true);
+                b->setStyleSheet(QStringLiteral("QToolButton{border:1px solid transparent; border-radius:4px; padding:2px; background:transparent;}"
+                                                "QToolButton:hover{background:#E2E8F0;} QToolButton:focus{border-color:#2563EB;}"
+                                                "QToolButton[active=\"true\"]{background:#BFDBFE;}"));
+                connect(b, &QToolButton::clicked, this, action);
+                row->addWidget(b);
+                return b;
+            };
+            button(MediaIcon::Stop, QStringLiteral("Stop"), [this] { stop(); });
+            button(MediaIcon::First, QStringLiteral("First"), [this] { stop(); setCurrentFrame(0); });
+            playButtons_[0] = button(MediaIcon::Back, QStringLiteral("Play backward"), [this] { play(-1, false); });
+            playButtons_[1] = button(MediaIcon::Forward, QStringLiteral("Play forward"), [this] { play(1, false); });
+            button(MediaIcon::Last, QStringLiteral("Last"), [this] { stop(); setCurrentFrame(frameCount() - 1); });
+            auto* direction = new QComboBox(bar);
+            playButtons_[2] = button(MediaIcon::Replay, QStringLiteral("Replay over and over"),
+                                     [this, direction] { play(direction->currentIndex() == 0 ? 1 : -1, true); });
+            direction->addItems({QStringLiteral("Up"), QStringLiteral("Down")});
+            direction->setAccessibleName(QStringLiteral("Replay direction"));
+            direction->setToolTip(QStringLiteral("Replay direction"));
+            direction->installEventFilter(this);
+            row->addWidget(direction);
+            row->addSpacing(4);
+            row->addWidget(text(QStringLiteral("Frames/s")));
+            rate_ = new QSpinBox(bar);
+            rate_->setRange(1, 30);
+            rate_->setValue(5);
+            rate_->setAccessibleName(QStringLiteral("Frames per second"));
+            rate_->setToolTip(QStringLiteral("Frames per second"));
+            rate_->installEventFilter(this);
+            connect(rate_, &QSpinBox::valueChanged, this, [this](int fps) { timer_.setInterval(1000 / fps); });
+            timer_.setInterval(1000 / rate_->value());
+            row->addWidget(rate_);
+            row->addStretch(1);
+        }
+        column->insertWidget(0, bar);
+        bar->show();
+        showFrameText();
+    }
+    if (selectable) {
+        readout_ = new QLabel(this);
+        readout_->setTextFormat(Qt::PlainText);
+        readout_->setAttribute(Qt::WA_NoMousePropagation);
+        readout_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        readout_->setStyleSheet(QStringLiteral("QLabel{border:none; background:transparent; color:#0F172A; padding:2px 8px 4px 8px;}"));
+        column->addWidget(readout_);
+        readout_->show();
+    }
+    updateReadout();
+}
+
+bool PlotCanvasWidget::eventFilter(QObject* watched, QEvent* event) {
+    // As for the plot itself, the wheel scrolls the page around it until the control has been clicked.
+    if (event->type() == QEvent::Wheel) {
+        if (const auto* w = qobject_cast<QWidget*>(watched); w && !w->hasFocus()) {
+            event->ignore();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void PlotCanvasWidget::showFrameText() {
+    if (!slider_) return;
+    const QString label = QString::fromStdString(spec_.frames[spec_.frame].label);
+    frameText_->setText(fontMetrics().elidedText(label, Qt::ElideRight, frameText_->width()));
+    slider_->setAccessibleDescription(QStringLiteral("%1 (%2 of %3)").arg(label).arg(currentFrame() + 1).arg(frameCount()));
+}
+
+void PlotCanvasWidget::setCurrentFrame(int index) {
+    if (frameCount() == 0) return;
+    const auto k = static_cast<std::size_t>(std::clamp(index, 0, frameCount() - 1));
+    if (k == spec_.frame) return;
+    spec_.frame = k;
+    const auto& f = spec_.frames[k];
+    spec_.subtitle = f.subtitle;
+    for (std::size_t i = 0; i < spec_.shapes.size(); ++i) {
+        auto& s = spec_.shapes[i];
+        if (i < f.fills.size()) s.fill = f.fills[i];
+        if (i < f.names.size()) s.name = f.names[i];
+        if (i < f.labels.size()) s.label = f.labels[i];
+    }
+    if (!f.series.empty()) spec_.series = f.series;
+    if (!f.legend.empty()) spec_.legend = f.legend;
+    if (!f.annotations.empty()) spec_.annotations = f.annotations;
+    if (slider_) {
+        const QSignalBlocker quiet(slider_);
+        slider_->setValue(static_cast<int>(k));
+    }
+    showFrameText();
+    updateReadout();
+    update();
+    emit frameChanged(static_cast<int>(k));
+}
+
+void PlotCanvasWidget::play(int direction, bool loop) {
+    if (frameCount() < 2) return;
+    direction_ = direction < 0 ? -1 : 1;
+    loop_ = loop;
+    const int start = direction_ > 0 ? 0 : frameCount() - 1, end = frameCount() - 1 - start;
+    if (currentFrame() == end) setCurrentFrame(start);
+    timer_.start();
+    markPlaying();
+}
+
+void PlotCanvasWidget::stop() {
+    timer_.stop();
+    markPlaying();
+}
+
+void PlotCanvasWidget::markPlaying() {
+    if (!rate_) return;  // no playback buttons
+    const int active = !timer_.isActive() ? -1 : loop_ ? 2 : direction_ > 0 ? 1 : 0;
+    for (int k = 0; k < 3; ++k) {
+        auto* b = playButtons_[static_cast<std::size_t>(k)];
+        b->setProperty("active", k == active);
+        b->style()->unpolish(b);
+        b->style()->polish(b);
+    }
+}
+
+void PlotCanvasWidget::nextFrame() {
+    int k = currentFrame() + direction_;
+    if (k < 0 || k >= frameCount()) {
+        if (!loop_) {
+            stop();
+            return;
+        }
+        k = direction_ > 0 ? 0 : frameCount() - 1;
+    }
+    setCurrentFrame(k);
+}
+
+void PlotCanvasWidget::hideEvent(QHideEvent* event) {
+    stop();
+    QWidget::hideEvent(event);
+}
+
+// ---- Selection ------------------------------------------------------------------------------------------------
+// Everything that can be selected: labelled points first, then named outlines, each in alphabetical order.
+std::vector<PlotCanvasWidget::Item> PlotCanvasWidget::items() const {
+    std::vector<Item> points, outlines;
+    if (spec_.shapes.empty()) return points;
+    for (const auto& s : spec_.series) {
+        if (!s.show_markers) continue;
+        for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.labels.size()}); ++i) {
+            if (!s.labels[i].empty() && is_finite_d(s.x[i]) && is_finite_d(s.y[i])) points.push_back({-1, QString::fromStdString(s.labels[i]), s.x[i], s.y[i]});
+        }
+    }
+    for (std::size_t i = 0; i < spec_.shapes.size(); ++i) {
+        const auto& s = spec_.shapes[i];
+        if (!s.name.empty() && !s.rings.empty()) outlines.push_back({static_cast<int>(i), QString::fromStdString(s.name), 0.0, 0.0});
+    }
+    for (auto* list : {&points, &outlines}) {
+        std::stable_sort(list->begin(), list->end(), [](const Item& a, const Item& b) { return a.label.compare(b.label, Qt::CaseInsensitive) < 0; });
+    }
+    points.insert(points.end(), outlines.begin(), outlines.end());
+    return points;
+}
+
+// Name and current value. The value changes with the frame.
+QString PlotCanvasWidget::itemText(const Item& item) const {
+    if (item.shape >= 0) return QString::fromStdString(spec_.shapes[static_cast<std::size_t>(item.shape)].name);
+    for (const auto& s : spec_.series) {
+        for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.labels.size()}); ++i) {
+            if (s.x[i] == item.x && s.y[i] == item.y && QString::fromStdString(s.labels[i]) == item.label) {
+                return i < s.z.size() ? QStringLiteral("%1: %2").arg(item.label, fmt_num(s.z[i])) : item.label;
+            }
+        }
+    }
+    return item.label + QStringLiteral(": no data");
+}
+
+QStringList PlotCanvasWidget::selectedItems() const {
+    QStringList out;
+    for (const auto& i : selected_) out << itemText(i);
+    return out;
+}
+
+void PlotCanvasWidget::clearSelection() { select({}); }
+
+void PlotCanvasWidget::select(std::vector<Item> items) {
+    if (items == selected_) return;
+    selected_ = std::move(items);
+    updateReadout();
+    update();
+    emit selectionChanged(selectedItems());
+}
+
+void PlotCanvasWidget::updateReadout() {
+    if (!readout_) return;
+    QString text = selectedItems().join(QStringLiteral(";  "));
+    if (text.isEmpty()) {
+        text = QStringLiteral("Click an item or use the arrow keys to see its value. Ctrl+click selects several.");
+        if (std::any_of(spec_.shapes.begin(), spec_.shapes.end(), [](const auto& s) { return !s.label.empty(); })) {
+            text += QStringLiteral(" Drag a label to move it, or press Alt and an arrow key.");
+        }
+    } else if (frameCount() > 1 && !spec_.subtitle.empty() && spec_.frame_playback) {
+        text = QStringLiteral("%1  (%2)").arg(text, QString::fromStdString(spec_.subtitle));
+    }
+    setAccessibleDescription(text);
+    readout_->setToolTip(plain_tip(text));
+    readout_->setText(readout_->fontMetrics().elidedText(text, Qt::ElideRight, std::max(40, width() - 18)));
+}
+
+void PlotCanvasWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    updateReadout();
+}
+
+const PlotCanvasWidget::HoverPoint* PlotCanvasWidget::hoverAt(const QPointF& pos) const {
+    double bestDist = 14.0;
+    const HoverPoint* best = nullptr;
+    for (const auto& hp : hoverPoints_) {
+        if (!hp.area.isEmpty()) continue;
+        const double d = std::hypot(hp.screenPos.x() - pos.x(), hp.screenPos.y() - pos.y());
+        if (d < bestDist) {
+            bestDist = d;
+            best = &hp;
+        }
+    }
+    if (!best) {
+        for (const auto& hp : hoverPoints_) if (hp.area.contains(pos)) best = &hp;
+    }
+    return best;
+}
+
+// ---- Labels ---------------------------------------------------------------------------------------------------
+int PlotCanvasWidget::labelAt(const QPointF& pos) const {
+    for (std::size_t i = labelBoxes_.size(); i-- > 0;) if (labelBoxes_[i].box.contains(pos)) return static_cast<int>(i);
+    return -1;
+}
+
+void PlotCanvasWidget::moveLabel(const LabelBox& label, const QPointF& centre) {
+    auto& s = spec_.shapes[label.shape];
+    const QRectF page = plotRect();
+    const QPointF to(std::clamp(centre.x(), page.left(), page.right()), std::clamp(centre.y(), page.top(), page.bottom()));
+    s.label_dx = (to.x() - label.anchor.x()) / pixelsPerUnit_.x();
+    s.label_dy = (to.y() - label.anchor.y()) / pixelsPerUnit_.y();
+    if (s.label_dx == 0.0 && s.label_dy == 0.0) s.label_dx = 0.001 / pixelsPerUnit_.x();  // 0 would mean "not moved"
+    update();
+}
+
+void PlotCanvasWidget::keepLabelsOf(const st::engine::PlotSpec& previous) {
+    // Labels are the same when they belong to the same place, whatever their order.
+    for (const auto& old : previous.shapes) {
+        if (old.label_dx == 0.0 && old.label_dy == 0.0) continue;
+        for (auto& s : spec_.shapes) {
+            if (s.label_x != old.label_x || s.label_y != old.label_y || s.rings.empty() != old.rings.empty()) continue;
+            s.label_dx = old.label_dx;
+            s.label_dy = old.label_dy;
+        }
+    }
+    update();
 }
 
 void PlotCanvasWidget::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
-        dragging_ = true;
-        lastDragPos_ = event->position();
-        setCursor(Qt::ClosedHandCursor);
+        pressPos_ = lastDragPos_ = event->position();
+        keyboardFocus_ = false;
+        const int label = labelAt(pressPos_);
+        drag_ = label >= 0 ? Drag::Label : Drag::Click;
+        if (label >= 0) dragLabel_ = labelBoxes_[static_cast<std::size_t>(label)];
+        update();
     }
     QWidget::mousePressEvent(event);
 }
 
 void PlotCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
-    if (dragging_) {
+    if (drag_ != Drag::None) {
+        const bool far = (pos - pressPos_).manhattanLength() > 3.0;
+        if (drag_ == Drag::Label) {
+            if (far) dragMoved_ = true;
+            if (dragMoved_) {
+                setCursor(Qt::ClosedHandCursor);
+                moveLabel(dragLabel_, dragLabel_.box.center() + pos - pressPos_);
+            }
+            return;
+        }
+        if (drag_ == Drag::Click && !far) return;
+        if (drag_ == Drag::Click) setCursor(Qt::ClosedHandCursor);
+        drag_ = Drag::Pan;
         const QPointF delta = pos - lastDragPos_;
         lastDragPos_ = pos;
         const double w = std::max(1.0, static_cast<double>(width()) - 110.0);
@@ -255,18 +695,14 @@ void PlotCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
-    // Hover tooltip lookup
-    double bestDist = 14.0;
-    const HoverPoint* best = nullptr;
-    for (const auto& hp : hoverPoints_) {
-        const double d = std::hypot(hp.screenPos.x() - pos.x(), hp.screenPos.y() - pos.y());
-        if (d < bestDist) {
-            bestDist = d;
-            best = &hp;
-        }
+    const HoverPoint* best = hoverAt(pos);
+    if (readout_) {
+        if (labelAt(pos) >= 0) setCursor(Qt::OpenHandCursor);
+        else if (best && best->item.valid()) setCursor(Qt::PointingHandCursor);
+        else unsetCursor();
     }
     if (best) {
-        QToolTip::showText(event->globalPosition().toPoint(), best->text, this);
+        QToolTip::showText(event->globalPosition().toPoint(), plain_tip(best->text), this);
         emit pointHovered(best->text);
     } else {
         QToolTip::hideText();
@@ -275,11 +711,119 @@ void PlotCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void PlotCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
-    if (dragging_) {
-        dragging_ = false;
+    if (event->button() == Qt::LeftButton && drag_ != Drag::None) {
+        if (readout_ && (drag_ == Drag::Click || (drag_ == Drag::Label && !dragMoved_))) {
+            Item item;
+            if (const HoverPoint* at = hoverAt(event->position())) item = at->item;
+            if (const auto& s = spec_.shapes[dragLabel_.shape < spec_.shapes.size() ? dragLabel_.shape : 0];
+                drag_ == Drag::Label && !s.rings.empty() && !s.name.empty()) item = {static_cast<int>(dragLabel_.shape), {}, 0.0, 0.0};
+            std::vector<Item> chosen;
+            if (event->modifiers() & Qt::ControlModifier) {
+                chosen = selected_;
+                if (const auto it = std::find(chosen.begin(), chosen.end(), item); it != chosen.end()) chosen.erase(it);
+                else if (item.valid()) chosen.push_back(item);
+            } else if (item.valid()) {
+                chosen.push_back(item);
+            }
+            select(std::move(chosen));
+        }
+        drag_ = Drag::None;
+        dragMoved_ = false;
         unsetCursor();
     }
     QWidget::mouseReleaseEvent(event);
+}
+
+void PlotCanvasWidget::focusInEvent(QFocusEvent* event) {
+    keyboardFocus_ = event->reason() == Qt::TabFocusReason || event->reason() == Qt::BacktabFocusReason;
+    QWidget::focusInEvent(event);
+    update();
+}
+
+void PlotCanvasWidget::focusOutEvent(QFocusEvent* event) {
+    QWidget::focusOutEvent(event);
+    update();
+}
+
+// Arrow keys and first letters select items; with Alt the arrows move the label of the selected one and Backspace puts
+// it back. Page Up/Down, Home and End change the frame, the space bar starts and stops playback.
+void PlotCanvasWidget::keyPressEvent(QKeyEvent* event) {
+    const int key = event->key();
+    const auto mods = event->modifiers() & ~Qt::KeypadModifier;
+    const QPointF step = key == Qt::Key_Left    ? QPointF(-1, 0)
+                         : key == Qt::Key_Right ? QPointF(1, 0)
+                         : key == Qt::Key_Up    ? QPointF(0, -1)
+                         : key == Qt::Key_Down  ? QPointF(0, 1)
+                                                : QPointF();
+    const bool arrow = !step.isNull();
+    if (frameCount() > 1 && mods == Qt::NoModifier) {
+        const auto go = [&](int k) {
+            stop();
+            setCurrentFrame(k);
+        };
+        if (key == Qt::Key_PageUp) return go(currentFrame() - 1);
+        if (key == Qt::Key_PageDown) return go(currentFrame() + 1);
+        if (key == Qt::Key_Home) return go(0);
+        if (key == Qt::Key_End) return go(frameCount() - 1);
+        if (key == Qt::Key_Space && spec_.frame_playback) {
+            if (isPlaying()) stop();
+            else play(1, false);
+            return;
+        }
+    }
+    if (readout_) {
+        if (((arrow && mods == Qt::AltModifier) || (key == Qt::Key_Backspace && mods == Qt::NoModifier)) && !selected_.empty()) {
+            const Item& item = selected_.back();
+            const auto own = std::find_if(labelBoxes_.begin(), labelBoxes_.end(), [&](const LabelBox& l) {
+                const auto& s = spec_.shapes[l.shape];
+                return item.shape >= 0 ? static_cast<int>(l.shape) == item.shape : s.rings.empty() && s.label_x == item.x && s.label_y == item.y;
+            });
+            if (own != labelBoxes_.end()) {
+                auto& s = spec_.shapes[own->shape];
+                if (arrow) {
+                    own->box.translate(4.0 * step);  // several key presses may come before the next repaint
+                    moveLabel(*own, own->box.center());
+                } else {
+                    s.label_dx = s.label_dy = 0.0;
+                    update();
+                }
+            }
+            return;
+        }
+        const QString typed = event->text();
+        const bool letter = typed.size() == 1 && typed[0].isLetterOrNumber() && !(mods & ~Qt::ShiftModifier);
+        if ((arrow && mods == Qt::NoModifier) || letter) {
+            keyboardFocus_ = true;
+            const auto all = items();
+            const auto n = static_cast<std::ptrdiff_t>(all.size());
+            if (n == 0) return;
+            std::ptrdiff_t at = -1;
+            if (!selected_.empty()) {
+                at = std::distance(all.begin(), std::find_if(all.begin(), all.end(), [&](const Item& i) {
+                                       return i.shape >= 0 ? i.shape == selected_.back().shape : i == selected_.back();
+                                   }));
+                if (at == n) at = -1;
+            }
+            const bool back = step.x() < 0 || step.y() < 0;
+            if (!letter) {
+                at = back ? (at <= 0 ? n - 1 : at - 1) : (at + 1) % n;
+            } else {
+                std::ptrdiff_t k = 1;
+                while (k <= n && !all[static_cast<std::size_t>((at + k + n) % n)].label.startsWith(typed, Qt::CaseInsensitive)) ++k;
+                if (k > n) return;
+                at = (at + k + n) % n;
+            }
+            Item item = all[static_cast<std::size_t>(at)];
+            if (item.shape >= 0) item.label.clear();  // the name changes with the frame
+            select({item});
+            return;
+        }
+        if (key == Qt::Key_Escape && !selected_.empty()) {
+            clearSelection();
+            return;
+        }
+    }
+    QWidget::keyPressEvent(event);
 }
 
 void PlotCanvasWidget::mouseDoubleClickEvent(QMouseEvent* event) {
@@ -410,6 +954,11 @@ void PlotCanvasWidget::paintScene(QPainter& p, const QRectF& bounds,
                    Qt::AlignHCenter | Qt::AlignVCenter,
                    QString::fromStdString(spec_.subtitle));
         topMargin += 18.0;
+    }
+
+    if (!spec_.shapes.empty()) {
+        drawShapes(p, bounds, topMargin, hoverOut);
+        return;
     }
 
     const bool hasLegend = profile_.show_legend && spec_.show_legend && spec_.series.size() > 1;
@@ -591,6 +1140,8 @@ void PlotCanvasWidget::drawReferenceLines(QPainter& p, const QRectF& area,
                                           double xMin, double xMax, double yMin, double yMax) const {
     const QFont lf(QString::fromStdString(profile_.font_family), std::max(8, profile_.label_font_size - 1));
     p.setFont(lf);
+    const QFontMetricsF metrics(lf, p.device());
+    std::vector<QRectF> texts;  // labels of vertical lines
     for (const auto& rl : spec_.ref_lines) {
         if (!is_finite_d(rl.value)) continue;
         QColor c(QString::fromStdString(rl.color));
@@ -611,8 +1162,14 @@ void PlotCanvasWidget::drawReferenceLines(QPainter& p, const QRectF& area,
             if (sx >= area.left() && sx <= area.right()) {
                 p.drawLine(QPointF(sx, area.top()), QPointF(sx, area.bottom()));
                 if (!rl.label.empty()) {
-                    p.drawText(QPointF(sx + 4.0, area.top() + 12.0),
-                               QString::fromStdString(rl.label));
+                    const QString label = QString::fromStdString(rl.label);
+                    const double width = metrics.horizontalAdvance(label), row = metrics.height();
+                    const double left = std::max(area.left(), std::min(sx + 4.0, area.right() - width));
+                    // One line lower as long as it would cover another label
+                    QRectF box(left, area.top() + 12.0 - metrics.ascent(), width, row - 1.0);
+                    while (std::any_of(texts.begin(), texts.end(), [&](const auto& t) { return t.intersects(box.adjusted(-4.0, 0.0, 4.0, 0.0)); })) box.translate(0.0, row);
+                    texts.push_back(box);
+                    p.drawText(QPointF(left, box.top() + metrics.ascent()), label);
                 }
             }
         }
@@ -628,6 +1185,7 @@ void PlotCanvasWidget::drawLegend(QPainter& p, const QRectF& bounds, const QRect
     double y = ly;
     for (std::size_t i = 0; i < spec_.series.size() && y < area.bottom() - 16.0; ++i) {
         const auto& s = spec_.series[i];
+        if (spec_.kind == st::engine::PlotKind::Diagram && !s.show_markers && !s.show_line) continue;  // captions
         const QColor c = seriesColor(i, s);
         p.fillRect(QRectF(lx, y + 4.0, 12.0, 8.0), c);
         p.setPen(QColor(QString::fromStdString(profile_.text_color)));
@@ -672,19 +1230,51 @@ void PlotCanvasWidget::drawCartesian(QPainter& p, const QRectF& area,
                                  spec_.kind == st::engine::PlotKind::Scatter ||
                                  spec_.kind == st::engine::PlotKind::Bubble;
 
-        // Error bars / confidence band
-        if (s.lower.size() == n && s.upper.size() == n) {
+        // Confidence band / error bars
+        const bool band = s.lower.size() == n && s.upper.size() == n &&
+                          (spec_.kind == st::engine::PlotKind::Line || spec_.kind == st::engine::PlotKind::ProbabilityPlot ||
+                           spec_.kind == st::engine::PlotKind::QuantilePlot);
+        const auto bar = [&](std::size_t i) {
+            const double xv = (i < s.x.size()) ? s.x[i] : static_cast<double>(i + 1);
+            if (!is_finite_d(xv) || !is_finite_d(s.lower[i]) || !is_finite_d(s.upper[i])) return;
+            const double sx = map_x(xv, area, xMin, xMax);
+            const double syLo = map_y(s.lower[i], area, yMin, yMax);
+            const double syHi = map_y(s.upper[i], area, yMin, yMax);
             p.setPen(QPen(c, 1.2));
+            p.drawLine(QPointF(sx, syLo), QPointF(sx, syHi));
+            p.drawLine(QPointF(sx - 4.0, syLo), QPointF(sx + 4.0, syLo));
+            p.drawLine(QPointF(sx - 4.0, syHi), QPointF(sx + 4.0, syHi));
+        };
+        if (band) {  // in pieces between missing limits
+            QPolygonF high, low;
+            const auto finish = [&](std::size_t next) {
+                if (high.size() == 1) {
+                    bar(next - 1);  // a single point has no area
+                } else if (high.size() > 1) {
+                    std::reverse(low.begin(), low.end());
+                    high += low;
+                    QColor shade = c;
+                    shade.setAlphaF(0.12F);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(shade);
+                    p.drawPolygon(high);
+                }
+                high.clear();
+                low.clear();
+            };
             for (std::size_t i = 0; i < n; ++i) {
                 const double xv = (i < s.x.size()) ? s.x[i] : static_cast<double>(i + 1);
-                if (!is_finite_d(xv) || !is_finite_d(s.lower[i]) || !is_finite_d(s.upper[i])) continue;
+                if (!is_finite_d(xv) || !is_finite_d(s.lower[i]) || !is_finite_d(s.upper[i])) {
+                    finish(i);
+                    continue;
+                }
                 const double sx = map_x(xv, area, xMin, xMax);
-                const double syLo = map_y(s.lower[i], area, yMin, yMax);
-                const double syHi = map_y(s.upper[i], area, yMin, yMax);
-                p.drawLine(QPointF(sx, syLo), QPointF(sx, syHi));
-                p.drawLine(QPointF(sx - 4.0, syLo), QPointF(sx + 4.0, syLo));
-                p.drawLine(QPointF(sx - 4.0, syHi), QPointF(sx + 4.0, syHi));
+                high << QPointF(sx, map_y(s.upper[i], area, yMin, yMax));
+                low << QPointF(sx, map_y(s.lower[i], area, yMin, yMax));
             }
+            finish(n);
+        } else if (s.lower.size() == n && s.upper.size() == n) {
+            for (std::size_t i = 0; i < n; ++i) bar(i);
         }
 
         // Line path
@@ -1218,6 +1808,7 @@ void PlotCanvasWidget::drawHeatmapOrContour(QPainter& p, const QRectF& area,
         }
     }
     if (!std::isfinite(vMin) || !std::isfinite(vMax)) { vMin = 0.0; vMax = 1.0; }
+    if (spec_.has_z_bounds && spec_.z_max > spec_.z_min) { vMin = spec_.z_min; vMax = spec_.z_max; }
     if (!(vMax > vMin)) vMax = vMin + 1.0;
 
     const double cw = area.width() / static_cast<double>(cols);
@@ -1231,16 +1822,23 @@ void PlotCanvasWidget::drawHeatmapOrContour(QPainter& p, const QRectF& area,
             const QRectF cell(area.left() + static_cast<double>(c) * cw,
                               area.top() + static_cast<double>(r) * ch,
                               cw, ch);
+            if (r == c && !spec_.show_diagonal) {
+                p.fillRect(cell, Qt::white);
+                continue;
+            }
             if (!is_finite_d(v)) {
                 p.fillRect(cell, QColor("#E2E8F0"));
                 continue;
             }
             const double t = (v - vMin) / (vMax - vMin);
+            const bool crossed = r < spec_.crossed_cells.size() && c < spec_.crossed_cells[r].size() && spec_.crossed_cells[r][c];
             const QColor col = viridis_color(t);
             p.fillRect(cell, col);
-            if (annotateCells) {
+            if (crossed ? std::min(cw, ch) >= 9.0 : annotateCells && spec_.show_cell_values) {
                 p.setPen(t > 0.62 ? QColor("#0F172A") : Qt::white);
-                p.drawText(cell, Qt::AlignCenter, QString::number(v, 'f', 2));
+                QString text = crossed ? QStringLiteral("X") : QString::number(v, 'f', spec_.cell_decimals >= 0 ? std::min(spec_.cell_decimals, 15) : 2);
+                if (spec_.cell_decimals >= 0 && text.startsWith(QLatin1Char('-')) && text.toDouble() == 0.0) text.remove(0, 1);  // no "-0.00"
+                p.drawText(cell, Qt::AlignCenter, text);
             }
             if (hoverOut) {
                 const QString rl = (r < spec_.row_labels.size()) ? QString::fromStdString(spec_.row_labels[r]) : QString::number(r);
@@ -1663,6 +2261,227 @@ void PlotCanvasWidget::drawParallelCoords(QPainter& p, const QRectF& area,
     }
 }
 
+// Outlines with their points and lines: maps, sunflower plots. The layout is shared with the HTML export.
+void PlotCanvasWidget::drawShapes(QPainter& p, const QRectF& bounds, double topMargin, std::vector<HoverPoint>* hoverOut) const {
+    const QString family = QString::fromStdString(profile_.font_family);
+    const QFont small(family, std::max(8, profile_.label_font_size - 1));
+    QFont smallBold = small;
+    smallBold.setWeight(QFont::DemiBold);
+    const QColor textCol(QString::fromStdString(profile_.text_color));
+    // Metrics for the device being painted on: its resolution changes the size of point fonts.
+    const QFontMetricsF metrics(smallBold, p.device());
+
+    struct Entry {
+        QString label;
+        QColor color;  // invalid: a heading
+    };
+    const auto entries = [&](const std::vector<st::engine::PlotLegendEntry>& legend, const std::vector<st::engine::PlotSeries>& list) {
+        std::vector<Entry> out;
+        if (!profile_.show_legend || !spec_.show_legend) return out;
+        for (const auto& e : legend) out.push_back({QString::fromStdString(e.label), e.color.empty() ? QColor() : QColor(QString::fromStdString(e.color))});
+        const auto named = std::count_if(list.begin(), list.end(), [](const auto& s) { return !s.name.empty() && !s.y.empty(); });
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const auto& s = list[i];
+            if (!s.name.empty() && !s.y.empty() && (named > 1 || !legend.empty())) out.push_back({QString::fromStdString(s.name), seriesColor(i, s)});
+        }
+        return out;
+    };
+    const auto key = entries(spec_.legend, spec_.series);
+    double right = 18.0;
+    for (const auto& e : key) right = std::max(right, metrics.horizontalAdvance(e.label) + 44.0);
+    for (const auto& f : spec_.frames) {  // room for the widest key, so that the plot does not move during playback
+        if (f.legend.empty() && f.series.empty()) continue;
+        for (const auto& e : entries(f.legend.empty() ? spec_.legend : f.legend, f.series)) right = std::max(right, metrics.horizontalAdvance(e.label) + 44.0);
+    }
+    if (right > 18.0) right = std::clamp(right, 90.0, std::max(90.0, 0.32 * bounds.width()));
+    const double left = spec_.show_axes ? 68.0 : 18.0;
+    const double bottom = spec_.show_axes ? 50.0 : (spec_.annotations.empty() ? 14.0 : 26.0);
+    const QRectF area(bounds.left() + left, bounds.top() + topMargin, std::max(40.0, bounds.width() - left - right),
+                      std::max(40.0, bounds.height() - topMargin - bottom));
+    const QColor plotBg(QString::fromStdString(profile_.plot_area_color));
+    p.fillRect(area, plotBg.isValid() ? plotBg : Qt::white);
+
+    auto b = st::io::shape_bounds(spec_);
+    st::io::keep_aspect(b, spec_.aspect, area.width(), area.height());
+    const double cx = 0.5 * (b.x_min + b.x_max) + panX_ * (b.x_max - b.x_min), cy = 0.5 * (b.y_min + b.y_max) + panY_ * (b.y_max - b.y_min);
+    const double hx = 0.5 * (b.x_max - b.x_min) / zoom_, hy = 0.5 * (b.y_max - b.y_min) / zoom_;
+    b = {cx - hx, cx + hx, cy - hy, cy + hy};
+    if (spec_.show_axes) drawAxesAndGrid(p, area, b.x_min, b.x_max, b.y_min, b.y_max);
+    const auto at = [&](double x, double y) { return QPointF(map_x(x, area, b.x_min, b.x_max), map_y(y, area, b.y_min, b.y_max)); };
+    if (hoverOut) pixelsPerUnit_ = QPointF(area.width() / (b.x_max - b.x_min), -area.height() / (b.y_max - b.y_min));
+
+    p.save();
+    p.setClipRect(area);
+    if (spec_.show_axes) drawReferenceLines(p, area, b.x_min, b.x_max, b.y_min, b.y_max);
+    std::vector<st::io::PixelShape> shapes(spec_.shapes.size());
+    std::vector<st::io::LabelRequest> labels;
+    std::vector<st::io::Dot> dots;
+    for (std::size_t i = 0; i < spec_.shapes.size(); ++i) {
+        const auto& s = spec_.shapes[i];
+        QPainterPath path;
+        path.setFillRule(Qt::OddEvenFill);
+        for (const auto& ring : s.rings) {
+            std::vector<double> pixels;
+            for (std::size_t k = 0; k + 1 < ring.size(); k += 2) {
+                if (!is_finite_d(ring[k]) || !is_finite_d(ring[k + 1])) continue;
+                const QPointF q = at(ring[k], ring[k + 1]);
+                if (pixels.empty()) path.moveTo(q);
+                else path.lineTo(q);
+                pixels.push_back(q.x());
+                pixels.push_back(q.y());
+            }
+            if (pixels.empty()) continue;
+            path.closeSubpath();
+            shapes[i].rings.push_back(std::move(pixels));
+        }
+        shapes[i].measure();
+        if (!path.isEmpty()) {
+            const QColor fill(QString::fromStdString(s.fill)), line(QString::fromStdString(s.line_color));
+            p.setBrush(!s.fill.empty() && fill.isValid() ? QBrush(fill) : QBrush(Qt::NoBrush));
+            if (!s.line_color.empty() && line.isValid()) p.setPen(QPen(line, std::clamp(s.line_width, 0.1, 10.0), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            else p.setPen(Qt::NoPen);
+            p.drawPath(path);
+            if (hoverOut && !s.name.empty()) hoverOut->push_back({path.boundingRect().center(), QString::fromStdString(s.name), path, {static_cast<int>(i), {}, 0.0, 0.0}});
+        }
+        if (!s.label.empty() && is_finite_d(s.label_x) && is_finite_d(s.label_y)) {
+            const QPointF q = at(s.label_x, s.label_y);
+            // While zoomed in, labels of places outside the view are not wanted at its edge.
+            const QPointF moved = at(s.label_x + s.label_dx, s.label_y + s.label_dy);
+            const bool place = is_finite_d(moved.x()) && is_finite_d(moved.y());  // otherwise the label stays at its own point
+            if (area.contains(q)) {
+                labels.push_back({i, q.x(), q.y(), metrics.horizontalAdvance(QString::fromStdString(s.label)) + 2.0, 0.8 * metrics.height(),
+                                  place ? moved.x() - q.x() : 0.0, place ? moved.y() - q.y() : 0.0});
+            }
+        }
+    }
+    p.setBrush(Qt::NoBrush);
+    for (const auto& s : spec_.shapes) {
+        std::vector<QLineF> rays;
+        for (std::size_t k = 0; k + 3 < s.rays.size(); k += 4) {
+            if (!is_finite_d(s.rays[k]) || !is_finite_d(s.rays[k + 1]) || !is_finite_d(s.rays[k + 2]) || !is_finite_d(s.rays[k + 3])) continue;
+            rays.emplace_back(at(s.rays[k], s.rays[k + 1]), at(s.rays[k + 2], s.rays[k + 3]));
+        }
+        if (rays.empty()) continue;
+        p.setPen(QPen(QColor(QString::fromStdString(s.ray_color)), 0.8));
+        p.drawLines(rays.data(), static_cast<int>(rays.size()));
+    }
+
+    for (std::size_t si = 0; si < spec_.series.size(); ++si) {
+        const auto& s = spec_.series[si];
+        const std::size_t n = std::min(s.x.size(), s.y.size());
+        QColor c = seriesColor(si, s);
+        if (s.show_line) {
+            QPainterPath path;
+            bool started = false;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) {
+                    started = false;
+                    continue;
+                }
+                if (started) path.lineTo(at(s.x[i], s.y[i]));
+                else path.moveTo(at(s.x[i], s.y[i]));
+                started = true;
+            }
+            p.setPen(QPen(c, std::max(1.0, s.line_width), parse_pen_style(s.line_style)));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+        }
+        if (!s.show_markers) continue;
+        const bool sized = !s.size.empty();
+        dots.reserve(labels.empty() ? 0 : dots.size() + n);
+        c.setAlphaF(sized ? 0.7F : 0.85F);
+        p.setBrush(c);
+        p.setPen(QPen(sized ? QColor("#1F2937") : QColor(Qt::white), 0.6));
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) continue;
+            const double r = sized ? (i < s.size.size() && is_finite_d(s.size[i]) ? std::clamp(s.size[i], 0.5, 200.0) : 3.0)
+                                   : std::clamp(0.55 * s.marker_size, 1.2, 8.0);
+            const QPointF q = at(s.x[i], s.y[i]);
+            if (!labels.empty()) dots.push_back({q.x(), q.y(), r});
+            p.drawEllipse(q, r, r);
+            if (hoverOut) {
+                QString tip = i < s.labels.size() && !s.labels[i].empty() ? QString::fromStdString(s.labels[i])
+                                                                          : QStringLiteral("(%1, %2)").arg(fmt_num(s.x[i]), fmt_num(s.y[i]));
+                if (i < s.z.size()) tip += QStringLiteral(": ") + fmt_num(s.z[i]);
+                const bool named = i < s.labels.size() && !s.labels[i].empty();
+                hoverOut->push_back({q, tip, {}, named ? Item{-1, QString::fromStdString(s.labels[i]), s.x[i], s.y[i]} : Item{}});
+            }
+        }
+    }
+    if (hoverOut) {
+        const auto mark = [&](auto&& draw) {  // dark on a light rim: visible on every fill
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(Qt::white, 5.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            draw();
+            p.setPen(QPen(QColor("#0F172A"), 2.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            draw();
+        };
+        for (const auto& hp : *hoverOut) {
+            if (!hp.item.valid() || std::find(selected_.begin(), selected_.end(), hp.item) == selected_.end()) continue;
+            if (!hp.area.isEmpty()) mark([&] { p.drawPath(hp.area); });
+        }
+        for (const auto& item : selected_) {  // rings around points, whether or not they have a value in this frame
+            if (item.shape >= 0) continue;
+            double r = 6.0;
+            for (const auto& s : spec_.series) {
+                for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.size.size()}); ++i) {
+                    if (s.x[i] == item.x && s.y[i] == item.y && is_finite_d(s.size[i])) r = std::max(r, std::clamp(s.size[i], 0.5, 200.0) + 2.0);
+                }
+            }
+            mark([&] { p.drawEllipse(at(item.x, item.y), r, r); });
+        }
+    }
+
+    const auto places = st::io::place_labels(labels, shapes, dots, area.left(), area.top(), area.right(), area.bottom());
+    for (std::size_t i = 0; i < labels.size(); ++i) {
+        const auto& l = labels[i];
+        if (!places[i].shown) continue;
+        const QRectF box(places[i].x - 0.5 * l.width, places[i].y - 0.5 * l.height, l.width, l.height);
+        if (hoverOut) labelBoxes_.push_back({l.shape, box, QPointF(l.x, l.y)});
+        if (places[i].leader) {
+            p.setPen(QPen(QColor("#0F172A"), 0.9));
+            p.drawLine(QPointF(l.x, l.y), QPointF(std::clamp(l.x, box.left(), box.right()), std::clamp(l.y, box.top(), box.bottom())));
+        }
+        // A light halo keeps the text readable on dark fills.
+        const QString words = QString::fromStdString(spec_.shapes[l.shape].label);
+        p.setFont(smallBold);
+        p.setPen(QColor(255, 255, 255, 190));
+        for (const auto& [dx, dy] : {std::pair{-1.0, 0.0}, {1.0, 0.0}, {0.0, -1.0}, {0.0, 1.0}}) {
+            p.drawText(box.adjusted(-20.0, -8.0, 20.0, 8.0).translated(dx, dy), Qt::AlignCenter, words);
+        }
+        p.setPen(QColor("#0F172A"));
+        p.drawText(box.adjusted(-20.0, -8.0, 20.0, 8.0), Qt::AlignCenter, words);
+    }
+    p.restore();
+
+    const double lx = area.right() + 14.0, room = bounds.right() - lx - 6.0, row = std::max(16.0, metrics.height() + 2.0);
+    double y = area.top() + 4.0;
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        const auto& e = key[i];
+        const bool last = y + 2.0 * row > area.bottom() && i + 1 < key.size();
+        const double indent = last || e.color.isValid() ? 16.0 : 0.0;
+        if (!last && e.color.isValid()) {
+            p.setPen(QPen(QColor("#94A3B8"), 0.5));
+            p.setBrush(e.color);
+            p.drawRect(QRectF(lx, y + 0.5 * row - 5.0, 10.0, 10.0));
+        }
+        p.setFont(indent > 0.0 ? small : smallBold);
+        p.setPen(textCol);
+        const QString label = last ? QStringLiteral("%1 more").arg(key.size() - i) : e.label;
+        p.drawText(QRectF(lx + indent, y, room - indent, row), Qt::AlignLeft | Qt::AlignVCenter, metrics.elidedText(label, Qt::ElideRight, room - indent));
+        if (last) break;
+        y += row;
+    }
+    if (!spec_.annotations.empty()) {
+        p.setFont(QFont(family, 8));
+        p.setPen(QColor("#475569"));
+        QStringList notes;
+        for (const auto& a : spec_.annotations) notes << QString::fromStdString(a);
+        p.drawText(QRectF(bounds.left() + 12.0, bounds.bottom() - 20.0, bounds.width() - 24.0, 16.0), Qt::AlignLeft | Qt::AlignVCenter,
+                   notes.join(QStringLiteral("  |  ")));
+    }
+}
+
 void PlotCanvasWidget::drawTernary(QPainter& p, const QRectF& area,
                                    std::vector<HoverPoint>* hoverOut) const {
     const double kH = std::sqrt(3.0) * 0.5;
@@ -1785,6 +2604,11 @@ void PlotCanvasWidget::drawSurface(QPainter& p, const QRectF& area,
     p.drawLine(project(0, 0, 1), project(1, 0, 1));
     p.drawLine(project(0, 0, 1), project(0, 1, 1));
 
+    const auto outside = [](double t) {
+        const auto [r, g, b] = st::io::outside_color(t);
+        return QColor(r, g, b);
+    };
+    const st::io::SurfaceRegion region(spec_, rows, cols);
     // Far patches first
     for (std::size_t d = 0; d + 3 <= rows + cols - 1; ++d) {
         for (std::size_t r = 0; r + 1 < rows && r <= d; ++r) {
@@ -1796,14 +2620,38 @@ void PlotCanvasWidget::drawSurface(QPainter& p, const QRectF& area,
             const double t = (0.25 * (z[0] + z[1] + z[2] + z[3]) - vMin) / (vMax - vMin);
             p.setBrush(viridis_color(t));
             p.setPen(QPen(QColor(15, 23, 42, 90), 0.6));
-            p.drawPolygon(QPolygonF{at(r, c), at(r, c + 1), at(r + 1, c + 1), at(r + 1, c)});
+            if (!region.active()) {
+                p.drawPolygon(QPolygonF{at(r, c), at(r, c + 1), at(r + 1, c + 1), at(r + 1, c)});
+                continue;
+            }
+            for (const auto& part : region.parts(r, c)) {
+                const auto height = [&](std::size_t k) { return (part.z[k] - vMin) / (vMax - vMin); };
+                const QPolygonF corners{project(part.u0, part.v0, height(0)), project(part.u1, part.v0, height(1)),
+                                        project(part.u1, part.v1, height(2)), project(part.u0, part.v1, height(3))};
+                const double share = (part.mean() - vMin) / (vMax - vMin);
+                p.setPen(QPen(QColor(15, 23, 42, 90), 0.6));
+                p.setBrush(part.inside ? viridis_color(share) : outside(share));
+                p.drawPolygon(corners);
+                p.setPen(QPen(QColor("#0F172A"), 2.0));
+                for (int k = 0; k < 4; ++k) if (part.limit[static_cast<std::size_t>(k)]) p.drawLine(corners[k], corners[(k + 1) % 4]);
+            }
         }
     }
 
     p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.label_font_size));
     p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+    if (region.active() && profile_.show_legend && spec_.show_legend) {
+        double y = area.top() + 4.0;
+        const double width = QFontMetricsF(p.font(), p.device()).horizontalAdvance(QStringLiteral("Outside limits")) + 18.0;
+        for (const auto& [name, color] : {std::pair{QStringLiteral("Within limits"), viridis_color(0.6)}, {QStringLiteral("Outside limits"), outside(0.6)}}) {
+            const QRectF row(area.right() - width, y, width, 16.0);
+            p.fillRect(QRectF(row.left(), y + 3.0, 10.0, 10.0), color);
+            p.drawText(row.adjusted(15.0, 0.0, 10.0, 0.0), Qt::AlignLeft | Qt::AlignVCenter, name);
+            y += 18.0;
+        }
+    }
     const auto text = [&](QPointF pt, const QString& t, Qt::Alignment align = Qt::AlignCenter) {
-        p.drawText(QRectF(pt.x() - 60.0, pt.y() - 9.0, 120.0, 18.0), align | Qt::AlignVCenter, t);
+        p.drawText(QRectF(pt.x() - 60.0, pt.y() - 9.0, 120.0, 18.0), static_cast<int>((align | Qt::AlignVCenter).toInt()), t);
     };
     const auto label = [&](const std::vector<std::string>& v, std::size_t i) {
         return i < v.size() ? QString::fromStdString(v[i]) : QString();
@@ -1952,7 +2800,11 @@ void PlotCanvasWidget::drawDiagram(QPainter& p, const QRectF& area,
                         p.drawText(QRectF(pt.x() + r + 3.0, pt.y() - 18.0, 260.0, 18.0),
                                    Qt::AlignLeft | Qt::AlignVCenter, text);
                     } else {
-                        p.drawText(QRectF(pt.x() - 130.0, pt.y() - 9.0, 260.0, 18.0), Qt::AlignCenter, text);
+                        const QRectF box(pt.x() - 130.0, pt.y() - 9.0, 260.0, 18.0);
+                        p.setPen(QColor(255, 255, 255, 190));  // a light halo: contour labels lie on their line
+                        for (const auto& [dx, dy] : {std::pair{-1.0, 0.0}, {1.0, 0.0}, {0.0, -1.0}, {0.0, 1.0}}) p.drawText(box.translated(dx, dy), Qt::AlignCenter, text);
+                        p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+                        p.drawText(box, Qt::AlignCenter, text);
                     }
                     if (hoverOut) hoverOut->push_back({pt, text});
                 }

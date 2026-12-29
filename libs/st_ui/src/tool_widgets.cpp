@@ -1,5 +1,6 @@
 #include "st/ui/tool_widgets.hpp"
 
+#include "st/ui/look.hpp"
 #include "st/ui/plot_canvas_widget.hpp"
 #include "st/ui/procedure_dialogs.hpp"
 #include "st/ui/prompts.hpp"
@@ -66,6 +67,7 @@ StatReporterWidget::StatReporterWidget(QWidget* parent) : QWidget(parent) {
     connect(expAct, &QAction::triggered, this, &StatReporterWidget::onExportHtml);
     connect(delAct, &QAction::triggered, this, &StatReporterWidget::onRemoveEntry);
     connect(clrAct, &QAction::triggered, this, &StatReporterWidget::onClear);
+    makeKeyboardAccessible(*tb);
     root->addWidget(tb);
 
     view_ = new QTextBrowser(this);
@@ -144,6 +146,7 @@ CardGridWidget::CardGridWidget(const QString& name, QWidget* parent) : QWidget(p
     auto* tb = new QToolBar(this);
     auto* clr = tb->addAction(QStringLiteral("Clear %1").arg(name));
     connect(clr, &QAction::triggered, this, &CardGridWidget::onClear);
+    makeKeyboardAccessible(*tb);
     root->addWidget(tb);
 
     auto* scroll = new QScrollArea(this);
@@ -276,7 +279,7 @@ void DashboardWidget::addCard(const QString& title, const QString& alertStatus,
         v->addWidget(sLbl);
     }
 
-    if (!spec.series.empty() || !spec.matrix.empty()) {
+    if (!spec.series.empty() || !spec.matrix.empty() || !spec.shapes.empty()) {
         auto* canvas = new PlotCanvasWidget(card);
         canvas->setMinimumSize(280, 190);
         canvas->setGraphicsProfile(profile);
@@ -293,7 +296,7 @@ void DashboardWidget::addCard(const QString& title, const QString& alertStatus,
 StatWizardDialog::StatWizardDialog(const st::engine::ProcedureRegistry& registry, QWidget* parent)
     : QDialog(parent), registry_(registry) {
     setWindowTitle(QStringLiteral("StatWizard — Find a Statistical Procedure"));
-    resize(720, 480);
+    resizeToFit(*this, {720, 480});
 
     auto* layout = new QVBoxLayout(this);
     searchEdit_ = new QLineEdit(this);
@@ -380,7 +383,7 @@ void StatWizardDialog::onAcceptSelected() {
 XmlScriptDialog::XmlScriptDialog(st::app::AppService& app, QWidget* parent)
     : QDialog(parent), app_(app) {
     setWindowTitle(QStringLiteral("XML Script Editor (.sgs)"));
-    resize(740, 560);
+    resizeToFit(*this, {740, 560});
 
     auto* layout = new QVBoxLayout(this);
     auto* tb = new QHBoxLayout();
@@ -397,6 +400,8 @@ XmlScriptDialog::XmlScriptDialog(st::app::AppService& app, QWidget* parent)
     layout->addLayout(tb);
 
     editor_ = new QPlainTextEdit(this);
+    leaveWithCtrlTab(*editor_);
+    editor_->setToolTip(QStringLiteral("Ctrl+Tab leaves this field."));
     editor_->setPlainText(QStringLiteral(
         "<statgraphics>\n"
         "  <data Source=\"sample:bodytemp\" Sheet=\"A\"/>\n"
@@ -500,7 +505,7 @@ void XmlScriptDialog::onSaveFile() {
 ExpressionEvaluatorDialog::ExpressionEvaluatorDialog(st::app::AppService& app, QWidget* parent)
     : QDialog(parent), app_(app) {
     setWindowTitle(QStringLiteral("Expression Evaluator"));
-    resize(560, 340);
+    resizeToFit(*this, {560, 340});
 
     auto* layout = new QVBoxLayout(this);
     auto* form = new QFormLayout();
@@ -596,7 +601,7 @@ PreferencesDialog::PreferencesDialog(st::model::SystemPreferences& prefs, QWidge
                                      st::engine::ExternalCodePolicy* code)
     : QDialog(parent), prefs_(prefs), code_(code) {
     setWindowTitle(QStringLiteral("Preferences"));
-    resize(420, 320);
+    resizeToFit(*this, {640, 320});
 
     auto* layout = new QVBoxLayout(this);
     auto* form = new QFormLayout();

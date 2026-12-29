@@ -937,107 +937,6 @@ public:
 };
 
 // ============================================================================
-// 11. USMAP — Demographic Map (US States)
-// ============================================================================
-class UsMapProc final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return make_meta("USMAP", "Demographic Map", "Statlets/Mapping/Demographic Map", "Statlets",
-                         "Maps numeric values onto US state geographic centroids with summary statistics.",
-                         {"map", "us", "choropleth", "geo"});
-    }
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Region", "State / Region", InputKind::AnyColumn, true, "US state code or name", {}},
-            {"Value", "Data Value", InputKind::NumericColumn, true, "Value to map", {}}
-        };
-    }
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"table", "Mapped Regions", OutputKind::Table, true, {}},
-            {"plot", "US Demographic Map", OutputKind::Plot, true, {}}
-        };
-    }
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
-                                          const ProcedureRequest& req,
-                                          st::core::JobContext&) const override {
-        const auto rname = pick_input(req, {"Region", "State", "Location"});
-        const auto vname = pick_input(req, {"Value", "Data", "Count"});
-        const auto* rc = db.resolve_column(rname);
-        const auto* vc = db.resolve_column(vname);
-        if (!rc || !vc) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Missing Region or Value column.");
-
-        const std::size_t n = std::min(rc->size(), vc->size());
-        std::vector<double> vals;
-        TableOutput tbl;
-        tbl.key = "table";
-        tbl.title = "Matched US State Values";
-        tbl.headers = {"Region", "Code", "Lon", "Lat", "Value"};
-        PlotSpec p;
-        p.key = "plot";
-        p.title = "US Demographic Map: " + vc->name;
-        p.kind = PlotKind::GeoMap;
-        p.x_label = "Longitude";
-        p.y_label = "Latitude";
-        PlotSeries s;
-        s.name = vc->name;
-        s.kind = PlotKind::GeoMap;
-        s.color = palette_color(0);
-
-        std::size_t matched = 0, missing = 0, unknown = 0;
-        std::string unknown_names, duplicates;
-        std::set<std::string> seen, unknown_seen, repeated;
-        for (std::size_t r = 0; r < n; ++r) {
-            if (req.is_row_excluded(r)) continue;
-            const double v = vc->as_double(r);
-            if (rc->is_missing(r) || !st::core::is_finite_data(v)) {
-                ++missing;
-                continue;
-            }
-            const std::string key = rc->as_string(r);
-            const auto* st_info = find_us_state(key);
-            if (!st_info) {
-                ++unknown;
-                if (unknown_seen.insert(key).second && unknown_seen.size() <= 5) unknown_names += (unknown_names.empty() ? "" : ", ") + key;
-                continue;
-            }
-            if (!seen.insert(st_info->abbr).second && repeated.insert(st_info->abbr).second) duplicates += (duplicates.empty() ? "" : ", ") + std::string(st_info->abbr);
-            ++matched;
-            vals.push_back(v);
-            tbl.rows.push_back({std::string(st_info->name), std::string(st_info->abbr),
-                                st_info->lon, st_info->lat, v});
-            s.x.push_back(st_info->lon);
-            s.y.push_back(st_info->lat);
-            s.z.push_back(v);
-            s.labels.push_back(st_info->abbr);
-        }
-        if (matched == 0) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData, "No recognized US state names/codes found.");
-        }
-        const auto sv = st::math::compute_summary_stats(vals);
-        const double span = sv.range > 0.0 ? sv.range : 1.0;
-        for (double v : s.z) s.size.push_back(8.0 + 22.0 * (v - sv.minimum) / span);
-        p.series.push_back(std::move(s));
-
-        ProcedureOutput out;
-        out.procedure_id = "USMAP";
-        note_dropped(out, missing);
-        if (unknown > 0) {
-            out.warnings.push_back(std::to_string(unknown) + " row(s) not recognized as US states and not mapped: " + unknown_names +
-                                   (unknown_seen.size() > 5 ? " and others." : "."));
-        }
-        if (!duplicates.empty()) out.warnings.push_back("States listed more than once are drawn on top of each other: " + duplicates + ".");
-        out.title = p.title;
-        out.scalars["matched_states"] = static_cast<double>(matched);
-        out.scalars["mean"] = sv.mean;
-        out.tables.push_back(std::move(tbl));
-        out.plots.push_back(std::move(p));
-        out.analysis_summary = "US demographic map matched " + std::to_string(matched) + " state(s) for " + vc->name + ".";
-        return out;
-    }
-};
-
-// ============================================================================
 // 12. VENNEULER — Venn and Euler Diagrams
 // ============================================================================
 class VennEulerProc final : public IProcedure {
@@ -1358,7 +1257,6 @@ void register_plots_multiv_procedures(st::engine::ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<StarGlyphsProc>());
     registry.register_procedure(std::make_shared<TernaryPlotProc>());
     registry.register_procedure(std::make_shared<TrellisProc>());
-    registry.register_procedure(std::make_shared<UsMapProc>());
     registry.register_procedure(std::make_shared<VennEulerProc>());
 }
 

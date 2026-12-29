@@ -211,7 +211,7 @@ struct Token {
             case '&': tokens.push_back(Token{TokKind::Amp, "&", 0.0, start}); ++i; break;
             case '|': tokens.push_back(Token{TokKind::Pipe, "|", 0.0, start}); ++i; break;
             case '=':  // "==" is accepted as an alias
-                i += (i + 1 < n && src[i + 1] == '=') ? 2 : 1;
+                i += (i + 1 < n && src[i + 1] == '=') ? 2U : 1U;
                 tokens.push_back(Token{TokKind::Eq, "=", 0.0, start});
                 break;
             case '!':  // "!=" is accepted as an alias of "<>"

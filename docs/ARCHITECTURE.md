@@ -63,6 +63,6 @@ st_app        (Wave 3D/4 — auto-registers all present proc_* libs via ST_HAS_P
 - **Full menu & session persistence:** `MainWindow` dynamically populates all 261 procedures (including `Tools` and `Interfaces`), opens `ProcedureOptionsDialog` directly for zero-input parameter procedures, records executed analyses and Reporter/Gallery/Dashboard entries into `Session`, and restores them on `.stproj` reload.
 
 ## 4. Verification & Portable Packaging
-- **Unit & UI tests:** `527` CTest tests (`526` passing, `1` optional external `.gwproj` sample `SKIP`), including offscreen Qt 6 `st_ui_tests` and `st_gw_bridge_tests`.
+- **Unit & UI tests:** `674` CTest tests (`673` passing, `1` optional external `.gwproj` sample `SKIP`), including offscreen Qt 6 `st_ui_tests` and `st_gw_bridge_tests`.
 - **Numerical oracle:** `tools/oracle_verify.py` verifies all `261 / 261` procedures via CLI smoke/JSON/HTML export and `60 / 60` assertions against NumPy/SciPy/Statsmodels/scikit-learn (`docs/ORACLE_REPORT.md`).
-- **Portable install:** `cmake/st_install.cmake` + CPack `ZIP` bundle `StatStudio.exe`, `statcli.exe`, vcpkg DLLs, app-local MSVC runtime, Qt 6 runtime (`windeployqt`), `qoffscreen.dll`, and docs; `tools/package_smoke.ps1` (run via `tools/run_msvc.bat` so `dumpbin.exe` is on `PATH`) verifies standalone execution with a stripped `PATH`.
+- **Portable install:** `cmake/st_install.cmake` + CPack `ZIP` bundle `StatStudio.exe`, `statcli.exe`, vcpkg DLLs, app-local MSVC runtime, Qt 6 runtime (`windeployqt`), `qoffscreen.dll`, and docs; `tools/package_smoke.ps1` (loads the MSVC environment itself) verifies standalone execution with a stripped `PATH`.

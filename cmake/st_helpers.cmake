@@ -39,9 +39,18 @@ else()
     target_compile_options(st_build_flags INTERFACE
         -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
         -Wnon-virtual-dtor -Wold-style-cast -Woverloaded-virtual
+        # Specifications name only the members that differ from the defaults.
+        -Wno-missing-field-initializers
         $<$<BOOL:${ST_WARNINGS_AS_ERRORS}>:-Werror>)
 endif()
 add_library(ST::BuildFlags ALIAS st_build_flags)
+
+# Linked after ST::BuildFlags by the tests: GCC warns inside the macros of Qt Test, and takes a reference into a result
+# for one to the temporary key that found it.
+add_library(st_test_flags INTERFACE)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(st_test_flags INTERFACE -Wno-conversion -Wno-dangling-reference)
+endif()
 
 # Track optional subdirectories that actually exist on disk so st_app can
 # auto-link and register every present proc_* library without root edits.
@@ -146,7 +155,7 @@ function(st_add_catch2_test name)
         return()
     endif()
     add_executable(${name} ${ARG_SOURCES})
-    target_link_libraries(${name} PRIVATE ST::BuildFlags Catch2::Catch2WithMain ${ARG_DEPS})
+    target_link_libraries(${name} PRIVATE ST::BuildFlags st_test_flags Catch2::Catch2WithMain ${ARG_DEPS})
     if(NOT ARG_WORKING_DIRECTORY)
         set(ARG_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
@@ -188,7 +197,7 @@ function(st_add_qt_test name)
     endif()
     add_executable(${name} ${ARG_SOURCES})
     set_target_properties(${name} PROPERTIES AUTOMOC ON)
-    target_link_libraries(${name} PRIVATE ST::BuildFlags Qt6::Test ${ARG_DEPS})
+    target_link_libraries(${name} PRIVATE ST::BuildFlags st_test_flags Qt6::Test ${ARG_DEPS})
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES ENVIRONMENT "${ST_TEST_ENV};QT_QPA_PLATFORM=offscreen")
     if(ARG_LABELS)

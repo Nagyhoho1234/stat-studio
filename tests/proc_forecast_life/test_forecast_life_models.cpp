@@ -117,7 +117,7 @@ const std::vector<double> kShock = {6700, 6950, 7820, 8790, 9120, 9660, 9820, 11
                                     20100, 20100, 20150, 20320, 20900, 22700, 23490, 26510, 27410, 27490, 27890, 28100};
 std::vector<double> shock_censored() {
     std::vector<double> c(kShock.size(), 1.0);
-    for (size_t i : {0, 4, 12, 14, 18, 19, 26, 30, 31, 33, 35}) c[i] = 0.0;
+    for (int i : {0, 4, 12, 14, 18, 19, 26, 30, 31, 33, 35}) c[static_cast<size_t>(i)] = 0.0;
     return c;
 }
 

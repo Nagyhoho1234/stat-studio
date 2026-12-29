@@ -382,7 +382,7 @@ st::core::Result<ArimaFit> fit_arima(const std::vector<double>& y, const ArimaOr
     if (order.constant) {
         fit.mean = centre + scale * run.mean;
         double at_one = 1.0;
-        for (const auto [from, count] : {std::pair{0, order.p}, std::pair{order.p, order.sp}}) {
+        for (const auto& [from, count] : {std::pair{0, order.p}, std::pair{order.p, order.sp}}) {
             double s = 1.0;
             for (int i = 0; i < count; ++i) s -= fit.coef[static_cast<size_t>(from + i)];
             at_one *= s;

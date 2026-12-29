@@ -5,6 +5,7 @@
 st_add_library(st_ui
     HEADERS
         include/st/ui/prompts.hpp
+        include/st/ui/look.hpp
         include/st/ui/job_runner.hpp
         include/st/ui/image_pane.hpp
         include/st/ui/plot_canvas_widget.hpp
@@ -15,6 +16,7 @@ st_add_library(st_ui
         include/st/ui/main_window.hpp
     SOURCES
         src/prompts.cpp
+        src/look.cpp
         src/job_runner.cpp
         src/image_pane.cpp
         src/plot_canvas_widget.cpp

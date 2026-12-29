@@ -50,4 +50,15 @@ if(ST_BUILD_GUI)
 else()
     find_package(Qt6 6.5 REQUIRED COMPONENTS Core Test)
 endif()
+
+# Qt 6.8 links the AGL framework but never uses it. Newer macOS SDKs no longer
+# contain it, while find_library still finds the copy in the running system, so
+# drop it from the link line on every macOS version.
+if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
+    get_target_property(_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+    if(_gl_libs)
+        list(FILTER _gl_libs EXCLUDE REGEX "AGL")
+        set_target_properties(WrapOpenGL::WrapOpenGL PROPERTIES INTERFACE_LINK_LIBRARIES "${_gl_libs}")
+    endif()
+endif()
 set(CMAKE_AUTOMOC OFF)

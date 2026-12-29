@@ -1,6 +1,6 @@
 # StatStudio Oracle & Smoke Verification Report
 
-- **Generated:** 2026-12-28 22:14:10
+- **Generated:** 2026-12-29 12:48:10
 - **CLI Binary:** `C:/statistics/build/msvc-local/bin/statcli.exe`
 - **Python Packages:** NumPy 2.4.6, SciPy (installed), Statsmodels installed, scikit-learn installed
 
@@ -30,13 +30,13 @@
 
 | Procedure | Status | Details |
 |---|---|---|
-| `ONEVAR` | PASS | 66243 bytes |
+| `ONEVAR` | PASS | 66455 bytes |
 | `TWOSAM` | PASS | 19974 bytes |
 | `SREG` | PASS | 45526 bytes |
 | `LOGISTIC` | PASS | 12295 bytes |
 | `PCA` | PASS | 19392 bytes |
 | `XBARRCHART` | PASS | 19329 bytes |
-| `CAPABILITY1` | PASS | 14353 bytes |
+| `CAPABILITY1` | PASS | 67765 bytes |
 | `TSDESCRIBE` | PASS | 39567 bytes |
 | `WEIBULL` | PASS | 26663 bytes |
 | `DOEFIT` | PASS | 58783 bytes |
@@ -95,8 +95,8 @@
 | `CONTINGENCY` | `chi2` | 13.6054 | 13.6054 | 0.000e+00 | 1.0e-03 | **PASS** |  |
 | `CONTINGENCY` | `p_value` | 0.00111075 | 0.00111075 | 2.168e-19 | 1.0e-04 | **PASS** |  |
 | `XBARRCHART` | `center_xbar` | 50.4817 | 50.4817 | 1.421e-14 | 1.0e-03 | **PASS** |  |
-| `CAPABILITY1` | `pp` | 1.61491 | 1.61491 | 2.220e-16 | 1.0e-02 | **PASS** |  |
-| `CAPABILITY1` | `ppk` | 1.52609 | 1.52609 | 2.220e-16 | 1.0e-02 | **PASS** |  |
+| `CAPABILITY1` | `pp` | 1.61491 | 1.61491 | 0.000e+00 | 1.0e-02 | **PASS** |  |
+| `CAPABILITY1` | `ppk` | 1.52609 | 1.52609 | 0.000e+00 | 1.0e-02 | **PASS** |  |
 | `TSDESCRIBE` | `mean` | 19.62 | 19.62 | 0.000e+00 | 1.0e-04 | **PASS** |  |
 | `WEIBULL` | `shape` | 2.29011 | 2.29012 | 3.631e-06 | 1.0e-02 | **PASS** |  |
 | `WEIBULL` | `scale` | 50.3387 | 50.3387 | 3.582e-05 | 1.0e-02 | **PASS** |  |

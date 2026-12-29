@@ -3,6 +3,8 @@ st_add_catch2_test(proc_forecast_life_tests
         test_forecast_life.cpp
         test_forecast_life_reference.cpp
         test_forecast_life_models.cpp
+        test_forecast_life_x13.cpp
+        test_forecast_life_lifereg_kriging.cpp
     DEPS
         proc_forecast_life
     LABELS

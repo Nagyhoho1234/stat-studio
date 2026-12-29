@@ -3,6 +3,7 @@ st_add_library(st_math
         src/descriptive.cpp
         src/distributions.cpp
         src/goodness_of_fit.cpp
+        src/kriging.cpp
         src/linalg.cpp
         src/nonparametric.cpp
         src/optimize.cpp
@@ -12,6 +13,7 @@ st_add_library(st_math
         include/st/math/descriptive.hpp
         include/st/math/distributions.hpp
         include/st/math/goodness_of_fit.hpp
+        include/st/math/kriging.hpp
         include/st/math/linalg.hpp
         include/st/math/nonparametric.hpp
         include/st/math/optimize.hpp

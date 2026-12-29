@@ -1,6 +1,7 @@
 #include "st/ui/main_window.hpp"
 
 #include "st/ui/job_runner.hpp"
+#include "st/ui/look.hpp"
 #include "st/ui/plot_canvas_widget.hpp"
 #include "st/ui/procedure_dialogs.hpp"
 #include "st/ui/prompts.hpp"
@@ -74,7 +75,7 @@ constexpr auto kTimeoutKey = "externalCode/timeoutSeconds";
 
 MainWindow::MainWindow(st::app::AppService& app, QWidget* parent)
     : QMainWindow(parent), app_(app) {
-    resize(1380, 860);
+    resizeToFit(*this, {1380, 860});
     setAcceptDrops(true);
 
     applyLightTheme();
@@ -145,6 +146,7 @@ MainWindow::MainWindow(st::app::AppService& app, QWidget* parent)
 MainWindow::~MainWindow() = default;
 
 void MainWindow::applyLightTheme() {
+    useLightColors();
     setStyleSheet(QStringLiteral(
         "QMainWindow { background: #F8FAFC; color: #0F172A; }"
         "QMenuBar { background: #FFFFFF; border-bottom: 1px solid #E2E8F0; padding: 2px 4px; }"
@@ -154,6 +156,7 @@ void MainWindow::applyLightTheme() {
         "QToolBar { background: #F1F5F9; border-bottom: 1px solid #CBD5E1; spacing: 4px; padding: 3px; }"
         "QToolButton { padding: 4px 8px; border-radius: 4px; color: #1E293B; }"
         "QToolButton:hover { background: #DBEAFE; color: #1D4ED8; }"
+        "QTabBar QToolButton { padding: 0px; border-radius: 0px; border: 1px solid #CBD5E1; background: #FFFFFF; }"  // room for the arrow
         "QTabBar::tab { background: #E2E8F0; color: #334155; padding: 6px 14px; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 2px; }"
         "QTabBar::tab:selected { background: #FFFFFF; color: #1E3A8A; font-weight: 600; border-bottom: 2px solid #2563EB; }"
         "QTableView { background: #FFFFFF; alternate-background-color: #F8FAFC; gridline-color: #E2E8F0; }"
@@ -212,13 +215,14 @@ void MainWindow::buildMenus() {
     editMenu->addAction(QStringLiteral("Preferences..."), this, &MainWindow::onPreferences);
 
     // Dynamic statistical domain menus matching the required menu bar
-    const std::vector<std::string> categories{
-        "Plot", "Describe", "Compare", "Relate", "Forecast",
-        "SPC", "DOE", "SnapStats", "Statlets"
+    // (each with its own Alt key).
+    const std::vector<std::pair<const char*, std::string>> categories{
+        {"&Plot", "Plot"}, {"&Describe", "Describe"}, {"&Compare", "Compare"}, {"&Relate", "Relate"},
+        {"Forec&ast", "Forecast"}, {"&SPC", "SPC"}, {"D&OE", "DOE"}, {"S&napStats", "SnapStats"},
+        {"Stat&lets", "Statlets"}
     };
-    for (const auto& cat : categories) {
-        auto* m = mb->addMenu(QString::fromStdString(cat));
-        populateCategoryMenu(m, cat);
+    for (const auto& [title, cat] : categories) {
+        populateCategoryMenu(mb->addMenu(QLatin1String(title)), cat);
     }
 
     // Tools
@@ -239,6 +243,9 @@ void MainWindow::buildMenus() {
 
     // Window
     auto* winMenu = mb->addMenu(QStringLiteral("&Window"));
+    winMenu->addAction(QStringLiteral("Close Analysis"), QKeySequence(Qt::CTRL | Qt::Key_W), this,
+                       [this]() { onCloseTab(workspace_->currentIndex()); });
+    winMenu->addSeparator();
     winMenu->addAction(QStringLiteral("DataBook"), this, [this]() { workspace_->setCurrentWidget(databookWidget_); });
     winMenu->addAction(QStringLiteral("StatReporter"), this, [this]() { workspace_->setCurrentWidget(reporterWidget_); });
     winMenu->addAction(QStringLiteral("StatGallery"), this, [this]() { workspace_->setCurrentWidget(galleryWidget_); });
@@ -308,6 +315,7 @@ void MainWindow::buildQuickToolbar() {
         const std::string procId = id;
         connect(a, &QAction::triggered, this, [this, procId]() { launchProcedure(procId); });
     }
+    makeKeyboardAccessible(*tb);
 }
 
 void MainWindow::launchProcedure(const std::string& procedureId) {
@@ -451,10 +459,11 @@ void MainWindow::updateState() {
     for (auto* aw : analysisWindows()) {
         aw->refreshStale();
         const auto& title = aw->output().title.empty() ? aw->procedureId() : aw->output().title;
-        QString text = literalLabel(QString::fromStdString(title).left(28));
+        QString text = tabTitle(QString::fromStdString(title));
         if (aw->notRun()) text += QStringLiteral(" (not run yet)");
         else if (aw->isStale()) text += QStringLiteral(" (outdated)");
-        workspace_->setTabText(workspace_->indexOf(aw), text);
+        // Every change of a title lays out the whole tab bar.
+        if (const int i = workspace_->indexOf(aw); workspace_->tabText(i) != text) workspace_->setTabText(i, text);
     }
 }
 

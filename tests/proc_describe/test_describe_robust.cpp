@@ -194,6 +194,10 @@ TEST_CASE("ROWSTATS honours row selection and keeps column length", "[proc_descr
     CHECK(r->scalars.at("rows") == 2.0);
     REQUIRE_FALSE(r->saveable_columns.empty());
     for (const auto& s : r->saveable_columns) {
+        if (s.key == "data_column" || s.key == "code_column") {  // one entry per value of the rows used
+            CHECK(s.column.numeric == (s.key == "data_column" ? std::vector<double>{3, 5, 4, 6} : std::vector<double>{3, 3, 4, 4}));
+            continue;
+        }
         REQUIRE(s.column.size() == 4);
         CHECK(s.column.is_missing(0));
         CHECK_FALSE(s.column.is_missing(3));
@@ -258,7 +262,7 @@ TEST_CASE("SUBSET leaves the SD of a one-value group blank", "[proc_describe]") 
     const auto& rows = r->find_table("summary")->rows;
     CHECK(std::get<std::string>(rows[0][0]) == "2");  // numeric order: 2 before 10
     std::size_t blanks = 0;
-    for (const auto& c : rows[1]) blanks += blank(c) ? 1 : 0;
+    for (const auto& c : rows[1]) blanks += blank(c) ? 1U : 0U;
     CHECK(blanks == 3);
 }
 

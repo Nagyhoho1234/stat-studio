@@ -1,9 +1,13 @@
 // =============================================================================
-//  proc_dist.cpp — OUTLIERS, TOLERANCE, TOLERANCELIMS, DISTFIT, CENSORED,
-//                  CENSOREDONEVAR, MIXTURE_UNIV, MIXTURE_BIV, MIXTURE_NONNORM
+//  proc_dist.cpp — OUTLIERS, TOLERANCE, TOLERANCELIMS, DISTFIT
 // =============================================================================
 
+#include "describe_charts.hpp"
+#include "describe_fitpanes.hpp"
+#include "describe_gof.hpp"
+#include "describe_gofpane.hpp"
 #include "describe_helpers.hpp"
+#include "describe_tolerance.hpp"
 
 #include "st/engine/registry.hpp"
 #include "st/math/descriptive.hpp"
@@ -58,7 +62,11 @@ public:
         return {
             {"alpha", "Significance level (alpha)", OptionKind::Double, 0.05, 0.001, 0.25, true, {}, "Alpha for Grubbs/Dixon tests"},
             {"z_threshold", "Z-score threshold", OptionKind::Double, 3.0, 1.5, 6.0, true, {}, "Threshold for standard Z-score flagging"},
-            {"modz_threshold", "Modified Z threshold", OptionKind::Double, 3.5, 1.5, 6.0, true, {}, "Threshold for MAD-based modified Z-score"}
+            {"modz_threshold", "Modified Z threshold", OptionKind::Double, 3.5, 1.5, 6.0, true, {}, "Threshold for MAD-based modified Z-score"},
+            {"confidence_level", "Confidence level (%)", OptionKind::Double, nullptr, 50.0, 99.99, true, {}, "For the mean; blank = system preference"},
+            {"trimming", "Trimming (%)", OptionKind::Double, 15.0, 0.0, 45.0, true, {}, "Trimmed from each end for the trimmed mean and Winsorized statistics"},
+            {"display_each_side", "Display on each side", OptionKind::Int, 5, 1.0, 1000.0, true, {}, "Number of the smallest and largest values listed"},
+            {"normality_chi2", "Include chi-squared test", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Tests for Normality"}
         };
     }
 
@@ -67,14 +75,24 @@ public:
             {"tests", "Outlier Hypothesis Tests (Grubbs, Dixon)", OutputKind::Table, true, {}},
             {"summary", "Fence Summary", OutputKind::Table, true, {}},
             {"flagged", "Flagged Observations", OutputKind::Table, true, {}},
-            {"plot", "Outlier Detection Plot", OutputKind::Plot, true, {}}
+            {"estimates", "Location and Scale Estimates", OutputKind::Table, true, {}},
+            {"extremes", "Extreme Values", OutputKind::Table, true, {}},
+            {"normality", "Tests for Normality", OutputKind::Table, true, {}},
+            {"plot", "Outlier Detection Plot", OutputKind::Plot, true, {}},
+            {"sigma_plot", "Outlier Plot with Sigma Limits", OutputKind::Plot, false, {}},
+            {"boxplot", "Box-and-Whisker Plot", OutputKind::Plot, false, {}},
+            {"normal_prob_plot", "Normal Probability Plot", OutputKind::Plot, false, {}}
         };
     }
 
     std::vector<SaveItemSpec> save_items() const override {
         return {
             {"is_outlier", "Outlier flag (0/1)", "OUTLIER_FLAG", "1 if flagged by IQR or Modified Z-score"},
-            {"mod_z", "Modified Z-score", "MOD_ZSCORE", "0.6745 * (x - median) / MAD"}
+            {"mod_z", "Modified Z-score", "MOD_ZSCORE", "0.6745 * (x - median) / MAD"},
+            {"winsorized", "Winsorized data", "WINSORIZED", "Data after replacing the trimmed values by the most extreme values kept"},
+            {"select_flags", "Select flags", "SELECT", "0 for excluded rows, 1 for all others"},
+            {"studentized", "Studentized values (no deletion)", "STUDENTIZED", "(x - mean) / SD"},
+            {"studentized_deleted", "Studentized values (with deletion)", "STUDENTDEL", "Mean and SD computed without the value itself"}
         };
     }
 
@@ -260,6 +278,7 @@ public:
             out.plots.push_back(std::move(p));
         }
 
+        add_robust_panes(out, request, col, total_rows, stats);
         out.saveable_columns.push_back({"is_outlier", st::model::Column::make_numeric("OUTLIER_" + col.name, std::move(flag_col))});
         out.saveable_columns.push_back({"mod_z", st::model::Column::make_numeric("MODZ_" + col.name, std::move(mz_col))});
         out.analysis_summary = std::to_string(out.scalars["total_flagged"] > 0 ? static_cast<std::size_t>(out.scalars["total_flagged"]) : 0) +
@@ -267,6 +286,149 @@ public:
                                (grubbs.valid ? "; Grubbs G = " + fmt_num(grubbs.g_stat) + " (p = " + fmt_num(grubbs.p_value) + ")."
                                              : std::string("; Grubbs' test not computable."));
         return out;
+    }
+
+private:
+    static void add_robust_panes(ProcedureOutput& out, const ProcedureRequest& request, const NumericColumnData& col, std::size_t total_rows,
+                                 const st::math::SummaryStats& plain) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto& x = col.values;
+        const std::size_t n = x.size();
+        const double nd = static_cast<double>(n);
+        const double fraction = std::clamp(request.option_double("trimming", 15.0), 0.0, 45.0) / 100.0;
+        const auto stats = describe_stats(x, fraction, fraction);
+        const auto sorted = st::math::clean_and_sort(x);
+        const auto cut = static_cast<std::size_t>(std::floor(fraction * nd));
+        const double keep = nd - 2.0 * static_cast<double>(cut);
+        const double conf = normalize_conf_level(request.option_double("confidence_level", request.preferences.confidence_level));
+
+        if (request.output_enabled("estimates")) {
+            const std::string trim = fmt_num(100.0 * fraction, 4) + "% ", pct = fmt_num(100.0 * conf, 4) + "% confidence interval for the mean";
+            const double h = st::math::t_quantile(0.5 + 0.5 * conf, nd - 1.0) * stats.std_error;
+            const double hw = keep > 1.0 ? st::math::t_quantile(0.5 + 0.5 * conf, keep - 1.0) * stats.winsorized_sigma / std::sqrt(keep) : nan;
+            const CellValue blank = std::monostate{};
+            TableOutput t;
+            t.key = "estimates";
+            t.title = "Location and Scale Estimates for " + col.name;
+            t.headers = {"Estimate", "Value", "Lower Limit", "Upper Limit"};
+            t.rows = {{"Location: sample mean", stats.mean, blank, blank},
+                      {"Location: sample median", stats.median, blank, blank},
+                      {"Location: " + trim + "trimmed mean", stats.trimmed_mean, blank, blank},
+                      {"Location: " + trim + "Winsorized mean", stats.winsorized_mean, blank, blank},
+                      {"Scale: sample standard deviation", num_cell(stats.stddev), blank, blank},
+                      {"Scale: MAD/0.6745", num_cell(stats.mad / 0.6745), blank, blank},
+                      {"Scale: Sbi", num_cell(stats.sbi), blank, blank},
+                      {"Scale: Winsorized sigma", num_cell(stats.winsorized_sigma), blank, blank},
+                      {pct, stats.mean, num_cell(stats.mean - h), num_cell(stats.mean + h)},
+                      {pct + " (Winsorized)", stats.winsorized_mean, num_cell(stats.winsorized_mean - hw), num_cell(stats.winsorized_mean + hw)}};
+            out.tables.push_back(std::move(t));
+        }
+
+        std::vector<double> without(n, nan), with(n, nan), winsorized(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            winsorized[i] = std::clamp(x[i], sorted[cut], sorted[n - 1 - cut]);
+            if (!(plain.stddev > 0.0)) continue;
+            const double d = x[i] - plain.mean;
+            without[i] = d / plain.stddev;
+            // Mean and sum of squares after deleting value i.
+            const double ss = (nd - 1.0) * plain.variance - d * d * nd / (nd - 1.0);
+            if (ss > 1e-12 * (nd - 1.0) * plain.variance) with[i] = d * nd / (nd - 1.0) / std::sqrt(ss / (nd - 2.0));
+        }
+        if (request.output_enabled("extremes")) {
+            std::vector<std::size_t> order(n);
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return x[a] < x[b]; });
+            const auto side = static_cast<std::size_t>(std::clamp(request.option_int("display_each_side", 5), 1, 1000));
+            TableOutput t;
+            t.key = "extremes";
+            t.title = "Sorted Values";
+            t.headers = {"Row", "Value", "Studentized Without Deletion", "Studentized With Deletion", "Modified MAD Z-Score"};
+            for (std::size_t j = 0; j < n; ++j) {
+                if (j >= side && j + side < n) {
+                    if (j == side) t.rows.push_back({"...", std::monostate{}, std::monostate{}, std::monostate{}, std::monostate{}});
+                    continue;
+                }
+                const std::size_t i = order[j];
+                t.rows.push_back({static_cast<std::int64_t>(col.row_indices[i] + 1), x[i], num_cell(without[i]), num_cell(with[i]),
+                                  num_cell(plain.mad > 0.0 ? 0.6745 * (x[i] - plain.median) / plain.mad : nan)});
+            }
+            t.footnotes.push_back("With deletion: the mean and standard deviation are computed without the value itself. Blank: not computable, "
+                                  "because the remaining values do not vary.");
+            out.tables.push_back(std::move(t));
+        }
+        auto normality = normality_table(x, col.name, request.option_bool("normality_chi2", false), &out.scalars);
+        if (request.output_enabled("normality")) out.tables.push_back(std::move(normality));
+
+        if (request.output_enabled("sigma_plot", false)) {
+            PlotSpec p;
+            p.key = "sigma_plot";
+            p.title = "Outlier Plot with Sigma Limits";
+            p.kind = PlotKind::Scatter;
+            p.x_label = "Row number";
+            p.y_label = col.name;
+            PlotSeries s;
+            s.name = col.name;
+            s.kind = PlotKind::Scatter;
+            s.color = palette_color(0);
+            for (std::size_t i = 0; i < n; ++i) {
+                s.x.push_back(static_cast<double>(col.row_indices[i] + 1));
+                s.y.push_back(x[i]);
+            }
+            s.row_indices = col.row_indices;
+            p.series.push_back(std::move(s));
+            for (int k = -4; k <= 4; ++k) {
+                if (k != 0 && !(plain.stddev > 0.0)) continue;
+                p.ref_lines.push_back({true, plain.mean + k * plain.stddev, k == 0 ? "Mean" : (k > 0 ? "+" : "") + std::to_string(k) + " sigma",
+                                       k == 0 ? "#16A34A" : "#D97706", k == 0 ? "solid" : "dash"});
+            }
+            out.plots.push_back(std::move(p));
+        }
+        if (request.output_enabled("boxplot", false)) {
+            PlotSpec p;
+            p.key = "boxplot";
+            p.title = "Box-and-Whisker Plot of " + col.name;
+            p.kind = PlotKind::BoxWhisker;
+            p.x_label = col.name;
+            BoxSeries boxes(palette_color(0));
+            boxes.add(col.name, plain, x, col.row_indices);
+            boxes.append_to(p);
+            out.plots.push_back(std::move(p));
+        }
+        if (request.output_enabled("normal_prob_plot", false)) {
+            PlotSpec p;
+            p.key = "normal_prob_plot";
+            p.title = "Normal Probability Plot for " + col.name;
+            p.kind = PlotKind::ProbabilityPlot;
+            p.x_label = col.name;
+            p.y_label = "Normal Score (Z)";
+            PlotSeries s;
+            s.name = "Data";
+            s.kind = PlotKind::Scatter;
+            s.color = palette_color(0);
+            s.x = sorted;
+            for (std::size_t i = 0; i < n; ++i) s.y.push_back(st::math::normal_quantile((static_cast<double>(i) + 0.625) / (nd + 0.25)));
+            p.series.push_back(std::move(s));
+            if (plain.iqr > 0.0) {  // line through the median with a slope from the quartiles
+                const double sigma = plain.iqr / (2.0 * st::math::normal_quantile(0.75));
+                p.series.push_back(curve("Fitted line", {sorted.front(), sorted.back()},
+                                         {(sorted.front() - plain.median) / sigma, (sorted.back() - plain.median) / sigma}, "#DC2626", "dash"));
+            }
+            out.plots.push_back(std::move(p));
+        }
+
+        const auto save = [&](const char* key, const std::string& name, const std::vector<double>& v) {
+            std::vector<double> full(total_rows, nan);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (col.row_indices[i] < total_rows) full[col.row_indices[i]] = v[i];
+            }
+            out.saveable_columns.push_back({key, st::model::Column::make_numeric(name + col.name, std::move(full))});
+        };
+        save("winsorized", "WINSORIZED_", winsorized);
+        save("studentized", "STUDENTIZED_", without);
+        save("studentized_deleted", "STUDENTDEL_", with);
+        std::vector<double> select(total_rows);
+        for (std::size_t r = 0; r < total_rows; ++r) select[r] = request.is_row_excluded(r) ? 0.0 : 1.0;
+        out.saveable_columns.push_back({"select_flags", st::model::Column::make_numeric("SELECT_" + col.name, std::move(select))});
     }
 };
 
@@ -281,7 +443,7 @@ public:
             "Statistical Tolerance Limits (Observations)",
             "Describe/Distribution Fitting/Tolerance Limits (Observations)",
             "Describe",
-            "Distribution-free (nonparametric) tolerance intervals based on sample order statistics using the exact binomial coverage relation.",
+            "Tolerance limits of a sample: distribution-free, from order statistics, or for one of 12 distributions, with goodness-of-fit tests.",
             "Statistical Tolerance Limits (Observations).md",
             {"tolerance", "nonparametric", "order-statistics"},
             {"TOLERANCE_NONPARAM", "OBSTOLERANCE"}
@@ -290,22 +452,30 @@ public:
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Data", "Data", InputKind::NumericColumn, true, "Numeric sample column", ""}
+            {"Data", "Data", InputKind::NumericColumn, true, "Numeric sample column", ""},
+            {"Labels", "Point labels (optional)", InputKind::AnyColumn, false, "Labels of the points of the run chart", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
-        return {
+        std::vector<OptionSpec> o = {
             {"confidence_level", "Confidence level (%)", OptionKind::Double, nullptr, 50.0, 99.99, true, {}, "Confidence level gamma; blank = system preference"},
             {"proportion", "Population proportion (%)", OptionKind::Double, 95.0, 50.0, 99.99, true, {}, "Minimum proportion P covered"},
             {"two_sided", "Two-sided interval", OptionKind::Bool, true, 0.0, 0.0, false, {}, "Two-sided vs one-sided bounds"}
         };
+        append(o, tolerance_options());
+        append(o, histogram_options());
+        return o;
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {
-            {"limits", "Nonparametric Tolerance Limits", OutputKind::Table, true, {}},
-            {"plot", "Observation Plot with Limits", OutputKind::Plot, true, {}}
+            {"limits", "Tolerance Limits", OutputKind::Table, true, {}},
+            {"plot", "Observation Plot with Limits", OutputKind::Plot, true, {}},
+            {"normality", "Tests for Normality", OutputKind::Table, false, {}},
+            {"run_chart", "Run Chart", OutputKind::Plot, false, {}},
+            {"qq_plot", "Quantile-Quantile Plot", OutputKind::Plot, true, {}},
+            {"goodness_of_fit", "Goodness-of-Fit Tests", OutputKind::Table, true, {}}
         };
     }
 
@@ -322,6 +492,7 @@ public:
         const double conf = normalize_conf_level(request.option_double("confidence_level", request.preferences.confidence_level));
         const double prop = normalize_conf_level(request.option_double("proportion", 95.0));
         const bool two_sided = request.option_bool("two_sided", true);
+        if (to_lower_ascii(request.option_str("distribution", "Nonparametric")) != "nonparametric") return run_tolerance(databook, request, *data_res, job);
 
         const auto tol = compute_nonparam_tolerance(sorted, prop, conf, two_sided);
 
@@ -386,8 +557,26 @@ public:
             s.upper.assign(hist.edges.begin() + 1, hist.edges.end());
             s.color = palette_color(0);
             p.series.push_back(std::move(s));
-            p.ref_lines.push_back({false, lower_value, "LTL", "#DC2626", "dash"});
-            p.ref_lines.push_back({false, tol.upper_value, "UTL", "#DC2626", "dash"});
+            if (histogram_options_changed(request)) {
+                auto custom = frequency_histogram(sorted, {}, request, "plot", data_res->name);
+                if (!custom) return custom.error();
+                p = std::move(*custom);
+            }
+            if (p.kind == PlotKind::Histogram) {
+                p.ref_lines.push_back({false, lower_value, "LTL", "#DC2626", "dash"});
+                p.ref_lines.push_back({false, tol.upper_value, "UTL", "#DC2626", "dash"});
+            }
+            out.plots.push_back(std::move(p));
+        }
+
+        if (request.output_enabled("normality", false)) out.tables.push_back(normality_table(data_res->values, data_res->name, false, &out.scalars));
+        if (request.output_enabled("run_chart", false)) {
+            const std::string label = request.input_str("Labels");
+            const auto* column = label.empty() ? nullptr : databook.resolve_column(label);
+            if (!label.empty() && !column) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown column: " + label);
+            PlotSpec p = tolerance_run_chart(*data_res, column);
+            p.ref_lines.push_back({true, lower_value, "LTL", "#DC2626", "dash"});
+            p.ref_lines.push_back({true, tol.upper_value, "UTL", "#DC2626", "dash"});
             out.plots.push_back(std::move(p));
         }
 
@@ -671,7 +860,7 @@ public:
             "Distribution Fitting (Uncensored)",
             "Describe/Distribution Fitting/Fitting Uncensored Data",
             "Describe",
-            "Fits and compares 11 continuous probability distributions (Normal, Lognormal, Exponential, Weibull, Gamma, Logistic, Extreme Value, Laplace, Uniform, Cauchy, Pareto) by log-likelihood, AIC, BIC, KS, and Anderson-Darling statistics.",
+            "Fits 50 probability distributions, compares 11 of them by log-likelihood, AIC and BIC, and shows goodness-of-fit tests, tolerance limits, rootograms and other plots of the fitted distributions.",
             "Distribution Fitting (Uncensored Data).md",
             {"distribution", "fit", "mle", "aic", "bic", "ks", "qq"},
             {"FITDIST", "DISTRIBUTIONFIT"}
@@ -685,22 +874,57 @@ public:
     }
 
     std::vector<OptionSpec> options() const override {
-        return {
-            {"distribution", "Primary distribution", OptionKind::Enum, "Auto", 0.0, 0.0, false,
-             {"Auto", "Normal", "Lognormal", "Exponential", "Weibull", "Gamma",
-              "Logistic", "ExtremeValue", "Laplace", "Uniform", "Cauchy", "Pareto"},
-             "Distribution to highlight (Auto picks lowest AIC)"}
-        };
+        std::vector<std::string> choices = {"Auto", "Normal", "Lognormal", "Exponential", "Weibull", "Gamma",
+                                            "Logistic", "ExtremeValue", "Laplace", "Uniform", "Cauchy", "Pareto"};
+        for (auto& k : censored_distribution_keys(true)) {
+            if (k == "Pareto2") continue;  // "Pareto" estimates the minimum here
+            if (std::find(choices.begin(), choices.end(), k) == choices.end()) choices.push_back(std::move(k));
+        }
+        std::vector<OptionSpec> o = {
+            {"distribution", "Primary distribution", OptionKind::Enum, "Auto", 0.0, 0.0, false, std::move(choices),
+             "Distribution to highlight (Auto picks lowest AIC among the first 11)"},
+            {"also_fit", "Other distributions to fit", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Up to 4 more distributions, separated by commas, shown next to the primary one"},
+            {"threshold", "Lower threshold", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "For distributions beyond the first 11; blank = 0, or estimated for a distribution with a threshold parameter"},
+            {"upper_threshold", "Upper threshold", OptionKind::Double, nullptr, 0.0, 0.0, false, {}, "Beta (4-parameter); Johnson SB, blank = estimated"},
+            {"trials", "Trials", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "Binomial: number of trials. Hypergeometric: sample size. (Zero-Inflated) Negative Binomial: k; blank = estimated"},
+            {"population", "Population size", OptionKind::Double, nullptr, 0.0, 0.0, false, {}, "Hypergeometric; blank = estimated"},
+            {"specific_pvalues", "Calculate distribution-specific P-values", OptionKind::Bool, true, 0.0, 0.0, false, {},
+             "Goodness-of-Fit Tests: compare with tables made for the fitted distribution, where they exist"},
+            {"gof_simulations", "Simulated samples for P-values", OptionKind::Int, 0, 0.0, 10000.0, true, {},
+             "Parametric bootstrap that allows for estimated parameters; 0 = none, 1000 is a usual choice"},
+            {"seed", "Random seed", OptionKind::Int, 12345, 1.0, 2147483647.0, true, {}, "Seed of the simulation"},
+            {"normality_chi2", "Include chi-squared test", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Tests for Normality"}};
+        append(o, histogram_options());
+        append(o, tolerance_pane_options());
+        append(o, density_trace_options());
+        append(o, distribution_pane_options());
+        return o;
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
-        return {
+        std::vector<OutputPaneSpec> o = {
             {"comparison", "Comparison of Distributions", OutputKind::Table, true, {}},
             {"parameters", "Fitted Parameters", OutputKind::Table, true, {}},
             {"pdf_plot", "Histogram & Fitted PDF", OutputKind::Plot, true, {}},
-            {"qq_plot", "Q-Q Plot", OutputKind::Plot, true, {}}
+            {"qq_plot", "Q-Q Plot", OutputKind::Plot, true, {}},
+            {"fitted", "All Fitted Distributions", OutputKind::Table, true, {}},
+            {"normality", "Tests for Normality", OutputKind::Table, true, {}},
+            {"goodness_of_fit", "Goodness-of-Fit Tests", OutputKind::Table, true, {}},
+            {"chi_squared", "Chi-Squared Goodness-of-Fit Test", OutputKind::Table, false, {}},
+            {"density_trace", "Density Trace", OutputKind::Plot, false, {}},
+            {"quantile_plot", "Quantile Plot", OutputKind::Plot, false, {}},
+            {"frequency_histogram", "Frequency Histogram", OutputKind::Plot, false, {}},
+            {"symmetry_plot", "Symmetry Plot", OutputKind::Plot, false, {}}
         };
+        append(o, tolerance_panes());
+        append(o, distribution_panes());
+        return o;
     }
+
+    std::vector<SaveItemSpec> save_items() const override { return distribution_save_items(); }
 
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
                                           const ProcedureRequest& request,
@@ -715,8 +939,11 @@ public:
         if (auto err = require_variation(sorted, data_res->name)) return *err;
         const std::string chosen = request.option_str("distribution", "Auto");
         const bool automatic = to_lower_ascii(chosen) == "auto";
+        const std::vector<std::string> engine_keys = censored_distribution_keys(true);
+        const auto* chosen_info = automatic ? nullptr : find_dist_info(chosen);
+        const bool known = chosen_info && std::find(engine_keys.begin(), engine_keys.end(), chosen_info->key) != engine_keys.end();
         const auto target = automatic ? std::nullopt : parse_dist_kind(chosen);
-        if (!automatic && !target) {
+        if (!automatic && !target && !known) {
             return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown distribution: " + chosen);
         }
 
@@ -734,7 +961,41 @@ public:
             st::math::DistKind::Pareto
         };
 
+        std::vector<CensoredObs> obs;
+        for (double v : sorted) obs.push_back({v, v});
+        const double sample_n = static_cast<double>(sorted.size());
+        CensFitSettings settings;
+        settings.threshold = optional_double(request, "threshold");
+        settings.upper_threshold = optional_double(request, "upper_threshold");
+        settings.trials = optional_double(request, "trials");
+        settings.population = optional_double(request, "population");
+        const bool extra = known && (!target || std::find(candidates.begin(), candidates.end(), *target) == candidates.end());
         std::vector<st::math::DistFitResult> fits;
+        std::optional<DistributionFit> extra_fit;
+        if (extra) {
+            auto r = fit_censored_distribution(chosen_info->key, obs, settings, job);
+            if (!r) return r.error();
+            st::math::DistFitResult f{};
+            f.name = r->label;
+            f.params = r->params;
+            f.param_names = r->param_names;
+            if (r->threshold != 0.0) {
+                f.params.push_back(r->threshold);
+                f.param_names.push_back("lower threshold (specified)");
+            }
+            f.log_likelihood = r->log_likelihood;
+            f.aic = 2.0 * r->estimated - 2.0 * r->log_likelihood;
+            f.bic = std::log(sample_n) * r->estimated - 2.0 * r->log_likelihood;
+            f.ks_stat = f.ks_pvalue = f.ad_stat = std::numeric_limits<double>::quiet_NaN();
+            if (!r->info->discrete) {
+                const auto g = gof_values(obs, r->f, CensorType::Random);
+                f.ks_stat = g.s.d;
+                f.ks_pvalue = ks_general_pvalue(std::sqrt(sample_n) * g.s.d);
+                f.ad_stat = std::isfinite(g.s.a2) ? g.s.a2 : std::numeric_limits<double>::quiet_NaN();
+            }
+            extra_fit = std::move(*r);
+            fits.push_back(std::move(f));
+        }
         for (auto dk : candidates) {
             if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
             auto fr = st::math::fit_distribution(dk, sorted);
@@ -746,7 +1007,7 @@ public:
                                                 (fr ? std::string() : ": " + fr.error().message));
             }
         }
-        if (target && std::find(candidates.begin(), candidates.end(), *target) == candidates.end()) {
+        if (!extra && target && std::find(candidates.begin(), candidates.end(), *target) == candidates.end()) {
             return st::core::make_error(st::core::ErrorCode::InvalidArgument,
                                         dist_kind_label(*target) + " is not available in this procedure");
         }
@@ -759,12 +1020,37 @@ public:
         });
 
         std::size_t best_idx = 0;
-        if (target) {
+        if (extra || target) {
             for (std::size_t i = 0; i < fits.size(); ++i) {
-                if (fits[i].kind == *target) { best_idx = i; break; }
+                if (extra ? fits[i].name == extra_fit->label : fits[i].kind == *target) { best_idx = i; break; }
             }
         }
         const auto& best = fits[best_idx];
+
+        // The primary distribution and the others asked for, for the panes that compare fitted distributions.
+        std::vector<DistributionFit> chosen_fits;
+        std::vector<std::string> keys;
+        if (extra) {
+            keys.emplace_back(chosen_info->key);
+            chosen_fits.push_back(*extra_fit);
+        } else {
+            const DistInfo& info = dist_info(best.kind);
+            // Pareto is fitted with its minimum estimated, which the simulation knows as Pareto2.
+            keys.emplace_back(best.kind == st::math::DistKind::Pareto ? "Pareto2" : info.key);
+            chosen_fits.push_back({&info, best.name, best.params, best.param_names, static_cast<int>(best.params.size()), 0.0,
+                                   best.log_likelihood, make_dist_functions(info, best.params)});
+        }
+        for (const auto& k : split_column_list(request.option_str("also_fit"))) {
+            if (keys.size() >= 5) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "also_fit: at most 4 more distributions");
+            auto r = fit_censored_distribution(k, obs, settings, job);
+            if (!r) return r.error();
+            keys.push_back(k);
+            chosen_fits.push_back(std::move(*r));
+        }
+        const DistFunctions& best_f = chosen_fits.front().f;
+        const bool discrete = chosen_fits.front().info->discrete;
+        const auto panes = read_pane_settings(request, sorted.front(), sorted.back());
+        if (!panes) return panes.error();
 
         ProcedureOutput out;
         out.procedure_id = "DISTFIT";
@@ -772,9 +1058,9 @@ public:
         out.scalars["best_ll"] = best.log_likelihood;
         out.scalars["best_aic"] = best.aic;
         out.scalars["best_bic"] = best.bic;
-        out.scalars["best_ks"] = best.ks_stat;
-        out.scalars["best_ks_pvalue"] = best.ks_pvalue;
-        out.scalars["best_ad"] = best.ad_stat;
+        if (!std::isnan(best.ks_stat)) out.scalars["best_ks"] = best.ks_stat;
+        if (!std::isnan(best.ks_pvalue)) out.scalars["best_ks_pvalue"] = best.ks_pvalue;
+        if (!std::isnan(best.ad_stat)) out.scalars["best_ad"] = best.ad_stat;
         out.scalars["models_fitted"] = static_cast<double>(fits.size());
 
         const std::string ks_note = "KS p-values are approximate: they ignore that the parameters were estimated from the same data.";
@@ -795,9 +1081,9 @@ public:
                     fits[i].log_likelihood,
                     fits[i].aic,
                     fits[i].bic,
-                    fits[i].ks_stat,
-                    fits[i].ks_pvalue,
-                    fits[i].ad_stat,
+                    num_cell(fits[i].ks_stat),
+                    num_cell(fits[i].ks_pvalue),
+                    num_cell(fits[i].ad_stat),
                     pstr
                 });
             }
@@ -816,9 +1102,9 @@ public:
             t.rows.push_back({"Log-Likelihood", best.log_likelihood});
             t.rows.push_back({"AIC", best.aic});
             t.rows.push_back({"BIC", best.bic});
-            t.rows.push_back({"KS Statistic", best.ks_stat});
-            t.rows.push_back({"KS P-Value", best.ks_pvalue});
-            t.rows.push_back({"Anderson-Darling A^2", best.ad_stat});
+            t.rows.push_back({"KS Statistic", num_cell(best.ks_stat)});
+            t.rows.push_back({"KS P-Value", num_cell(best.ks_pvalue)});
+            t.rows.push_back({"Anderson-Darling A^2", num_cell(best.ad_stat)});
             t.footnotes.push_back(ks_note);
             out.tables.push_back(std::move(t));
         }
@@ -849,9 +1135,11 @@ public:
             const double xlo = sorted.front();
             const double xhi = sorted.back();
             const double span = xhi - xlo;
-            for (int i = 0; i < 120; ++i) {
-                const double x = xlo + span * static_cast<double>(i) / 119.0;
-                const double d = st::math::dist_pdf(best.kind, x, best.params);
+            const double stride = std::max(1.0, std::ceil(span / 500.0));
+            for (int i = 0; i < (discrete ? 501 : 120); ++i) {
+                const double x = discrete ? std::ceil(xlo) + stride * i : xlo + span * static_cast<double>(i) / 119.0;
+                if (discrete && x > xhi) break;
+                const double d = best_f.pdf(x);
                 if (std::isfinite(d)) {
                     pdf.x.push_back(x);
                     pdf.y.push_back(d);
@@ -879,7 +1167,7 @@ public:
             double qmax = -std::numeric_limits<double>::infinity();
             for (std::size_t i = 0; i < sorted.size(); ++i) {
                 const double prob = (static_cast<double>(i) + 0.5) / nd;
-                const double q = st::math::dist_quantile(best.kind, prob, best.params);
+                const double q = best_f.quantile(prob);
                 if (std::isfinite(q)) {
                     pts.x.push_back(q);
                     pts.y.push_back(sorted[i]);
@@ -904,1026 +1192,54 @@ public:
             out.plots.push_back(std::move(p));
         }
 
-        out.analysis_summary = (target ? "Selected distribution: " : "Best fit by AIC: ") + best.name + " (LL = " + fmt_num(best.log_likelihood) +
+        std::vector<NamedDist> named;
+        for (const auto& c : chosen_fits) named.push_back({c.label, c.f, c.info->discrete});
+        if (chosen_fits.size() > 1 && request.output_enabled("fitted")) {
+            TableOutput t;
+            t.key = "fitted";
+            t.title = "Fitted Distributions";
+            t.headers = {"Distribution", "Parameters", "Log-Likelihood", "AIC", "BIC"};
+            for (const auto& c : chosen_fits) {
+                std::string text;
+                for (std::size_t j = 0; j < c.params.size(); ++j) text += (j ? ", " : "") + c.param_names[j] + " = " + fmt_num(c.params[j]);
+                if (c.threshold != 0.0) text += ", lower threshold = " + fmt_num(c.threshold);
+                const double m = static_cast<double>(c.estimated), d = -2.0 * c.log_likelihood;
+                t.rows.push_back({c.label, text, c.log_likelihood, d + 2.0 * m, d + m * std::log(sample_n)});
+            }
+            out.tables.push_back(std::move(t));
+        }
+        auto normality = normality_table(sorted, data_res->name, request.option_bool("normality_chi2", false), &out.scalars);
+        if (request.output_enabled("normality")) out.tables.push_back(std::move(normality));
+        const CensFitSettings defaults;  // the first 11 distributions are fitted without the options for the others
+        const auto gof = add_goodness_of_fit(out, request, obs, data_res->name, chosen_fits, keys, settings, CensorType::Random, job,
+                                             extra ? &settings : &defaults);
+        if (!gof) return gof.error();
+        if (request.output_enabled("chi_squared", false)) {
+            // Number of classes given by the specification.
+            const double classes = std::min(100.0, std::ceil(3.7653 * std::pow(sample_n - 1.0, 0.4)));
+            for (std::size_t j = 0; j < chosen_fits.size(); ++j) {
+                const auto g = censored_chi2(obs, chosen_fits[j], classes);
+                const std::string suffix = j == 0 ? "" : "_" + std::to_string(j + 1);
+                out.tables.push_back(chi2_table(g, "Chi-Squared Goodness-of-Fit Test: " + chosen_fits[j].label, "chi_squared" + suffix));
+                if (std::isfinite(g.p_value)) {
+                    out.scalars["gof_chi2" + suffix] = g.statistic;
+                    out.scalars["gof_chi2_pvalue" + suffix] = g.p_value;
+                }
+            }
+        }
+        add_distribution_panes(out, request, *panes, named, data_res->name);
+        if (request.output_enabled("density_trace", false)) out.plots.push_back(density_trace_plot(sorted, request, data_res->name));
+        if (request.output_enabled("quantile_plot", false)) out.plots.push_back(quantile_plot(sorted, named, data_res->name));
+        if (request.output_enabled("frequency_histogram", false)) {
+            auto p = frequency_histogram(sorted, named, request, "frequency_histogram", data_res->name);
+            if (!p) return p.error();
+            out.plots.push_back(std::move(*p));
+        }
+        if (request.output_enabled("symmetry_plot", false)) out.plots.push_back(symmetry_plot(sorted, data_res->name));
+        if (const auto r = add_tolerance_panes(out, request, sorted, data_res->name); !r) return r.error();
+
+        out.analysis_summary = (target || extra ? "Selected distribution: " : "Best fit by AIC: ") + best.name + " (LL = " + fmt_num(best.log_likelihood) +
                                ", AIC = " + fmt_num(best.aic) + ", KS p = " + fmt_num(best.ks_pvalue) + ").";
-        return out;
-    }
-};
-
-// =============================================================================
-//  14. CENSORED — Censored MLE Distribution Fitting
-// =============================================================================
-constexpr const char* kCensorDescription =
-    "0 = uncensored, 1 = right-censored, -1 = left-censored (see the CensorCoding option)";
-
-std::string left_out_note(std::size_t count) {
-    return "Rows omitted because of missing values: " + std::to_string(count);
-}
-
-class CensoredProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "CENSORED",
-            "Distribution Fitting (Censored Data)",
-            "Describe/Distribution Fitting/Fitting Censored Data",
-            "Describe",
-            "Maximum likelihood fitting for left- and right-censored data under Normal, Lognormal, Weibull, or Exponential distributions.",
-            "Distribution Fitting (Censored Data).md",
-            {"censored", "mle", "survival", "weibull", "reliability"},
-            {"CENSOREDFIT"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Data", "Observed times / values", InputKind::NumericColumn, true, "Observed or censoring value", ""},
-            {"Censor", "Censoring indicator (0, 1 or -1)", InputKind::NumericColumn, false, kCensorDescription, ""}
-        };
-    }
-
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"distribution", "Distribution", OptionKind::Enum, "Weibull", 0.0, 0.0, false,
-             {"Weibull", "Lognormal", "Normal", "Exponential"}, "Parametric model"},
-            censor_coding_option()
-        };
-    }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"parameters", "Censored MLE Parameters", OutputKind::Table, true, {}},
-            {"percentiles", "Estimated Quantiles", OutputKind::Table, true, {}},
-            {"survival_plot", "Fitted Survival Function", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
-                                          const ProcedureRequest& request,
-                                          st::core::JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const std::string dist_name = request.option_str("distribution", "Weibull");
-        const auto parsed = parse_dist_kind(dist_name);
-        if (!parsed) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown distribution: " + dist_name);
-        const auto dist = *parsed;
-        const auto sample = extract_censored(databook, request, request.input_str("Data"), request.input_str("Censor"));
-        if (!sample) return sample.error();
-        const auto fit = fit_censored(dist, sample->obs);
-        if (!fit) return fit.error();
-
-        const double nd = static_cast<double>(sample->obs.size());
-        const double ll = fit->log_likelihood;
-        const double k = static_cast<double>(fit->params.size());
-        const double aic = 2.0 * k - 2.0 * ll;
-        const double bic = k * std::log(nd) - 2.0 * ll;
-
-        ProcedureOutput out;
-        out.procedure_id = "CENSORED";
-        out.title = "Censored MLE Fit (" + dist_kind_label(dist) + ") - " + sample->name;
-        out.scalars["log_likelihood"] = ll;
-        out.scalars["aic"] = aic;
-        out.scalars["bic"] = bic;
-        out.scalars["events"] = static_cast<double>(sample->n_exact);
-        out.scalars["censored"] = static_cast<double>(sample->n_left + sample->n_right);
-        for (std::size_t j = 0; j < fit->params.size(); ++j) {
-            out.scalars[fit->param_names[j]] = fit->params[j];
-        }
-
-        if (request.output_enabled("parameters")) {
-            TableOutput t;
-            t.key = "parameters";
-            t.title = "Maximum Likelihood Estimates (" + dist_kind_label(dist) + ")";
-            t.headers = {"Parameter", "Estimate"};
-            for (std::size_t j = 0; j < fit->params.size(); ++j) {
-                t.rows.push_back({fit->param_names[j], fit->params[j]});
-            }
-            t.rows.push_back({"Total observations", static_cast<std::int64_t>(sample->obs.size())});
-            t.rows.push_back({"Uncensored", static_cast<std::int64_t>(sample->n_exact)});
-            t.rows.push_back({"Left-censored", static_cast<std::int64_t>(sample->n_left)});
-            t.rows.push_back({"Right-censored", static_cast<std::int64_t>(sample->n_right)});
-            t.rows.push_back({"Log-Likelihood", ll});
-            t.rows.push_back({"AIC", aic});
-            t.rows.push_back({"BIC", bic});
-            if (sample->missing_count > 0) t.footnotes.push_back(left_out_note(sample->missing_count));
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("percentiles")) {
-            TableOutput t;
-            t.key = "percentiles";
-            t.title = "Estimated Distribution Quantiles";
-            t.headers = {"Percent", "Quantile"};
-            for (double pct : {1.0, 5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0}) {
-                t.rows.push_back({pct, st::math::dist_quantile(dist, pct / 100.0, fit->params)});
-            }
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("survival_plot")) {
-            double lo = std::numeric_limits<double>::infinity();
-            double hi = -lo;
-            for (const auto& o : sample->obs) {
-                for (double e : {o.lo, o.hi}) {
-                    if (!std::isfinite(e)) continue;
-                    lo = std::min(lo, e);
-                    hi = std::max(hi, e);
-                }
-            }
-            PlotSpec p;
-            p.key = "survival_plot";
-            p.title = "Fitted Survival Function S(t) - " + dist_kind_label(dist);
-            p.kind = PlotKind::Line;
-            p.x_label = sample->name;
-            p.y_label = "Survival Probability S(t)";
-            PlotSeries s;
-            s.name = dist_kind_label(dist);
-            s.kind = PlotKind::Line;
-            const double xmin = (dist == st::math::DistKind::Normal) ? lo : 0.5 * lo;
-            const double xmax = hi + 0.15 * (hi - xmin);
-            for (int i = 0; i < 100; ++i) {
-                const double x = xmin + (xmax - xmin) * static_cast<double>(i) / 99.0;
-                s.x.push_back(x);
-                s.y.push_back(dist_sf(dist, x, fit->params));
-            }
-            s.show_markers = false;
-            s.show_line = true;
-            s.color = palette_color(0);
-            p.series.push_back(std::move(s));
-            out.plots.push_back(std::move(p));
-        }
-
-        out.analysis_summary = "Fitted censored " + dist_kind_label(dist) + " (n=" + std::to_string(sample->obs.size()) +
-                               ", uncensored=" + std::to_string(sample->n_exact) + ", LL=" + fmt_num(ll) + ").";
-        return out;
-    }
-};
-
-// =============================================================================
-//  15. CENSOREDONEVAR — Arbitrarily Censored: Kaplan-Meier / Turnbull Summary
-// =============================================================================
-class CensoredOneVarProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "CENSOREDONEVAR",
-            "Distribution Fitting (Arbitrarily Censored)",
-            "Describe/Distribution Fitting/Arbitrarily Censored Data",
-            "Describe",
-            "Nonparametric survival/CDF estimation (Kaplan-Meier with Greenwood standard errors for right-censored data, Turnbull for interval- or left-censored data), plus Weibull and Lognormal maximum likelihood fits.",
-            "Distribution Fitting (Arbitrarily Censored Data).md",
-            {"kaplan-meier", "turnbull", "interval-censored", "survival", "cdf"},
-            {"KAPLANMEIER", "INTERVALCENSORED"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Data", "Lower limit / exact value", InputKind::NumericColumn, true,
-             "Exact value or lower limit (blank = left-censored at Upper)", ""},
-            {"Upper", "Upper limit (optional)", InputKind::NumericColumn, false,
-             "Upper limit: equal to the lower limit if exact, blank if right-censored", ""},
-            {"Censor", "Censoring indicator (0, 1 or -1)", InputKind::NumericColumn, false,
-             std::string("Used instead of Upper. ") + kCensorDescription, ""}
-        };
-    }
-
-    std::vector<OptionSpec> options() const override { return {censor_coding_option()}; }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"km_table", "Nonparametric Survival Table", OutputKind::Table, true, {}},
-            {"fits", "Weibull & Lognormal Fits", OutputKind::Table, true, {}},
-            {"km_plot", "Nonparametric Survival Curve", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
-                                          const ProcedureRequest& request,
-                                          st::core::JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto sample_res = extract_censored(databook, request, request.input_str("Data"),
-                                                 request.input_str("Censor"), request.input_str("Upper"));
-        if (!sample_res) return sample_res.error();
-        const auto& sample = *sample_res;
-        const auto& obs = sample.obs;
-        if (sample.n_right + sample.n_left == obs.size()) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData,
-                                        "At least 1 uncensored or interval-censored observation is required");
-        }
-
-        ProcedureOutput out;
-        out.procedure_id = "CENSOREDONEVAR";
-        const bool turnbull = sample.n_left + sample.n_interval > 0;
-        const std::string method = turnbull ? "Turnbull" : "Kaplan-Meier";
-        double surv = 1.0;
-        double median = std::numeric_limits<double>::quiet_NaN();
-        std::vector<double> plot_t, plot_s;
-        auto step_to = [&](double t, double s) {  // horizontal to t, then down
-            if (!plot_t.empty()) {
-                plot_t.push_back(t);
-                plot_s.push_back(plot_s.back());
-            }
-            plot_t.push_back(t);
-            plot_s.push_back(s);
-        };
-
-        TableOutput tbl;
-        tbl.key = "km_table";
-        tbl.title = method + " Survival & CDF Table";
-        if (turnbull) {
-            const auto est = turnbull_estimate(obs, job);
-            if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-            if (!est.converged) {
-                out.warnings.push_back("The Turnbull iterations did not fully converge; the survival estimates are approximate.");
-                out.alert_status = "warning";
-            }
-            tbl.headers = {"Lower", "Upper", "Probability", "Survival S(Upper)", "CDF F(Upper)"};
-            double cdf = 0.0;
-            for (std::size_t j = 0; j < est.mass.size(); ++j) {
-                if (est.mass[j] < 1e-9) continue;
-                if (std::isinf(est.upper[j])) {  // mass beyond the largest right-censored value
-                    tbl.rows.push_back({est.lower[j], CellValue{std::monostate{}}, est.mass[j],
-                                        CellValue{std::monostate{}}, CellValue{std::monostate{}}});
-                    continue;
-                }
-                cdf = std::min(1.0, cdf + est.mass[j]);
-                surv = 1.0 - cdf;
-                tbl.rows.push_back({std::isinf(est.lower[j]) ? CellValue{std::monostate{}} : CellValue{est.lower[j]},
-                                    est.upper[j], est.mass[j], surv, cdf});
-                if (std::isnan(median) && surv <= 0.5 + 1e-9) median = est.upper[j];
-                step_to(est.upper[j], surv);
-            }
-            tbl.footnotes.push_back("Within an interval the location of the probability is not determined by the data; "
-                                    "the plot places it at the upper limit.");
-        } else {
-            std::map<double, std::pair<std::size_t, std::size_t>> at_t;  // (events, censored)
-            for (const auto& o : obs) {
-                if (o.exact()) ++at_t[o.lo].first;
-                else ++at_t[o.lo].second;
-            }
-            tbl.headers = {"Time", "At Risk", "Events", "Censored", "Survival S(t)", "CDF F(t)", "Greenwood SE"};
-            std::size_t n_risk = obs.size();
-            double greenwood_sum = 0.0;
-            for (const auto& [t, dc] : at_t) {
-                const auto [d, c] = dc;
-                if (d > 0) {
-                    surv *= 1.0 - static_cast<double>(d) / static_cast<double>(n_risk);
-                    CellValue se = std::monostate{};  // undefined once S(t) = 0
-                    if (n_risk > d) {
-                        greenwood_sum += static_cast<double>(d) / (static_cast<double>(n_risk) * static_cast<double>(n_risk - d));
-                        se = surv * std::sqrt(greenwood_sum);
-                    }
-                    tbl.rows.push_back({
-                        t, static_cast<std::int64_t>(n_risk), static_cast<std::int64_t>(d),
-                        static_cast<std::int64_t>(c), surv, 1.0 - surv, se
-                    });
-                    step_to(t, surv);
-                    if (std::isnan(median) && surv <= 0.5 + 1e-12) median = t;
-                }
-                n_risk -= (d + c);
-            }
-        }
-        if (sample.missing_count > 0) tbl.footnotes.push_back(left_out_note(sample.missing_count));
-        if (!plot_t.empty()) {  // S = 1 up to the first drop
-            plot_t.insert(plot_t.begin(), {std::min(0.0, plot_t.front()), plot_t.front()});
-            plot_s.insert(plot_s.begin(), {1.0, 1.0});
-        }
-
-        TableOutput fits_tbl;
-        fits_tbl.key = "fits";
-        fits_tbl.title = "Parametric Fits (maximum likelihood)";
-        fits_tbl.headers = {"Distribution", "Param 1", "Param 2", "Log-Likelihood", "AIC"};
-        for (auto dk : {st::math::DistKind::Weibull, st::math::DistKind::Lognormal}) {
-            const auto fit = fit_censored(dk, obs);
-            const std::string label = dist_kind_label(dk);
-            if (!fit) {
-                fits_tbl.footnotes.push_back(label + ": " + fit.error().message + ".");
-                continue;
-            }
-            fits_tbl.rows.push_back({label + " (" + fit->param_names[0] + ", " + fit->param_names[1] + ")",
-                                     fit->params[0], fit->params[1], fit->log_likelihood, 4.0 - 2.0 * fit->log_likelihood});
-            const std::string prefix = to_lower_ascii(label) + "_";
-            out.scalars[prefix + fit->param_names[0]] = fit->params[0];
-            out.scalars[prefix + fit->param_names[1]] = fit->params[1];
-        }
-
-        out.title = "Arbitrarily Censored / " + method + " Analysis - " + sample.name;
-        out.scalars["n"] = static_cast<double>(obs.size());
-        out.scalars["n_uncensored"] = static_cast<double>(sample.n_exact);
-        out.scalars["n_left"] = static_cast<double>(sample.n_left);
-        out.scalars["n_right"] = static_cast<double>(sample.n_right);
-        out.scalars["n_interval"] = static_cast<double>(sample.n_interval);
-        out.scalars["final_survival"] = surv;
-        if (std::isfinite(median)) out.scalars["median_survival"] = median;
-
-        if (request.output_enabled("km_table")) out.tables.push_back(std::move(tbl));
-        if (request.output_enabled("fits")) out.tables.push_back(std::move(fits_tbl));
-        if (request.output_enabled("km_plot")) {
-            PlotSpec p;
-            p.key = "km_plot";
-            p.title = method + " Survival Curve - " + sample.name;
-            p.kind = PlotKind::Line;
-            p.x_label = sample.name;
-            p.y_label = "Survival Probability S(t)";
-            PlotSeries s;
-            s.name = method;
-            s.kind = PlotKind::Line;
-            s.x = plot_t;
-            s.y = plot_s;
-            s.show_line = true;
-            s.show_markers = false;
-            s.color = palette_color(0);
-            p.series.push_back(std::move(s));
-            out.plots.push_back(std::move(p));
-        }
-
-        out.analysis_summary = method + " estimate: n = " + std::to_string(obs.size()) + ", final S(t) = " + fmt_num(surv, 4) +
-                               (std::isfinite(median) ? (", median = " + fmt_num(median)) : std::string("")) + ".";
-        return out;
-    }
-};
-
-// =============================================================================
-//  Shared 2-component Gaussian EM (MIXTURE_UNIV; MIXTURE_NONNORM on the logs)
-// =============================================================================
-constexpr const char* kDegenerateMixture =
-    "One component has collapsed onto a few nearly identical values; the fit is degenerate and its "
-    "likelihood is not meaningful.";
-
-std::string mixture_not_converged(int max_iter) {
-    return "The EM algorithm did not converge in " + std::to_string(max_iter) + " iterations; increase max_iter.";
-}
-
-void add_mixture_warning(ProcedureOutput& out, const std::string& warning) {
-    if (warning.empty()) return;
-    out.warnings.push_back(warning);
-    out.alert_status = "warning";
-}
-
-struct GaussianMixture {
-    double w1{0.5}, w2{0.5};
-    double mu1{0.0}, mu2{0.0};
-    double s1{1.0}, s2{1.0};
-    double log_likelihood{0.0};
-    int iterations{0};
-    std::string warning;
-};
-
-// x must not be constant.
-st::core::Result<GaussianMixture> fit_gaussian_mixture(const std::vector<double>& x, int max_iter,
-                                                       const st::core::JobContext& job) {
-    if (max_iter < 1) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "max_iter must be at least 1");
-    const std::size_t n = x.size();
-    const double nd = static_cast<double>(n);
-    const auto stats = st::math::compute_summary_stats(x);
-
-    // Work in standardized units so that results do not depend on the scale of the data.
-    std::vector<double> z(n);
-    for (std::size_t i = 0; i < n; ++i) z[i] = (x[i] - stats.mean) / stats.stddev;
-    constexpr double kMinVariance = 1e-8;
-
-    GaussianMixture g;
-    g.mu1 = (stats.q1 - stats.mean) / stats.stddev;
-    g.mu2 = (stats.q3 - stats.mean) / stats.stddev;
-    if (g.mu2 - g.mu1 < 1e-9) {
-        g.mu1 = -0.5;
-        g.mu2 = 0.5;
-    }
-    g.s1 = g.s2 = 0.5;
-
-    double ll_prev = -std::numeric_limits<double>::infinity();
-    double ll = ll_prev;
-    bool converged = false;
-    std::vector<double> r1(n, 0.5);
-    while (g.iterations < max_iter) {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        ++g.iterations;
-        ll = 0.0;
-        double sum_r1 = 0.0, sum_r2 = 0.0;
-        const double lw1 = std::log(std::max(g.w1, 1e-12));
-        const double lw2 = std::log(std::max(g.w2, 1e-12));
-        for (std::size_t i = 0; i < n; ++i) {
-            const double lp1 = lw1 + log_normal_pdf(z[i], g.mu1, g.s1);
-            const double lp2 = lw2 + log_normal_pdf(z[i], g.mu2, g.s2);
-            const double m = std::max(lp1, lp2);
-            const double e1 = std::exp(lp1 - m);
-            const double e2 = std::exp(lp2 - m);
-            r1[i] = e1 / (e1 + e2);
-            sum_r1 += r1[i];
-            sum_r2 += 1.0 - r1[i];
-            ll += m + std::log(e1 + e2);
-        }
-        sum_r1 = std::max(sum_r1, 1e-9);
-        sum_r2 = std::max(sum_r2, 1e-9);
-        g.w1 = sum_r1 / nd;
-        g.w2 = sum_r2 / nd;
-        double m1 = 0.0, m2 = 0.0;
-        for (std::size_t i = 0; i < n; ++i) {
-            m1 += r1[i] * z[i];
-            m2 += (1.0 - r1[i]) * z[i];
-        }
-        g.mu1 = m1 / sum_r1;
-        g.mu2 = m2 / sum_r2;
-        double v1 = 0.0, v2 = 0.0;
-        for (std::size_t i = 0; i < n; ++i) {
-            v1 += r1[i] * (z[i] - g.mu1) * (z[i] - g.mu1);
-            v2 += (1.0 - r1[i]) * (z[i] - g.mu2) * (z[i] - g.mu2);
-        }
-        g.s1 = std::sqrt(std::max(v1 / sum_r1, kMinVariance));
-        g.s2 = std::sqrt(std::max(v2 / sum_r2, kMinVariance));
-        if (std::abs(ll - ll_prev) < 1e-8 * (1.0 + std::abs(ll))) {
-            converged = true;
-            break;
-        }
-        ll_prev = ll;
-    }
-    if (!std::isfinite(ll)) {
-        return st::core::make_error(st::core::ErrorCode::ConvergenceFailed, "The mixture model could not be fitted");
-    }
-    if (g.mu1 > g.mu2) {
-        std::swap(g.w1, g.w2);
-        std::swap(g.mu1, g.mu2);
-        std::swap(g.s1, g.s2);
-    }
-    if (!converged) g.warning = mixture_not_converged(max_iter);
-    else if (std::min(g.s1, g.s2) <= 1.001 * std::sqrt(kMinVariance)) g.warning = kDegenerateMixture;
-    g.mu1 = stats.mean + stats.stddev * g.mu1;
-    g.mu2 = stats.mean + stats.stddev * g.mu2;
-    g.s1 *= stats.stddev;
-    g.s2 *= stats.stddev;
-    g.log_likelihood = ll - nd * std::log(stats.stddev);
-    return g;
-}
-
-// =============================================================================
-//  16. MIXTURE_UNIV — 2-Component Univariate Gaussian EM Mixture
-// =============================================================================
-class MixtureUnivProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "MIXTURE_UNIV",
-            "Univariate Mixture Distribution Fit",
-            "Describe/Distribution Fitting/Univariate Mixture",
-            "Describe",
-            "Fits a 2-component Gaussian mixture model via the EM algorithm, reporting component weights, means, SDs, log-likelihood, AIC, BIC, and density overlay plot.",
-            "Distribution Fitting (Univariate Mixture Distributions).md",
-            {"mixture", "em", "bimodal", "gaussian"},
-            {"GAUSSIANMIXTURE", "GMM1D"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Data", "Data", InputKind::NumericColumn, true, "Numeric column", ""}
-        };
-    }
-
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"max_iter", "Maximum EM iterations", OptionKind::Int, 200, 10.0, 2000.0, true, {}, "Max EM iterations"}
-        };
-    }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"components", "Mixture Components", OutputKind::Table, true, {}},
-            {"fit", "Model Fit Comparison", OutputKind::Table, true, {}},
-            {"plot", "Histogram & Mixture Density Overlay", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
-                                          const ProcedureRequest& request,
-                                          st::core::JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto data_res = extract_numeric_column(databook, request, request.input_str("Data"));
-        if (!data_res) return data_res.error();
-        const auto sorted = st::math::clean_and_sort(data_res->values);
-        const std::size_t n = sorted.size();
-        if (n < 6) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData, "At least 6 observations required for 2-component mixture");
-        }
-        if (auto err = require_variation(sorted, data_res->name)) return *err;
-        const auto stats = st::math::compute_summary_stats(sorted);
-        const double nd = static_cast<double>(n);
-
-        const auto em = fit_gaussian_mixture(sorted, request.option_int("max_iter", 200), job);
-        if (!em) return em.error();
-        const auto [w1, w2, mu1, mu2, s1, s2, ll, iters, warning] = *em;
-
-        // Single normal comparison
-        double ll_single = 0.0;
-        for (double v : sorted) ll_single += log_normal_pdf(v, stats.mean, stats.stddev * std::sqrt((nd - 1.0) / nd));
-        const double bic_single = 2.0 * std::log(nd) - 2.0 * ll_single;
-        const double aic_mix = 2.0 * 5.0 - 2.0 * ll;
-        const double bic_mix = 5.0 * std::log(nd) - 2.0 * ll;
-
-        ProcedureOutput out;
-        out.procedure_id = "MIXTURE_UNIV";
-        out.title = "Univariate 2-Component Gaussian Mixture - " + data_res->name;
-        add_mixture_warning(out, warning);
-        out.scalars["w1"] = w1;
-        out.scalars["w2"] = w2;
-        out.scalars["mu1"] = mu1;
-        out.scalars["mu2"] = mu2;
-        out.scalars["sigma1"] = s1;
-        out.scalars["sigma2"] = s2;
-        out.scalars["log_likelihood"] = ll;
-        out.scalars["aic"] = aic_mix;
-        out.scalars["bic"] = bic_mix;
-        out.scalars["bic_single"] = bic_single;
-        out.scalars["iterations"] = static_cast<double>(iters);
-
-        if (request.output_enabled("components")) {
-            TableOutput t;
-            t.key = "components";
-            t.title = "Estimated Mixture Components (EM, " + std::to_string(iters) + " iter)";
-            t.headers = {"Component", "Weight (pi)", "Mean", "Std. Dev."};
-            t.rows = {
-                {"Component 1", w1, mu1, s1},
-                {"Component 2", w2, mu2, s2}
-            };
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("fit")) {
-            TableOutput t;
-            t.key = "fit";
-            t.title = "Model Fit Comparison";
-            t.headers = {"Model", "Params", "Log-Likelihood", "AIC", "BIC"};
-            t.rows = {
-                {"1-Component Normal", static_cast<std::int64_t>(2), ll_single, 4.0 - 2.0 * ll_single, bic_single},
-                {"2-Component Mixture", static_cast<std::int64_t>(5), ll, aic_mix, bic_mix}
-            };
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("plot")) {
-            const auto hist = st::math::compute_histogram(sorted, 0);
-            const double inv_area = (hist.bin_width > 0.0) ? 1.0 / (nd * hist.bin_width) : 1.0;
-            PlotSpec p;
-            p.key = "plot";
-            p.title = "2-Component Gaussian Mixture Overlay - " + data_res->name;
-            p.kind = PlotKind::Histogram;
-            p.x_label = data_res->name;
-            p.y_label = "Density";
-            PlotSeries hs;
-            hs.name = "Histogram";
-            hs.kind = PlotKind::Histogram;
-            hs.x = hist.midpoints;
-            for (std::size_t c : hist.counts) hs.y.push_back(static_cast<double>(c) * inv_area);
-            hs.lower.assign(hist.edges.begin(), hist.edges.end() - 1);
-            hs.upper.assign(hist.edges.begin() + 1, hist.edges.end());
-            hs.color = "#94A3B8";
-            p.series.push_back(std::move(hs));
-
-            PlotSeries c1, c2, cmix;
-            c1.name = "Component 1"; c1.kind = PlotKind::Line; c1.show_markers = false; c1.show_line = true; c1.color = palette_color(0); c1.line_style = "dash";
-            c2.name = "Component 2"; c2.kind = PlotKind::Line; c2.show_markers = false; c2.show_line = true; c2.color = palette_color(2); c2.line_style = "dash";
-            cmix.name = "Mixture PDF"; cmix.kind = PlotKind::Line; cmix.show_markers = false; cmix.show_line = true; cmix.color = "#DC2626";
-            const double xlo = sorted.front(), xhi = sorted.back();
-            for (int i = 0; i < 120; ++i) {
-                const double x = xlo + (xhi - xlo) * static_cast<double>(i) / 119.0;
-                const double d1 = w1 * st::math::normal_pdf(x, mu1, s1);
-                const double d2 = w2 * st::math::normal_pdf(x, mu2, s2);
-                c1.x.push_back(x); c1.y.push_back(d1);
-                c2.x.push_back(x); c2.y.push_back(d2);
-                cmix.x.push_back(x); cmix.y.push_back(d1 + d2);
-            }
-            p.series.push_back(std::move(c1));
-            p.series.push_back(std::move(c2));
-            p.series.push_back(std::move(cmix));
-            out.plots.push_back(std::move(p));
-        }
-
-        out.analysis_summary = "Component 1: w=" + fmt_num(w1, 3) + ", mu=" + fmt_num(mu1, 4) +
-                               ", sd=" + fmt_num(s1, 4) + " | Component 2: w=" + fmt_num(w2, 3) +
-                               ", mu=" + fmt_num(mu2, 4) + ", sd=" + fmt_num(s2, 4) + " (BIC=" + fmt_num(bic_mix) + ").";
-        return out;
-    }
-};
-
-// =============================================================================
-//  17. MIXTURE_BIV — 2-Component Bivariate Gaussian EM Fit
-// =============================================================================
-class MixtureBivProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "MIXTURE_BIV",
-            "Bivariate Mixture Distribution Fit",
-            "Describe/Distribution Fitting/Bivariate Mixture",
-            "Describe",
-            "Fits a 2-component bivariate Gaussian mixture model on (X, Y) via the EM algorithm.",
-            "Distribution Fitting (Bivariate Mixture Distributions).md",
-            {"mixture", "bivariate", "em", "gmm"},
-            {"GMM2D"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"X", "X variable", InputKind::NumericColumn, true, "First numeric variable", ""},
-            {"Y", "Y variable", InputKind::NumericColumn, true, "Second numeric variable", ""}
-        };
-    }
-
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"max_iter", "Maximum EM iterations", OptionKind::Int, 200, 10.0, 2000.0, true, {}, "Max EM iterations"}
-        };
-    }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"components", "Bivariate Components", OutputKind::Table, true, {}},
-            {"plot", "Clustered Scatterplot", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
-                                          const ProcedureRequest& request,
-                                          st::core::JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto md_res = extract_multi_numeric(databook, request, {request.input_str("X"), request.input_str("Y")});
-        if (!md_res) return md_res.error();
-        const auto& md = *md_res;
-        const std::size_t n = md.row_indices.size();
-        if (n < 8) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData, "At least 8 complete pairs required");
-        }
-        const double nd = static_cast<double>(n);
-        const int max_iter = request.option_int("max_iter", 200);
-        if (max_iter < 1) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "max_iter must be at least 1");
-        for (std::size_t j = 0; j < 2; ++j) {
-            if (auto err = require_variation(md.cols[j], md.names[j])) return *err;
-        }
-
-        // Fit in standardized units so that results do not depend on the scale of the data.
-        const auto raw_x = st::math::compute_summary_stats(md.cols[0]);
-        const auto raw_y = st::math::compute_summary_stats(md.cols[1]);
-        std::vector<double> zx(n), zy(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            zx[i] = (md.cols[0][i] - raw_x.mean) / raw_x.stddev;
-            zy[i] = (md.cols[1][i] - raw_y.mean) / raw_y.stddev;
-        }
-        Eigen::Vector2d mu1, mu2;
-        const auto sx = st::math::compute_summary_stats(zx);
-        const auto sy = st::math::compute_summary_stats(zy);
-        mu1 << sx.q1, sy.q1;
-        mu2 << sx.q3, sy.q3;
-        Eigen::Matrix2d cov1 = Eigen::Matrix2d::Zero();
-        cov1(0, 0) = 0.5;
-        cov1(1, 1) = 0.5;
-        Eigen::Matrix2d cov2 = cov1;
-        double w1 = 0.5, w2 = 0.5;
-        constexpr double kRidge = 1e-6;  // keeps a collapsing component's covariance invertible
-
-        auto log_mvn2 = [](double x, double y, const Eigen::Vector2d& mu, const Eigen::Matrix2d& cov) -> double {
-            const double det = std::max(cov.determinant(), 1e-24);
-            const Eigen::Vector2d d(x - mu(0), y - mu(1));
-            const double quad = d.transpose() * cov.inverse() * d;
-            return -std::log(2.0 * kPi) - 0.5 * std::log(det) - 0.5 * quad;
-        };
-
-        std::vector<double> r1(n, 0.5);
-        double ll_prev = -std::numeric_limits<double>::infinity();
-        double ll = ll_prev;
-        int iters = 0;
-        bool converged = false;
-
-        for (int it = 0; it < max_iter; ++it) {
-            if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-            ++iters;
-            ll = 0.0;
-            double sr1 = 0.0, sr2 = 0.0;
-            for (std::size_t i = 0; i < n; ++i) {
-                const double lp1 = std::log(std::max(w1, 1e-12)) + log_mvn2(zx[i], zy[i], mu1, cov1);
-                const double lp2 = std::log(std::max(w2, 1e-12)) + log_mvn2(zx[i], zy[i], mu2, cov2);
-                const double m = std::max(lp1, lp2);
-                const double e1 = std::exp(lp1 - m);
-                const double e2 = std::exp(lp2 - m);
-                r1[i] = e1 / (e1 + e2);
-                sr1 += r1[i];
-                sr2 += 1.0 - r1[i];
-                ll += m + std::log(e1 + e2);
-            }
-            sr1 = std::max(sr1, 1e-9);
-            sr2 = std::max(sr2, 1e-9);
-            w1 = sr1 / nd;
-            w2 = sr2 / nd;
-
-            mu1.setZero(); mu2.setZero();
-            for (std::size_t i = 0; i < n; ++i) {
-                const Eigen::Vector2d pt(zx[i], zy[i]);
-                mu1 += r1[i] * pt;
-                mu2 += (1.0 - r1[i]) * pt;
-            }
-            mu1 /= sr1;
-            mu2 /= sr2;
-
-            cov1.setZero(); cov2.setZero();
-            for (std::size_t i = 0; i < n; ++i) {
-                const Eigen::Vector2d d1(zx[i] - mu1(0), zy[i] - mu1(1));
-                const Eigen::Vector2d d2(zx[i] - mu2(0), zy[i] - mu2(1));
-                cov1 += r1[i] * (d1 * d1.transpose());
-                cov2 += (1.0 - r1[i]) * (d2 * d2.transpose());
-            }
-            cov1 /= sr1; cov2 /= sr2;
-            cov1(0, 0) += kRidge; cov1(1, 1) += kRidge;
-            cov2(0, 0) += kRidge; cov2(1, 1) += kRidge;
-
-            if (std::abs(ll - ll_prev) < 1e-7 * (1.0 + std::abs(ll))) {
-                converged = true;
-                break;
-            }
-            ll_prev = ll;
-        }
-
-        // Back to the original units.
-        const double ax = raw_x.stddev, ay = raw_y.stddev;
-        ll -= nd * (std::log(ax) + std::log(ay));
-        for (auto* m : {&mu1, &mu2}) *m = Eigen::Vector2d(raw_x.mean + ax * (*m)(0), raw_y.mean + ay * (*m)(1));
-        const double min_det = std::min(cov1.determinant() / (cov1(0, 0) * cov1(1, 1)), cov2.determinant() / (cov2(0, 0) * cov2(1, 1)));
-        const double min_var = std::min({cov1(0, 0), cov1(1, 1), cov2(0, 0), cov2(1, 1)});
-        for (auto* c : {&cov1, &cov2}) {
-            (*c)(0, 0) *= ax * ax;
-            (*c)(1, 1) *= ay * ay;
-            (*c)(0, 1) *= ax * ay;
-            (*c)(1, 0) *= ax * ay;
-        }
-        if (!std::isfinite(ll)) {
-            return st::core::make_error(st::core::ErrorCode::ConvergenceFailed, "The mixture model could not be fitted");
-        }
-        std::string warning;
-        if (!converged) warning = mixture_not_converged(max_iter);
-        else if (min_var < 3.0 * kRidge || min_det < 3.0 * kRidge) warning = kDegenerateMixture;
-
-        const double bic = 11.0 * std::log(nd) - 2.0 * ll;
-        const double corr1 = cov1(0, 1) / std::sqrt(cov1(0, 0) * cov1(1, 1));
-        const double corr2 = cov2(0, 1) / std::sqrt(cov2(0, 0) * cov2(1, 1));
-
-        ProcedureOutput out;
-        out.procedure_id = "MIXTURE_BIV";
-        out.title = "Bivariate 2-Component Gaussian Mixture";
-        add_mixture_warning(out, warning);
-        out.scalars["w1"] = w1;
-        out.scalars["w2"] = w2;
-        out.scalars["log_likelihood"] = ll;
-        out.scalars["bic"] = bic;
-        out.scalars["iterations"] = static_cast<double>(iters);
-
-        if (request.output_enabled("components")) {
-            TableOutput t;
-            t.key = "components";
-            t.title = "Estimated Bivariate Components (EM, " + std::to_string(iters) + " iter)";
-            t.headers = {"Component", "Weight", "Mean X", "Mean Y", "SD X", "SD Y", "Corr(X,Y)"};
-            t.rows = {
-                {"Component 1", w1, mu1(0), mu1(1), std::sqrt(cov1(0, 0)), std::sqrt(cov1(1, 1)), corr1},
-                {"Component 2", w2, mu2(0), mu2(1), std::sqrt(cov2(0, 0)), std::sqrt(cov2(1, 1)), corr2}
-            };
-            t.footnotes.push_back("Log-likelihood = " + fmt_num(ll) + ", BIC = " + fmt_num(bic));
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("plot")) {
-            PlotSpec p;
-            p.key = "plot";
-            p.title = "Bivariate Mixture Assignment: " + md.names[0] + " vs " + md.names[1];
-            p.kind = PlotKind::Scatter;
-            p.x_label = md.names[0];
-            p.y_label = md.names[1];
-            PlotSeries s1, s2;
-            s1.name = "Component 1"; s1.kind = PlotKind::Scatter; s1.color = palette_color(0);
-            s2.name = "Component 2"; s2.kind = PlotKind::Scatter; s2.color = palette_color(1);
-            for (std::size_t i = 0; i < n; ++i) {
-                if (r1[i] >= 0.5) {
-                    s1.x.push_back(md.cols[0][i]);
-                    s1.y.push_back(md.cols[1][i]);
-                } else {
-                    s2.x.push_back(md.cols[0][i]);
-                    s2.y.push_back(md.cols[1][i]);
-                }
-            }
-            p.series.push_back(std::move(s1));
-            p.series.push_back(std::move(s2));
-            out.plots.push_back(std::move(p));
-        }
-
-        out.analysis_summary = "Fitted 2-component bivariate Gaussian mixture (LL = " + fmt_num(ll) + ", BIC = " + fmt_num(bic) + ").";
-        return out;
-    }
-};
-
-// =============================================================================
-//  18. MIXTURE_NONNORM — 2-Component Non-Normal (Lognormal/Weibull) EM Mixture
-// =============================================================================
-class MixtureNonNormProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return {
-            "MIXTURE_NONNORM",
-            "Non-Normal Mixture Distribution Fit",
-            "Describe/Distribution Fitting/Non-Normal Mixture",
-            "Describe",
-            "Fits a 2-component Lognormal or Weibull mixture distribution via EM optimization with BIC and density overlay plot.",
-            "Distribution Fitting (Non-Normal Mixture Distributions).md",
-            {"mixture", "lognormal", "weibull", "em"},
-            {"NONNORMMIXTURE"}
-        };
-    }
-
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Data", "Data", InputKind::NumericColumn, true, "Strictly positive numeric column", ""}
-        };
-    }
-
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"distribution", "Component distribution", OptionKind::Enum, "Lognormal", 0.0, 0.0, false,
-             {"Lognormal", "Weibull"}, "Component family"},
-            {"max_iter", "Maximum EM iterations", OptionKind::Int, 100, 10.0, 500.0, true, {}, "Max EM iterations"}
-        };
-    }
-
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"components", "Mixture Components", OutputKind::Table, true, {}},
-            {"plot", "Histogram & Mixture Overlay", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(const st::model::DataBook& databook,
-                                          const ProcedureRequest& request,
-                                          st::core::JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-        const auto data_res = extract_numeric_column(databook, request, request.input_str("Data"));
-        if (!data_res) return data_res.error();
-        const auto sorted = st::math::clean_and_sort(data_res->values);
-        const std::size_t n = sorted.size();
-        if (n < 6 || sorted.front() <= 0.0) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                        "Non-normal mixture requires at least 6 strictly positive observations");
-        }
-        const double nd = static_cast<double>(n);
-        const int max_iter = request.option_int("max_iter", 100);
-        const auto dk = parse_dist_kind(request.option_str("distribution", "Lognormal"));
-        if (dk != st::math::DistKind::Weibull && dk != st::math::DistKind::Lognormal) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "distribution must be Lognormal or Weibull");
-        }
-        if (max_iter < 1) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "max_iter must be at least 1");
-        if (auto err = require_variation(sorted, data_res->name)) return *err;
-        const bool is_weibull = (dk == st::math::DistKind::Weibull);
-
-        double w1 = 0.5, w2 = 0.5;
-        double p1a = 0.0, p1b = 1.0, p2a = 0.0, p2b = 1.0;
-        std::string n1, n2;
-        double ll = 0.0;
-        int iters = 0;
-        std::string warning;
-
-        if (!is_weibull) {
-            n1 = "mu_log"; n2 = "sigma_log";
-            std::vector<double> lx(n);
-            for (std::size_t i = 0; i < n; ++i) lx[i] = std::log(sorted[i]);
-            // A lognormal mixture is a Gaussian mixture of the logarithms.
-            const auto em = fit_gaussian_mixture(lx, max_iter, job);
-            if (!em) return em.error();
-            w1 = em->w1; w2 = em->w2;
-            p1a = em->mu1; p2a = em->mu2;
-            p1b = em->s1; p2b = em->s2;
-            ll = em->log_likelihood - std::accumulate(lx.begin(), lx.end(), 0.0);
-            iters = em->iterations;
-            warning = em->warning;
-        } else {
-            n1 = "shape"; n2 = "scale";
-            // Fit in units of the mean so that results do not depend on the scale of the data.
-            const auto stats = st::math::compute_summary_stats(sorted);
-            const double unit = stats.mean;
-            std::vector<double> u(n);
-            for (std::size_t i = 0; i < n; ++i) u[i] = sorted[i] / unit;
-            p1a = 2.0; p1b = std::max(stats.q1 / unit, 1e-3);
-            p2a = 2.0; p2b = std::max(stats.q3 / unit, 1e-3);
-            if (p2b < p1b * 1.01) {  // identical starting components would never separate
-                p1b *= 0.8;
-                p2b *= 1.25;
-            }
-            bool converged = false;
-            std::vector<double> r1(n, 0.5);
-            double ll_prev = -std::numeric_limits<double>::infinity();
-            for (int it = 0; it < max_iter; ++it) {
-                if (job.is_cancelled()) return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
-                ++iters;
-                ll = 0.0;
-                double sr1 = 0.0, sr2 = 0.0;
-                for (std::size_t i = 0; i < n; ++i) {
-                    const double f1 = std::max(st::math::weibull_pdf(u[i], p1a, p1b), 1e-300);
-                    const double f2 = std::max(st::math::weibull_pdf(u[i], p2a, p2b), 1e-300);
-                    const double t1 = std::max(w1, 1e-12) * f1;
-                    const double t2 = std::max(w2, 1e-12) * f2;
-                    const double den = t1 + t2;
-                    r1[i] = t1 / den;
-                    sr1 += r1[i]; sr2 += 1.0 - r1[i];
-                    ll += std::log(std::max(den, 1e-300));
-                }
-                w1 = std::max(sr1, 1e-9) / nd;
-                w2 = std::max(sr2, 1e-9) / nd;
-
-                auto fit_w_comp = [&](bool first, double a0, double b0) {
-                    auto wnll = [&](const std::vector<double>& th) {
-                        const double k = std::exp(th[0]);
-                        const double sc = std::exp(th[1]);
-                        double s = 0.0;
-                        for (std::size_t i = 0; i < n; ++i) {
-                            const double wt = first ? r1[i] : (1.0 - r1[i]);
-                            if (wt < 1e-9) continue;
-                            s += wt * std::log(std::max(st::math::weibull_pdf(u[i], k, sc), 1e-300));
-                        }
-                        return -s;
-                    };
-                    return st::math::nelder_mead(wnll, {std::log(std::max(a0, 0.1)), std::log(std::max(b0, 1e-4))}, 0.2, 1e-5, 250);
-                };
-                const auto o1 = fit_w_comp(true, p1a, p1b);
-                const auto o2 = fit_w_comp(false, p2a, p2b);
-                p1a = std::exp(o1.x[0]); p1b = std::exp(o1.x[1]);
-                p2a = std::exp(o2.x[0]); p2b = std::exp(o2.x[1]);
-                if (std::abs(ll - ll_prev) < 1e-6 * (1.0 + std::abs(ll))) {
-                    converged = true;
-                    break;
-                }
-                ll_prev = ll;
-            }
-            p1b *= unit;
-            p2b *= unit;
-            ll -= nd * std::log(unit);
-            if (!converged) warning = mixture_not_converged(max_iter);
-            else if (std::max(p1a, p2a) > 1e3) warning = kDegenerateMixture;
-        }
-        if (!std::isfinite(ll)) {
-            return st::core::make_error(st::core::ErrorCode::ConvergenceFailed, "The mixture model could not be fitted");
-        }
-
-        const double bic = 5.0 * std::log(nd) - 2.0 * ll;
-        const st::math::DistKind fit_dk = is_weibull ? st::math::DistKind::Weibull : st::math::DistKind::Lognormal;
-        const std::string label = is_weibull ? "Weibull" : "Lognormal";
-
-        ProcedureOutput out;
-        out.procedure_id = "MIXTURE_NONNORM";
-        out.title = "Non-Normal 2-Component " + label + " Mixture - " + data_res->name;
-        add_mixture_warning(out, warning);
-        out.scalars["w1"] = w1;
-        out.scalars["w2"] = w2;
-        out.scalars["log_likelihood"] = ll;
-        out.scalars["bic"] = bic;
-        out.scalars["iterations"] = static_cast<double>(iters);
-
-        if (request.output_enabled("components")) {
-            TableOutput t;
-            t.key = "components";
-            t.title = label + " Mixture Components";
-            t.headers = {"Component", "Weight", n1, n2};
-            t.rows = {
-                {"Component 1", w1, p1a, p1b},
-                {"Component 2", w2, p2a, p2b}
-            };
-            t.footnotes.push_back("Log-likelihood = " + fmt_num(ll) + ", BIC = " + fmt_num(bic));
-            out.tables.push_back(std::move(t));
-        }
-
-        if (request.output_enabled("plot")) {
-            const auto hist = st::math::compute_histogram(sorted, 0);
-            const double inv_area = (hist.bin_width > 0.0) ? 1.0 / (nd * hist.bin_width) : 1.0;
-            PlotSpec p;
-            p.key = "plot";
-            p.title = label + " Mixture Overlay - " + data_res->name;
-            p.kind = PlotKind::Histogram;
-            p.x_label = data_res->name;
-            p.y_label = "Density";
-            PlotSeries hs;
-            hs.name = "Histogram"; hs.kind = PlotKind::Histogram; hs.x = hist.midpoints;
-            for (std::size_t c : hist.counts) hs.y.push_back(static_cast<double>(c) * inv_area);
-            hs.lower.assign(hist.edges.begin(), hist.edges.end() - 1);
-            hs.upper.assign(hist.edges.begin() + 1, hist.edges.end());
-            hs.color = "#94A3B8";
-            p.series.push_back(std::move(hs));
-
-            PlotSeries cmix;
-            cmix.name = label + " Mixture"; cmix.kind = PlotKind::Line; cmix.show_markers = false; cmix.show_line = true; cmix.color = "#DC2626";
-            const double xlo = sorted.front(), xhi = sorted.back();
-            for (int i = 0; i < 120; ++i) {
-                const double x = xlo + (xhi - xlo) * static_cast<double>(i) / 119.0;
-                const double d = w1 * st::math::dist_pdf(fit_dk, x, {p1a, p1b}) +
-                                 w2 * st::math::dist_pdf(fit_dk, x, {p2a, p2b});
-                cmix.x.push_back(x);
-                cmix.y.push_back(d);
-            }
-            p.series.push_back(std::move(cmix));
-            out.plots.push_back(std::move(p));
-        }
-
-        out.analysis_summary = "Fitted 2-component " + label + " mixture (LL = " + fmt_num(ll) + ", BIC = " + fmt_num(bic) + ").";
         return out;
     }
 };
@@ -1935,11 +1251,6 @@ void register_dist_describe_procedures(ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<ToleranceProcedure>());
     registry.register_procedure(std::make_shared<ToleranceLimsProcedure>());
     registry.register_procedure(std::make_shared<DistFitProcedure>());
-    registry.register_procedure(std::make_shared<CensoredProcedure>());
-    registry.register_procedure(std::make_shared<CensoredOneVarProcedure>());
-    registry.register_procedure(std::make_shared<MixtureUnivProcedure>());
-    registry.register_procedure(std::make_shared<MixtureBivProcedure>());
-    registry.register_procedure(std::make_shared<MixtureNonNormProcedure>());
 }
 
 }  // namespace st::proc

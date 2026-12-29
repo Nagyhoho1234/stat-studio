@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -89,6 +90,37 @@ struct ReferenceLine {
     std::string style{"dash"};
 };
 
+// An outline in data coordinates, drawn below the series: a map region, a hexagonal cell. Without rings only the
+// label is drawn. A plot with shapes is drawn as outlines, points and lines, whatever its kind.
+struct PlotShape {
+    std::string name;                        // for the tooltip
+    std::string label;                       // text at (label_x, label_y); moved aside or left out where it does not fit
+    double label_x{0.0}, label_y{0.0};
+    std::string fill;                        // empty: not filled
+    std::string line_color{"#94A3B8"};       // empty: no outline
+    double line_width{0.8};
+    std::vector<std::vector<double>> rings;  // x0, y0, x1, y1, ...; closed; a ring inside another one is a hole
+    std::vector<double> rays;                // separate segments: x0, y0, x1, y1, ...
+    std::string ray_color{"#1E3A8A"};
+    double label_dx{0.0}, label_dy{0.0};     // not both 0: the user has moved the label by this much from (label_x, label_y)
+};
+
+struct PlotLegendEntry {
+    std::string label;
+    std::string color;  // empty: a heading
+};
+
+// One picture of a sequence, e.g. one time slice of a map. Empty members keep what the plot itself holds, so the
+// frames share the outlines. `fills`, `names` and `labels` have one entry per shape.
+struct PlotFrame {
+    std::string label;     // "1965"
+    std::string subtitle;
+    std::vector<std::string> fills, names, labels;
+    std::vector<PlotSeries> series;
+    std::vector<PlotLegendEntry> legend;
+    std::vector<std::string> annotations;
+};
+
 struct PlotSpec {
     std::string key;
     std::string title;
@@ -112,6 +144,26 @@ struct PlotSpec {
     double jitter_y{0.0};
     bool show_legend{true};
     std::vector<std::string> annotations;
+    std::vector<PlotShape> shapes;
+    std::vector<PlotLegendEntry> legend;  // colour key of the shapes
+    double aspect{0.0};      // pixels per y unit / pixels per x unit; 0: both axes fill the plot area
+    bool show_axes{true};    // plots with shapes only
+    // Sequence shown with a slider and playback buttons in the application. The plot itself is a copy of frames[frame],
+    // so that static exports need not know about frames.
+    std::vector<PlotFrame> frames;
+    std::size_t frame{0};
+    std::string frame_name;  // name of the slider: "Year"
+    bool frame_playback{true};  // false: slider only
+    // Heatmap
+    std::vector<std::vector<bool>> crossed_cells;  // [row][column]: an X instead of the number, e.g. not significant
+    int cell_decimals{-1};         // of the numbers in the cells; -1: default format
+    bool show_cell_values{true};
+    bool show_diagonal{true};      // false: cells with equal row and column are left blank
+    bool has_z_bounds{false};      // colour scale from z_min to z_max instead of the range of the matrix
+    double z_min{0.0}, z_max{0.0};
+    // Surface3D: the part outside these limits is drawn in another colour. The columns run evenly from x_min to x_max
+    // when has_x_bounds is set, otherwise col_labels must be numbers; likewise the rows with y_min, y_max, row_labels.
+    std::optional<double> region_x_lower, region_x_upper, region_y_lower, region_y_upper;
 
     [[nodiscard]] nlohmann::json to_json() const;
     static PlotSpec from_json(const nlohmann::json& j);

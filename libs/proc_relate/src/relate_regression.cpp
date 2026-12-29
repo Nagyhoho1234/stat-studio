@@ -304,7 +304,7 @@ public:
             }
             // R² values are comparable only between fits to the same observations, so models that
             // cannot use every row come last and are not ranked.
-            const auto complete = [&](const CompRow& r) { return r.n_valid == static_cast<int64_t>(n); };
+            const auto complete = [&](const CompRow& row) { return row.n_valid == static_cast<int64_t>(n); };
             std::stable_sort(rows.begin(), rows.end(), [&](const CompRow& a, const CompRow& b) {
                 if (complete(a) != complete(b)) return complete(a);
                 return (std::isnan(a.r2) ? -1.0 : a.r2) > (std::isnan(b.r2) ? -1.0 : b.r2);

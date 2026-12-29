@@ -164,7 +164,7 @@ public:
             {"LotSize", "Lot Size (N)", OptionKind::Int, 1000, 2.0, 1e9, true, {}, "Total units in lot."},
             {"InspectionLevel", "Inspection Level", OptionKind::Enum, "II", 0.0, 0.0, false,
              {"S-1", "S-2", "S-3", "S-4", "I", "II", "III"}, "Level II unless specified otherwise."},
-            {"AQL", "AQL (% nonconforming or nonconformities per 100 units)", OptionKind::Double, 1.0, 0.01, 1000.0, true, {},
+            {"AQL", "AQL (% or per 100 units)", OptionKind::Double, 1.0, 0.01, 1000.0, true, {},
              "One of the values of the standard: 0.01, 0.015, 0.025, 0.04, 0.065, 0.1, 0.15, 0.25, 0.4, 0.65, 1, 1.5, 2.5, 4, "
              "6.5, 10 and, for nonconformities, 15 to 1000."},
             inspection_option(),
@@ -360,10 +360,15 @@ public:
             {"Variability", "Variability", OptionKind::Enum, "Unknown", 0.0, 0.0, false, {"Unknown", "Known"},
              "Whether the process standard deviation is known."},
             {"CodeLetters", "Code Letters", OptionKind::Enum, "Original", 0.0, 0.0, false, {"Original", "Revised"},
-             "Original: MIL-STD-414 of 1957. The tables of later revisions are not available, apart from one plan."},
+             "Original: MIL-STD-414 of 1957. Revised: ANSI/ASQC Z1.9 of 1980 and later, whose tables are not included; see Revised Plans."},
+            {"RevisedPlans", "Revised Plans", OptionKind::Enum, "Tabled", 0.0, 0.0, false, {"Tabled", "Derived"},
+             "For the revised code letters. Tabled: only the published plan that is known. Derived: normal inspection, with k and M "
+             "taken from the MIL-STD-414 (1957) plan of the same sample size; not the published values."},
             {"LotSize", "Lot Size (N)", OptionKind::Int, 1000, 3.0, 1e9, true, {}, "Total units in lot."},
-            {"InspectionLevel", "Inspection Level", OptionKind::Enum, "IV", 0.0, 0.0, false, {"I", "II", "III", "IV", "V"},
-             "Level IV unless specified otherwise."},
+            {"InspectionLevel", "Inspection Level", OptionKind::Enum, "Automatic", 0.0, 0.0, false,
+             {"Automatic", "I", "II", "III", "IV", "V", "S3", "S4"},
+             "Original code letters: I to V, IV unless specified otherwise. Revised: S3, S4, I, II and III, II unless specified otherwise. "
+             "Automatic: the usual one, IV or II."},
             {"AQL", "AQL (% nonconforming)", OptionKind::Double, 1.0, 0.01, 16.4, true, {},
              "In percent. Converted to the nearest AQL column by Table A-1 of the standard."},
             inspection_option()
@@ -386,26 +391,42 @@ public:
         const bool known = opt.choice("Variability", "Unknown", {"Unknown", "Known"}) == "Known";
         const bool revised = opt.choice("CodeLetters", "Original", {"Original", "Revised"}) == "Revised";
         const double lot = opt.integer("LotSize", 1000, 3, 1000000000);
-        const std::string level = opt.choice("InspectionLevel", "IV", {"I", "II", "III", "IV", "V"});
+        std::string level = opt.choice("InspectionLevel", "Automatic", {"Automatic", "I", "II", "III", "IV", "V", "S3", "S4"});
+        if (level == "Automatic") level = revised ? "II" : "IV";
+        const bool derive = opt.choice("RevisedPlans", "Tabled", {"Tabled", "Derived"}) == "Derived";
         const double aql = opt.number("AQL", 1.0, 0.01, 16.4);
         std::string inspection_name;
         const auto inspection = read_inspection(opt, inspection_name);
         if (opt.failed()) return opt.error();
 
         milstd::VariablesPlan plan;
-        if (revised) {
-            // The one plan of the revised standard that the product specification documents.
-            if (known || lot < 26 || lot > 50 || level != "II" || aql != 1.0 || inspection != milstd::Inspection::Normal) {
+        bool derived = false;
+        if (!revised) {
+            if (level == "S3" || level == "S4") {
                 return st::core::make_error(ErrorCode::InvalidArgument,
-                    "Not available: the tables of the revised standard are not included. Only the plan for lots of 26 to 50, "
-                    "level II, AQL 1%, normal inspection and unknown variability is known. Use the original code letters.");
+                    "Inspection level " + level + " belongs to the revised code letters. MIL-STD-414 (1957) has levels I to V.");
             }
-            plan = {"D", "D", 1.0, 5, 0.0, 3.33};
-            plan.k = solve_decreasing([&](double q) { return percent_beyond(q, 5, false); }, 0.0, 10.0, plan.m);
-        } else {
             auto res = milstd::plan_414(lot, level, aql, inspection, known);
             if (!res) return res.error();
             plan = *res;
+        } else if (!known && lot >= 26 && lot <= 50 && level == "II" && aql == 1.0 && inspection == milstd::Inspection::Normal) {
+            // The one plan of the revised standard that the product specification documents.
+            plan = {"D", "D", 1.0, 5, 0.0, 3.33};
+            plan.k = solve_decreasing([&](double q) { return percent_beyond(q, 5, false); }, 0.0, 10.0, plan.m);
+        } else if (inspection != milstd::Inspection::Normal) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "Not available: the tables of the revised standard (ANSI/ASQC Z1.9) are not included, and its tightened and reduced "
+                "plans cannot be derived. Use normal inspection or the original code letters.");
+        } else if (!derive) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "Not available: the tables of the revised standard (ANSI/ASQC Z1.9) are not included. Only the plan for lots of 26 "
+                "to 50, level II, AQL 1%, normal inspection and unknown variability is known. Use the original code letters, or set "
+                "Revised Plans to Derived for plans derived from MIL-STD-414 (1957).");
+        } else {
+            auto res = milstd::plan_414_revised(lot, level, aql, known);
+            if (!res) return res.error();
+            plan = *res;
+            derived = true;
         }
         if (plan.n >= lot) return inspect_all(plan.letter, plan.n, lot);
         auto sample = read_sample(db, req, opt, known, plan.n);
@@ -439,19 +460,26 @@ public:
         out.analysis_summary = "MIL-STD-414 plan, code " + plan.letter + " (variability " + (known ? "known" : "unknown") + ", " +
                                inspection_name + "): n=" + std::to_string(plan.n) + ", maximum allowable percent nonconforming M=" +
                                fmt_num(plan.m) + "%.";
+        if (derived) {
+            const std::string note = "Derived plan, not the published ANSI/ASQC Z1.9 table: code letter and sample size follow the revised "
+                                     "scheme; k and M come from the MIL-STD-414 (1957) plan with the same sample size and AQL. The published "
+                                     "M may differ in the last digits. Check it before a contractual decision.";
+            out.warnings.push_back(note);
+            out.analysis_summary += " " + note;
+        }
         std::vector<std::pair<std::string, CellValue>> kv = {
             {"Variability", std::string(known ? "Known" : "Unknown")},
-            {"Code Letters", std::string(revised ? "Revised" : "Original (1957)")},
+            {"Code Letters", std::string(derived ? "Revised (k and M derived, not tabled)" : revised ? "Revised" : "Original (1957)")},
             {"Lot Size (N)", static_cast<int64_t>(lot)},
             {"Inspection Level", level},
             {"AQL (%)", aql},
             {"AQL of the Plan (%)", plan.aql},
             {"Type of Inspection", inspection_name},
-            {"Code Letter (Table A-2)", plan.letter_table},
+            {revised ? "Code Letter" : "Code Letter (Table A-2)", plan.letter_table},
             {"Code Letter of the Plan Used", plan.letter},
             {"Sample Size (n)", static_cast<int64_t>(plan.n)},
             {"Maximum Allowable % Nonconforming (M)", plan.m},
-            {revised ? "Acceptability Constant (k, derived from M)" : "Acceptability Constant (k)", plan.k},
+            {revised && !derived ? "Acceptability Constant (k, derived from M)" : "Acceptability Constant (k)", plan.k},
             {"Pa at AQL", out.scalars["pa_at_aql"]},
             {"% Nonconforming at Pa = 0.10", 100.0 * ltpd}
         };
@@ -526,13 +554,17 @@ public:
         return {
             {"LotSize", "Lot Size (N)", OptionKind::Int, 1000, 2.0, 1e9, true, {}, "Lot size."},
             {"VL", "Verification Level (1..7)", OptionKind::Int, 4, 1.0, 7.0, true, {}, "MIL-STD-1916 Verification Level I..VII."},
-            inspection_option()
+            inspection_option(),
+            {"TargetClearance", "Target Clearance Number", OptionKind::Int, nullptr, 1.0, 1e6, true, {},
+             "Optional: a smaller clearance number for the continuous sampling plan. The sampling fraction it needs is calculated "
+             "by Appendix 30.5 of the standard."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {{"summary", "MIL-STD-1916 Plan", OutputKind::Table, true, {}},
                 {"continuous", "Continuous Sampling Plan", OutputKind::Table, true, {}},
+                {"alternative", "Alternative Continuous Sampling Plan", OutputKind::Table, true, {}},
                 {"oc_plot", "OC Curve (c=0)", OutputKind::Plot, true, {}}};
     }
 
@@ -543,11 +575,31 @@ public:
         const int vl = opt.integer("VL", 4, 1, 7);
         std::string inspection_name;
         const auto inspection = read_inspection(opt, inspection_name);
+        std::optional<int> target;
+        if (opt.optional("TargetClearance")) target = opt.integer("TargetClearance", 1, 1, 1000000);
         if (opt.failed()) return opt.error();
         const auto plan = milstd::plan_1916(lot, vl, inspection);
         const std::string letter(1, plan.letter);
         const int n = plan.n_attributes;
         if (n >= lot) return inspect_all(letter, n, lot);
+        std::optional<AlternativeFraction> alternative;
+        if (target) {
+            if (inspection == milstd::Inspection::Reduced) {
+                return st::core::make_error(ErrorCode::InvalidArgument,
+                    "MIL-STD-1916 has no reduced plan for the screening phase, so an alternative clearance number needs normal or "
+                    "tightened inspection.");
+            }
+            if (*target >= plan.clearance) {
+                return st::core::make_error(ErrorCode::InvalidArgument,
+                    "The target clearance number must be less than the " + std::to_string(plan.clearance) + " of the standard plan.");
+            }
+            alternative = alternative_fraction(n, *target);
+            if (!alternative) {
+                return st::core::make_error(ErrorCode::InvalidArgument,
+                    "A clearance number of " + std::to_string(*target) + " is too small for this plan: no sampling fraction below 1 "
+                    "gives the protection that MIL-STD-1916 requires.");
+            }
+        }
 
         const double dn = n;
         const auto quality_at = [&](double pa) { return -std::expm1(std::log(pa) / dn); };  // (1 - p)^n = pa
@@ -580,20 +632,59 @@ public:
             {"Lot % Nonconforming at Pa = 0.10", p10 * 100.0},
             {"Lot % Nonconforming at Pa = 0.05", quality_at(0.05) * 100.0}
         }, out.analysis_summary));
-        if (plan.clearance > 0) {
-            out.scalars["clearance_number"] = plan.clearance;
-            TableOutput c = make_kv_table("continuous", "Continuous Sampling Plan", {
-                {"Screening Phase Clearance Number", static_cast<int64_t>(plan.clearance)},
-                {"Sampling Phase Sampling Fraction", plan.sampling_fraction}
+        out.scalars["clearance_number"] = plan.clearance;
+        TableOutput c = make_kv_table("continuous", "Continuous Sampling Plan", {
+            {"Screening Phase Clearance Number", static_cast<int64_t>(plan.clearance)},
+            {"Sampling Phase Sampling Fraction", plan.sampling_fraction}
+        });
+        c.footnotes = {"Inspect every unit until the clearance number of consecutive units is acceptable, then inspect the "
+                       "stated fraction; return to screening when a unit is found unacceptable."};
+        if (inspection == milstd::Inspection::Reduced) {
+            c.footnotes.push_back("Reduced inspection applies to the sampling phase only; the clearance number is that of normal inspection.");
+        }
+        out.tables.push_back(std::move(c));
+        if (target) {
+            out.scalars["alt_clearance_number"] = *target;
+            out.scalars["alt_min_sampling_fraction"] = alternative->minimum;
+            out.scalars["alt_sampling_fraction"] = alternative->value;
+            TableOutput a = make_kv_table("alternative", "Alternative Continuous Sampling Plan", {
+                {"Screening Phase Clearance Number", static_cast<int64_t>(*target)},
+                {"Sampling Phase Sampling Fraction", alternative->text},
+                {"Minimum Sampling Fraction (f0)", alternative->minimum},
+                {"1/f0", 1.0 / alternative->minimum}
             });
-            c.footnotes = {"Inspect every unit until the clearance number of consecutive units is acceptable, then inspect the "
-                           "stated fraction; return to screening when a unit is found unacceptable."};
-            out.tables.push_back(std::move(c));
-        } else {
-            out.warnings.push_back("MIL-STD-1916 has no continuous sampling plan for reduced inspection at this level.");
+            a.footnotes = {"Calculated by MIL-STD-1916, Appendix 30.5. Any sampling fraction greater than f0 is valid; the change of plan "
+                           "is not allowed during a screening sequence."};
+            out.tables.push_back(std::move(a));
         }
         out.plots.push_back(make_oc_plot("MIL-STD-1916 Attribute OC Curve (c=0)", "Percent Nonconforming", xs, pas, 0.0, 100.0 * p10));
         return out;
+    }
+
+private:
+    struct AlternativeFraction {
+        double minimum{0.0};
+        double value{0.0};
+        std::string text;
+    };
+
+    // Smallest fraction 1/d or 2/d above the minimum f0, or (d-1)/d where f0 is 2/3 or more.
+    static std::optional<AlternativeFraction> alternative_fraction(int n, int clearance) {
+        AlternativeFraction a;
+        a.minimum = milstd::min_sampling_fraction_1916(n, clearance);
+        if (!(a.minimum < 1.0)) return std::nullopt;
+        double top = 2.0;
+        double bottom = std::ceil(2.0 / a.minimum) - 1.0;
+        if (bottom < 3.0) {
+            top = std::floor(a.minimum / (1.0 - a.minimum)) + 1.0;
+            bottom = top + 1.0;
+        } else if (std::fmod(bottom, 2.0) == 0.0) {
+            top = 1.0;
+            bottom /= 2.0;
+        }
+        a.value = top / bottom;
+        a.text = std::to_string(static_cast<int64_t>(top)) + "/" + std::to_string(static_cast<int64_t>(bottom));
+        return a;
     }
 };
 
@@ -1328,7 +1419,7 @@ public:
                 ++yields;
             }
             total_ct += ct.value_or(0.0);
-            times += ct ? 1 : 0;
+            times += ct ? 1U : 0U;
             xs.push_back(static_cast<double>(xs.size() + 1));
             ys.push_back(ct.value_or(std::numeric_limits<double>::quiet_NaN()));
             lbls.push_back(step_name);

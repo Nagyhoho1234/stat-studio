@@ -114,9 +114,9 @@ std::string random_hex() {
     return s;
 }
 
-TempFolder::TempFolder() {
+TempFolder::TempFolder(fs::path base) {
     std::error_code ec;
-    const fs::path base = fs::temp_directory_path(ec);
+    if (base.empty()) base = fs::temp_directory_path(ec);
     if (ec) return;
     for (int attempt = 0; attempt < 10; ++attempt) {
         const fs::path p = base / ("statstudio-" + random_hex());

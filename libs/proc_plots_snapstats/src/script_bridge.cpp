@@ -1,8 +1,11 @@
 // PYTHON_EXCHANGE / R_EXCHANGE write a CSV file; PYTHON_EXEC / R_EXEC run a script on the selected data.
 //
 // Script contract (EXEC):
-//  - `data` holds the selected rows and columns: a pandas DataFrame (a dict of lists when pandas is not
-//    installed), or an R data.frame.
+//  - `data` (or the name in the option `dataframe`) holds the selected rows and columns (or all rows, the others
+//    missing, see remove_unselected_rows): a pandas DataFrame (a dict of lists when pandas is not installed), or an
+//    R data.frame.
+//  - The option `timeout` can shorten the time limit of ProcedureRequest::external_code, never extend it: options are
+//    stored in project files, which may come from somebody else.
 //  - The working folder is a private temporary folder that is deleted afterwards.
 //  - A file `results.csv` written there becomes a table and saveable columns.
 //  - PNG and SVG files written there are returned as images. Python figures still open at the end and R plots
@@ -16,6 +19,8 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -35,6 +40,28 @@ namespace fs = std::filesystem;
 std::string utf8(const fs::path& p) {
     const auto u = p.generic_u8string();
     return {u.begin(), u.end()};
+}
+
+// Name of the variable that holds the data. It is written into code, so only plain ASCII identifiers are accepted.
+// `lang`: empty when the name is only shown in a template.
+std::optional<st::core::Error> check_frame_name(const std::string& name, const std::string& lang) {
+    using st::core::ErrorCode;
+    const auto letter = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
+    const bool ok = !name.empty() && letter(name[0]) &&
+                    std::all_of(name.begin(), name.end(), [&](char ch) { return letter(ch) || (ch >= '0' && ch <= '9') || ch == '_'; });
+    if (!ok) return st::core::make_error(ErrorCode::InvalidArgument, "The data frame name must start with a letter and hold only letters, digits and underscores.");
+    if (name.size() > 100) return st::core::make_error(ErrorCode::InvalidArgument, "The data frame name must not be longer than 100 characters.");
+    // keyword.kwlist of Python 3.12; ?Reserved of R 4.4
+    static const std::vector<std::string> kPython = {"False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
+                                                     "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+                                                     "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield"};
+    static const std::vector<std::string> kR = {"if", "else", "repeat", "while", "function", "for", "in", "next", "break", "TRUE", "FALSE", "NULL",
+                                                "Inf", "NaN", "NA", "NA_integer_", "NA_real_", "NA_complex_", "NA_character_"};
+    const auto& reserved = lang == "Python" ? kPython : kR;
+    if (std::find(reserved.begin(), reserved.end(), name) != reserved.end()) {
+        return st::core::make_error(ErrorCode::InvalidArgument, "'" + name + "' is a reserved word of " + lang + " and cannot name the data frame.");
+    }
+    return std::nullopt;
 }
 
 // String literal valid in both Python and R.
@@ -190,12 +217,7 @@ private:
         if (cols.empty()) return st::core::make_error(ErrorCode::InsufficientData, "The datasheet has no columns to export.");
 
         const std::string frame = req.option_str("dataframe", "df");
-        const bool name_ok = !frame.empty() && std::isalpha(static_cast<unsigned char>(frame[0])) &&
-                             std::all_of(frame.begin(), frame.end(), [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; });
-        if (!name_ok) {
-            return st::core::make_error(ErrorCode::InvalidArgument,
-                                        "The data frame name must start with a letter and hold only letters, digits and underscores.");
-        }
+        if (auto e = check_frame_name(frame, lang_)) return *e;
 
         std::vector<std::size_t> rows = selected_rows(cols, req);
         const auto max_rows = bounded_int(req, "max_rows", 0, 0, 100000000);
@@ -318,9 +340,19 @@ public:
     std::vector<OptionSpec> options() const override {
         return {
             {"script", lang_ + " Script", OptionKind::String, "", 0, 0, false, {},
-             "The selected data are in 'data'. Write results.csv in the working folder to return columns; plots are shown."},
+             "The selected data are in 'data' (see Data Frame Name). Write results.csv in the working folder to return columns; plots are shown."},
             {"categorical", "Text Columns as Categories", OptionKind::Bool, true, 0, 0, false, {},
-             "Pass text columns as categories/factors"}
+             "Pass text columns as categories/factors"},
+            {"remove_unselected_rows", "Remove Unselected Rows", OptionKind::Bool, true, 0, 0, false, {},
+             "Off: rows that are not selected are passed as missing values, so that 'data' has all rows of the datasheet"},
+            {"dataframe", "Data Frame Name", OptionKind::String, "data", 0, 0, false, {},
+             "Variable that holds the data in the script: a letter, then letters, digits and underscores"},
+            {"timeout", "Timeout (seconds)", OptionKind::Double, nullptr, 1.0, 86400.0, true, {},
+             "Stops the script earlier than the time limit set in the application; it cannot extend that limit"},
+            {"graph_width", "Graph Width (inches)", OptionKind::Double, nullptr, 0.5, 50.0, true, {},
+             lang_ == "Python" ? "Default width of matplotlib figures; empty: matplotlib's own default" : "Width of plots on the default device; empty: 8"},
+            {"graph_height", "Graph Height (inches)", OptionKind::Double, nullptr, 0.5, 50.0, true, {},
+             lang_ == "Python" ? "Default height of matplotlib figures; empty: matplotlib's own default" : "Height of plots on the default device; empty: 6"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
@@ -340,11 +372,29 @@ public:
             return st::core::make_error(ErrorCode::InvalidArgument, "The script is empty.");
         }
         const auto& policy = req.external_code;
+        const std::string frame = req.option_str("dataframe", "data");
+        if (auto e = check_frame_name(frame, lang_)) return *e;
+        const double wanted = req.option_double("timeout", kNaN);  // NaN: not given
+        if (!std::isnan(wanted) && !(wanted >= 1.0 && wanted <= 86400.0)) {
+            return st::core::make_error(ErrorCode::InvalidArgument, "The timeout must be between 1 and 86400 seconds.");
+        }
         if (!policy.allowed) return not_executed(script);
 
         const auto cols = selected_columns(db.active_sheet(), db, req);
         if (!cols) return cols.error();
-        const auto rows = selected_rows(*cols, req);
+        const auto selected = selected_rows(*cols, req);
+        const bool keep_rows = !req.option_bool("remove_unselected_rows", true) && !req.excluded_rows.empty();
+        std::vector<st::model::Column> blanked;
+        auto passed = *cols;
+        if (keep_rows) {
+            blanked.reserve(cols->size());
+            for (auto& c : passed) c = &blanked.emplace_back(without_unselected(*c, req));
+        }
+        const auto rows = keep_rows ? all_rows(*cols) : selected;
+        const GraphSize size{req.option_double("graph_width", kNaN), req.option_double("graph_height", kNaN)};
+        for (const double v : {size.width, size.height}) {
+            if (!std::isnan(v) && !(v >= 0.5 && v <= 50.0)) return st::core::make_error(ErrorCode::InvalidArgument, "Graph width and height must be between 0.5 and 50 inches.");
+        }
 
         const bool python = lang_ == "Python";
         const auto exe = python ? find_python(policy.python_path) : find_rscript(policy.r_path);
@@ -358,16 +408,25 @@ public:
         const std::string driver = python ? "_statstudio_run.py" : "_statstudio_run.R";
         const bool categorical = req.option_bool("categorical", true);
         if (ec || !write_file(dir / (python ? "script.py" : "script.R"), script) ||
-            !write_file(dir / driver, python ? python_driver(*cols, categorical) : r_driver(*cols, categorical)) ||
-            (!cols->empty() && !write_file(dir / "data.csv", columns_to_csv(*cols, rows)))) {
+            !write_file(dir / driver, python ? python_driver(*cols, categorical, size, frame) : r_driver(*cols, categorical, size, frame)) ||
+            (!cols->empty() && !write_file(dir / "data.csv", columns_to_csv(passed, rows)))) {
             return st::core::make_error(ErrorCode::IoError, "Cannot write the script files to " + utf8(dir));
         }
 
         ProcessSpec spec;
         spec.executable = *exe;
         spec.working_dir = dir;
-        spec.timeout_seconds = std::clamp(policy.timeout_seconds, 1, 86400);
-        const std::string tmp = utf8_native(dir / "tmp");
+        const int allowed = std::clamp(policy.timeout_seconds, 1, 86400);
+        spec.timeout_seconds = std::isnan(wanted) ? allowed : static_cast<int>(std::min<double>(allowed, std::ceil(wanted)));
+        std::string tmp = utf8_native(dir / "tmp");
+#ifndef _WIN32
+        std::optional<TempFolder> plain;  // R does not start with a space in the path of its temporary folder
+        if (!python && tmp.find(' ') != std::string::npos) {
+            plain.emplace("/tmp");
+            if (!plain->ok()) return st::core::make_error(ErrorCode::IoError, "Cannot create a temporary folder for the script.");
+            tmp = utf8_native(plain->path());
+        }
+#endif
         spec.environment = {{"TEMP", tmp}, {"TMP", tmp}, {"TMPDIR", tmp}};
         if (python) {
             spec.arguments = {driver};
@@ -376,6 +435,23 @@ public:
                                                              {"MPLBACKEND", "Agg"}});
         } else {
             spec.arguments = {"--vanilla", "--encoding=UTF-8", driver};
+#ifndef _WIN32
+            // R reads the data and the script as UTF-8 only in such a locale. Programs started from the macOS Finder have none.
+            const auto value = [](const char* name) { const char* s = std::getenv(name); return std::string(s ? s : ""); };
+            std::string locale = value("LC_ALL");
+            if (locale.empty()) locale = value("LC_CTYPE");
+            if (locale.empty()) locale = value("LANG");
+            std::erase(locale, '-');
+            std::transform(locale.begin(), locale.end(), locale.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (locale.find("utf8") == std::string::npos) {
+                spec.environment.emplace_back("LC_ALL", "");
+#ifdef __APPLE__
+                spec.environment.emplace_back("LC_CTYPE", "UTF-8");
+#else
+                spec.environment.emplace_back("LC_CTYPE", "C.UTF-8");
+#endif
+            }
+#endif
         }
         const auto done = run_process(spec, job);
         if (!done) return done.error();
@@ -408,13 +484,17 @@ public:
             {"Interpreter", utf8(*exe)}, {"Status", std::string("Finished")}, {"Exit code", std::int64_t{0}},
             {"Rows passed", static_cast<std::int64_t>(rows.size())}, {"Columns passed", static_cast<std::int64_t>(cols->size())}
         };
+        std::string limit = std::to_string(spec.timeout_seconds);
+        if (wanted > allowed) limit += " (set in the application; the timeout of " + fmt_num(wanted, 10) + " cannot extend it)";
+        status.rows.push_back({"Time limit (seconds)", limit});
+        if (keep_rows) status.rows.push_back({"Rows selected", static_cast<std::int64_t>(selected.size())});
         status.summary_text = script;
         add_images(out, dir);
         for (const auto& image : out.images) status.rows.push_back({"Plot", image.title});
         out.tables.push_back(std::move(status));
         add_text(out, "output", "Printed Output", done->out_text, done->out_truncated);
         add_text(out, "messages", lang_ + " Messages", done->err_text, done->err_truncated);
-        if (auto e = add_results(out, dir / "results.csv", rows, req.excluded_rows.empty())) return *e;
+        if (auto e = add_results(out, dir / "results.csv", rows, keep_rows || req.excluded_rows.empty())) return *e;
         out.alert_status = out.warnings.empty() ? "ok" : "warning";
         out.analysis_summary = "The " + lang_ + " script finished." +
                                (out.saveable_columns.empty() ? " It returned no results.csv."
@@ -423,6 +503,24 @@ public:
     }
 
 private:
+    struct GraphSize {
+        double width, height;  // inches; NaN = default
+    };
+
+    static std::vector<std::size_t> all_rows(const std::vector<const st::model::Column*>& cols) {
+        return selected_rows(cols, ProcedureRequest{});
+    }
+    static st::model::Column without_unselected(const st::model::Column& c, const ProcedureRequest& req) {
+        if (c.type == st::model::ColumnType::Numeric) {
+            auto v = c.numeric;
+            for (std::size_t r = 0; r < v.size(); ++r) if (c.is_missing(r) || req.is_row_excluded(r)) v[r] = kNaN;
+            return st::model::Column::make_numeric(c.name, std::move(v));
+        }
+        std::vector<std::string> v(c.size());
+        for (std::size_t r = 0; r < v.size(); ++r) if (!c.is_missing(r) && !req.is_row_excluded(r)) v[r] = c.as_string(r);
+        return st::model::Column::make_text(c.name, std::move(v));
+    }
+
     static constexpr std::uintmax_t kMaxResultBytes = 256u * 1024u * 1024u;
     static constexpr std::size_t kMaxShownRows = 1000;
     static constexpr std::uintmax_t kMaxImageBytes = 20u * 1024u * 1024u;
@@ -487,8 +585,9 @@ private:
         return out;
     }
 
-    // Loads `data`, then runs script.py so that error messages show the user's own line numbers.
-    static std::string python_driver(const std::vector<const st::model::Column*>& cols, bool categorical) {
+    // Loads the data, then runs script.py so that error messages show the user's own line numbers.
+    static std::string python_driver(const std::vector<const st::model::Column*>& cols, bool categorical, const GraphSize& size,
+                                     const std::string& frame) {
         // Columns are named here, not from the file: readers may change line breaks inside a header.
         std::string names, text_cols;
         for (const auto* c : cols) {
@@ -546,8 +645,17 @@ private:
              "        code = f.read()\n"
              "    data = ";
         s += cols.empty() ? "{}\n" : "_load()\n";
+        if (!std::isnan(size.width) || !std::isnan(size.height)) {
+            const auto inches = [](double v, const char* own) { return std::isnan(v) ? std::string(own) : fmt_num(v, 10); };
+            s += "    try:\n"
+                 "        import matplotlib\n"
+                 "        w, h = matplotlib.rcParams['figure.figsize']\n"
+                 "        matplotlib.rcParams['figure.figsize'] = [" + inches(size.width, "w") + ", " + inches(size.height, "h") + "]\n"
+                 "    except ImportError:\n"
+                 "        pass\n";
+        }
         s += "    try:\n"
-             "        exec(compile(code, 'script.py', 'exec'), {'__name__': '__main__', '__file__': 'script.py', 'data': data})\n"
+             "        exec(compile(code, 'script.py', 'exec'), {'__name__': '__main__', '__file__': 'script.py', '" + frame + "': data})\n"
              "    except SystemExit as e:\n"
              "        if e.code not in (None, 0):\n"
              "            raise\n"
@@ -556,8 +664,11 @@ private:
         return s;
     }
 
-    static std::string r_driver(const std::vector<const st::model::Column*>& cols, bool categorical) {
-        std::string s = "data <- data.frame()\n";
+    static std::string r_driver(const std::vector<const st::model::Column*>& cols, bool categorical, const GraphSize& size,
+                                const std::string& frame) {
+        const std::string device = "width = " + std::to_string(std::lround(120.0 * (std::isnan(size.width) ? 8.0 : size.width))) +
+                                   ", height = " + std::to_string(std::lround(120.0 * (std::isnan(size.height) ? 6.0 : size.height))) + ", res = 120)\n";
+        std::string s = frame + " <- data.frame()\n";
         if (!cols.empty()) {
             std::string names, types;
             for (const auto* c : cols) {
@@ -565,8 +676,8 @@ private:
                 names += (names.empty() ? "" : ", ") + quoted(c->name);
                 types += std::string(types.empty() ? "" : ", ") + (numeric ? "\"numeric\"" : (categorical ? "\"factor\"" : "\"character\""));
             }
-            s = "data <- read.csv(\"data.csv\", check.names = FALSE, na.strings = \"\", fileEncoding = \"UTF-8\", colClasses = c(" + types +
-                "))\nnames(data) <- c(" + names + ")\n";
+            s = frame + " <- read.csv(\"data.csv\", check.names = FALSE, na.strings = \"\", fileEncoding = \"UTF-8\", colClasses = c(" + types +
+                "))\nnames(" + frame + ") <- c(" + names + ")\n";
         }
         // The default device writes PNG pages, opened only when something is drawn. Some functions open a page
         // without drawing on it; such pages are recognised by comparing them with an empty one.
@@ -577,7 +688,7 @@ private:
                "  options(device = function(...) {\n"
                "    opened <<- opened + 1L\n"
                "    name <- if (opened == 1L) \"Rplot%03d.png\" else sprintf(\"Rplot%d_%%03d.png\", opened)\n"
-               "    grDevices::png(file.path(folder, name), width = 960, height = 720, res = 120)\n"
+               "    grDevices::png(file.path(folder, name), " + device +
                "  })\n"
                "})\n"
                ".statstudio_finish <- local({\n"
@@ -587,7 +698,7 @@ private:
                "    pages <- list.files(folder, \"^Rplot[0-9_]+[.]png$\", full.names = TRUE)\n"
                "    if (length(pages) == 0L) return(invisible())\n"
                "    empty <- file.path(folder, \"tmp\", \"empty.png\")\n"
-               "    grDevices::png(gsub(\"%\", \"%%\", empty, fixed = TRUE), width = 960, height = 720, res = 120)\n"
+               "    grDevices::png(gsub(\"%\", \"%%\", empty, fixed = TRUE), " + device +
                "    graphics::plot.new()\n"
                "    grDevices::dev.off()\n"
                "    bytes <- function(f) readBin(f, \"raw\", file.size(f))\n"

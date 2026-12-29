@@ -582,8 +582,10 @@ def smoke_one(statcli: str, meta: Dict[str, Any], csv_path: Path) -> SmokeResult
         inputs = {"Measurement": "Obs", "Part": "Part", "Operator": "Operator"}
     elif pid == "WEIBULL":
         inputs = {"Time": "Time", "Censoring": "Cens"}
-    elif pid == "COXPH":
+    elif pid in ("COXPH", "LIFEREG"):
         inputs = {"Time": "Time", "Censoring": "Cens", "Predictors": "X1,X2"}
+    elif pid == "X13ARIMASEATS":
+        inputs = {"Data": "Close"}  # the Time column is an exact line, which has nothing to estimate
     elif pid == "CANONICAL":
         inputs = {"Set1": "X1,X2", "Set2": "X3,Y"}
     elif pid == "GLM":

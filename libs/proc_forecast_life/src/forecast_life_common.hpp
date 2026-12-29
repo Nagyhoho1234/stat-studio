@@ -41,6 +41,9 @@ namespace st::proc::fl_detail {
 // Registration functions implemented in each module translation unit.
 void register_forecast_life_ts(st::engine::ProcedureRegistry& registry);
 void register_forecast_life_life(st::engine::ProcedureRegistry& registry);
+void register_forecast_life_lifereg(st::engine::ProcedureRegistry& registry);
+void register_forecast_life_kriging(st::engine::ProcedureRegistry& registry);
+void register_forecast_life_x13(st::engine::ProcedureRegistry& registry);
 void register_forecast_life_rel(st::engine::ProcedureRegistry& registry);
 void register_forecast_life_sim(st::engine::ProcedureRegistry& registry);
 
@@ -80,7 +83,7 @@ inline constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 }
 
 [[nodiscard]] inline st::engine::CellValue cell_str(std::string v) {
-    return std::move(v);
+    return v;
 }
 
 [[nodiscard]] inline double get_confidence_pct(const st::engine::ProcedureRequest& req,
