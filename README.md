@@ -91,7 +91,7 @@ python tools\oracle_verify.py --statcli C:\statistics\build\msvc-local\bin\statc
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir C:\statistics\build\msvc-local -StageDir C:\statistics\build\stage
 ```
 
-macOS and Linux packages are built on those systems, from a Release build without tests; the script tests the finished package:
+macOS and Linux packages are built on those systems from a Release build; the script tests the finished package. With `ST_MAX_GLIBC=2.28` it refuses a Linux package that needs a newer glibc:
 ```sh
 bash tools/package_unix.sh <build folder> <output folder>
 ```
@@ -105,7 +105,16 @@ The tools take their locations from the environment when set: `ST_VCVARS`, `VCPK
 
 ### Continuous integration
 Every push to `main` and every pull request is built with warnings as errors, tested, compared with SciPy and Statsmodels, and packaged on Windows,
-macOS and Linux. The packages of a run are attached to it as artifacts. Changes to Markdown files alone start no run.
+macOS and Linux. The packages of a run are attached to it as artifacts for 90 days. Changes to Markdown files alone start no run.
+
+- The vcpkg libraries for Windows are stored in the release `ci-libraries-1` and are never built in a run, so this release must not be deleted. After a
+  change of `vcpkg.json`, upload a new pack as `ci-libraries-2` and change the name and the checksum in `ci.yml`.
+- GitHub sometimes has no free Mac. The macOS job is then cancelled without any step: use "Re-run failed jobs".
+
+### Making a release
+1. Raise the version in `CMakeLists.txt` and `vcpkg.json`, push, and wait until the run has passed on all three systems.
+2. Download the three packages of that run and write their SHA-256 sums to `SHA256SUMS.txt`.
+3. Create the release `v<version>` on exactly the commit of the run, with these four files.
 
 Verified on the development machines (December 2026):
 - **CTest**: `699 / 699` runnable tests passing on Windows (`1` optional external `.gwproj` sample test `SKIP`, `700` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.

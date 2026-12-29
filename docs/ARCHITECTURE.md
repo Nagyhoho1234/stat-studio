@@ -65,6 +65,6 @@ st_app        (Wave 3D/4 — auto-registers all present proc_* libs via ST_HAS_P
 ## 4. Verification & Portable Packaging
 - **Unit & UI tests:** `700` CTest tests on Windows, `699` on macOS and Linux (`1` optional external `.gwproj` sample `SKIP`), including offscreen Qt 6 `st_ui_tests` and `st_gw_bridge_tests`.
 - **Numerical oracle:** `tools/oracle_verify.py` verifies all `261 / 261` procedures via CLI smoke/JSON/HTML export and `60 / 60` assertions against NumPy/SciPy/Statsmodels/scikit-learn (`docs/ORACLE_REPORT.md`).
-- **Continuous integration:** `.github/workflows/ci.yml` builds, tests and packages on Windows, macOS and Linux.
+- **Continuous integration:** `.github/workflows/ci.yml` builds, tests and packages on Windows, macOS and Linux. The packages of a release come from one such run, see the README.
 - **macOS and Linux packages:** `tools/package_unix.sh` builds the disk image or `.tar.gz` and tests the finished package.
 - **Portable install (Windows):** `cmake/st_install.cmake` + CPack `ZIP` bundle `StatStudio.exe`, `statcli.exe`, vcpkg DLLs, app-local MSVC runtime, Qt 6 runtime (`windeployqt`), `qoffscreen.dll`, and docs; `tools/package_smoke.ps1` (loads the MSVC environment itself) verifies standalone execution with a stripped `PATH`.

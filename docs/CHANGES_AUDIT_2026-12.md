@@ -1,5 +1,7 @@
 # Audit and fixes, December 2026
 
+All of this is part of version 0.1.0, the first public release.
+
 378 audit findings (some reported by several areas) were worked through.
 This page lists what can change existing results or scripts, and what is still missing.
 
