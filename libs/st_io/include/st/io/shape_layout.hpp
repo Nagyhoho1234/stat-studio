@@ -4,6 +4,7 @@
 //  shared by the HTML export and the plot canvas so that both look the same
 // =============================================================================
 
+#include "st/core/number.hpp"
 #include "st/engine/output.hpp"
 
 #include <algorithm>
@@ -129,7 +130,7 @@ private:
         } else {
             for (std::size_t i = 0; i < std::min(n, labels.size()); ++i) {
                 double v = 0.0;
-                const auto res = std::from_chars(labels[i].data(), labels[i].data() + labels[i].size(), v);
+                const auto res = st::core::from_chars(labels[i].data(), labels[i].data() + labels[i].size(), v);
                 if (res.ec != std::errc() || res.ptr != labels[i].data() + labels[i].size()) return false;
                 at.push_back(v);
             }

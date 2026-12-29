@@ -3,6 +3,7 @@
 #include "maps.hpp"
 #include "plots_helpers.hpp"
 
+#include "st/core/number.hpp"
 #include "st/engine/registry.hpp"
 
 #include <algorithm>
@@ -785,7 +786,7 @@ st::core::Result<Panel> read_panel(const st::model::DataBook& db, const Procedur
             bool numeric = true;
             for (const auto* c : cols) {
                 double v = 0.0;
-                const auto res = std::from_chars(c->name.data(), c->name.data() + c->name.size(), v);
+                const auto res = st::core::from_chars(c->name.data(), c->name.data() + c->name.size(), v);
                 numeric = numeric && res.ec == std::errc() && res.ptr == c->name.data() + c->name.size() && (p.at.empty() || v > p.at.back());
                 p.at.push_back(v);
                 p.slices.push_back(c->name);
@@ -881,7 +882,7 @@ st::core::Result<std::size_t> chosen_slice(const Panel& p, const ProcedureReques
     if (want.empty()) return std::size_t{0};
     for (std::size_t k = 0; k < p.slices.size(); ++k) if (!p.slices[k].empty() && p.slices[k] == want) return k;
     double v = 0.0;
-    const auto r = std::from_chars(want.data(), want.data() + want.size(), v);
+    const auto r = st::core::from_chars(want.data(), want.data() + want.size(), v);
     if (r.ec == std::errc() && r.ptr == want.data() + want.size()) {
         for (std::size_t k = 0; k < p.at.size(); ++k) if (!p.slices[k].empty() && p.at[k] == v) return k;
     }

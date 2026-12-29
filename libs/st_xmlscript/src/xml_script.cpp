@@ -1,3 +1,4 @@
+#include "st/core/number.hpp"
 #include "st/xmlscript/xml_script.hpp"
 
 #include <nlohmann/json.hpp>
@@ -118,7 +119,7 @@ constexpr int kMaxFontSize = 200;
     const char* begin = t.data();
     const char* end = begin + t.size();
     double val = 0.0;
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    const auto [ptr, ec] = st::core::from_chars(begin, end, val);
     if (ec == std::errc{} && ptr == end && std::isfinite(val)) {
         out = val;
         return true;

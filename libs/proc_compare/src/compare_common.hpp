@@ -4,6 +4,7 @@
 // =============================================================================
 
 #include "st/core/job.hpp"
+#include "st/core/number.hpp"
 #include "st/core/types.hpp"
 #include "st/engine/output.hpp"
 #include "st/engine/procedure.hpp"
@@ -320,7 +321,7 @@ inline std::vector<std::size_t> level_order(const std::vector<std::string>& labe
     for (std::size_t i = 0; i < labels.size(); ++i) {
         const char* b = labels[i].data();
         const char* e = b + labels[i].size();
-        const auto res = std::from_chars(b, e, keys[i]);
+        const auto res = st::core::from_chars(b, e, keys[i]);
         if (res.ec != std::errc{} || res.ptr != e || b == e) return order;
     }
     std::stable_sort(order.begin(), order.end(),

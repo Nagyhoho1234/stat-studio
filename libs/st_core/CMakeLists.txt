@@ -3,4 +3,7 @@ st_add_library(st_core
         include/st/core/types.hpp
         include/st/core/job.hpp
         include/st/core/command.hpp
+        include/st/core/number.hpp
+    DEPS
+        FastFloat::fast_float
 )

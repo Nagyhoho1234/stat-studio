@@ -2,6 +2,7 @@
 #include "plots_helpers.hpp"
 #include "process_runner.hpp"
 
+#include "st/core/number.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -186,7 +187,7 @@ st::core::Result<BoundaryMap> parse_bna(const std::string& text) {
     auto number = [&](double& v) {
         skip();
         if (p < text.size() && text[p] == '+') ++p;
-        const auto r = std::from_chars(text.data() + p, text.data() + text.size(), v);
+        const auto r = st::core::from_chars(text.data() + p, text.data() + text.size(), v);
         if (r.ec != std::errc() || !std::isfinite(v)) return false;
         p = static_cast<std::size_t>(r.ptr - text.data());
         return true;

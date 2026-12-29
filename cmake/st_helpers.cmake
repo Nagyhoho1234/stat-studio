@@ -41,6 +41,7 @@ else()
         -Wnon-virtual-dtor -Wold-style-cast -Woverloaded-virtual
         # Specifications name only the members that differ from the defaults.
         -Wno-missing-field-initializers
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-free-nonheap-object>  # GCC 16 reports it for temporary lists of strings
         $<$<BOOL:${ST_WARNINGS_AS_ERRORS}>:-Werror>)
 endif()
 add_library(ST::BuildFlags ALIAS st_build_flags)

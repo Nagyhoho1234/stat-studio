@@ -5,6 +5,7 @@
 #include "compare_glm_tools.hpp"
 #include "compare_response_plots.hpp"
 
+#include "st/core/number.hpp"
 #include "st/math/timeseries.hpp"
 
 #include <algorithm>
@@ -643,7 +644,7 @@ st::core::Result<std::vector<double>> parse_numbers(const std::string& text, con
     std::vector<double> out;
     for (const auto& item : split_outside(text, ",")) {
         double v = 0.0;
-        const auto r = std::from_chars(item.data(), item.data() + item.size(), v);
+        const auto r = st::core::from_chars(item.data(), item.data() + item.size(), v);
         if (r.ec != std::errc{} || r.ptr != item.data() + item.size() || !std::isfinite(v)) {
             return make_error(ErrorCode::InvalidArgument, option + ": '" + item + "' is not a number");
         }

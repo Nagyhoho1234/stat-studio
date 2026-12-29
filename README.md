@@ -64,6 +64,16 @@ python tools\oracle_verify.py --statcli C:\statistics\build\msvc-local\bin\statc
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir C:\statistics\build\msvc-local -StageDir C:\statistics\build\stage
 ```
 
+macOS and Linux packages are built on those systems, from a Release build without tests; the script tests the finished package:
+```sh
+bash tools/package_unix.sh <build folder> <output folder>
+```
+- **Windows** (64-bit): `.zip`, start `bin\StatStudio.exe`.
+- **macOS** 13.3 or newer, Apple silicon: `.dmg`. For macOS 13.3, build with `CMAKE_OSX_DEPLOYMENT_TARGET=13.3` and a tinyxml2 built the same way.
+  The app has no Apple Developer signature, so the first start must be allowed under System Settings > Privacy & Security.
+- **Linux** x86-64: `.tar.gz`, start `bin/StatStudio`. Needs glibc 2.28 (Ubuntu 20.04, Debian 10, RHEL 8 or newer) when linked against that version, and
+  from the system OpenGL, X11, fontconfig and xkbcommon (`libopengl0 libegl1 libxkbcommon-x11-0` on a minimal Ubuntu).
+
 The tools take their locations from the environment when set: `ST_VCVARS`, `VCPKG_ROOT`, `ST_VCPKG_INSTALLED`, `ST_QT_DIR`, `ST_BUILD_ROOT`, `ST_STATCLI`, `ST_SPEC_DIR`. `package_smoke.ps1` loads the Visual Studio environment itself, refuses to replace a stage folder it did not create, and replaces the old package only when the new one passes. Map data: U.S. Census Bureau and Natural Earth, see [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md).
 
 Current verified status:

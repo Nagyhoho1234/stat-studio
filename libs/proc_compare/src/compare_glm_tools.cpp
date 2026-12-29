@@ -5,6 +5,7 @@
 
 #include "compare_glm_tools.hpp"
 
+#include "st/core/number.hpp"
 #include "st/math/optimize.hpp"
 
 #include <algorithm>
@@ -588,7 +589,7 @@ st::core::Result<bool> add_multiple_range(ProcedureOutput& out, const ProcedureR
                 const char* b = item.data();
                 const char* e = b + item.size();
                 if (b != e && *b == '+') ++b;
-                const auto parsed = std::from_chars(b, e, v);
+                const auto parsed = st::core::from_chars(b, e, v);
                 if (parsed.ec != std::errc{} || parsed.ptr != e || !std::isfinite(v)) {
                     return make_error(ErrorCode::InvalidArgument, "Contrasts: '" + item + "' is not a number");
                 }

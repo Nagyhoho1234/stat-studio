@@ -10,8 +10,12 @@
 #    docs/README.md, ARCHITECTURE.md,          project documentation & spec catalog
 #    docs/SPEC_CATALOG.json
 #
+#  macOS:  StatStudio.app (statcli in Contents/MacOS), docs/; a disk image. Signed ad hoc only.
+#  Linux:  bin/, lib/ (Qt, ICU, C++ runtime, XCB helpers), plugins/, docs/; a .tar.gz.
+#
 #  cmake --install <build> --prefix <dir>      staged install
-#  cmake --build <build> --target package      ZIP archive
+#  cmake --build <build> --target package      ZIP, DMG or TGZ archive
+#  tools/package_unix.sh <build> <out>         the same with a test of the finished package
 # =============================================================================
 include_guard(GLOBAL)
 
@@ -119,8 +123,73 @@ if(WIN32)
             message(WARNING "[st] install: windeployqt not found; the package will lack the Qt runtime")
         endif()
     endif()
+elseif(APPLE AND TARGET StatStudio)
+    set(_st_macos "StatStudio.app/Contents/MacOS")
+    install(TARGETS StatStudio BUNDLE DESTINATION .)
+    set(_st_extra "")
+    if(TARGET statcli)
+        install(TARGETS statcli RUNTIME DESTINATION ${_st_macos})
+        set(_st_extra "\"-executable=\${_st_app}/Contents/MacOS/statcli\"")
+    endif()
+    get_target_property(_st_core Qt6::Core LOCATION)
+    string(REGEX REPLACE "/lib/QtCore\\.framework.*" "" _st_qt_root "${_st_core}")
+    install(FILES "${_st_qt_root}/plugins/platforms/libqoffscreen.dylib"
+        DESTINATION StatStudio.app/Contents/PlugIns/platforms)
+    # macdeployqt changes the binaries, so the signature comes last. It is an ad hoc one: without a
+    # Developer ID, macOS asks before the first start.
+    install(CODE "
+        set(_st_app \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/StatStudio.app\")
+        execute_process(COMMAND \"${_st_qt_root}/bin/macdeployqt\" \"\${_st_app}\" ${_st_extra} -verbose=1 RESULT_VARIABLE _st_rc)
+        if(NOT _st_rc EQUAL 0)
+            message(FATAL_ERROR \"macdeployqt failed (\${_st_rc})\")
+        endif()
+        execute_process(COMMAND codesign --force --deep --sign - \"\${_st_app}\" RESULT_VARIABLE _st_rc)
+        if(NOT _st_rc EQUAL 0)
+            message(FATAL_ERROR \"codesign failed (\${_st_rc})\")
+        endif()")
 else()
+    set_target_properties(${_st_apps} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib" INSTALL_RPATH_USE_LINK_PATH OFF)
+    # DT_RPATH instead of DT_RUNPATH: it also applies to the libraries of the bundled libraries.
+    foreach(_t IN LISTS _st_apps)
+        target_link_options(${_t} PRIVATE "LINKER:--disable-new-dtags")
+    endforeach()
     install(TARGETS ${_st_apps} RUNTIME DESTINATION ${ST_INSTALL_BINDIR})
+    if(TARGET StatStudio AND TARGET Qt6::Core)
+        get_target_property(_st_core Qt6::Core LOCATION)
+        get_filename_component(_st_qt_lib "${_st_core}" DIRECTORY)
+        set(_st_plugins "${_st_qt_lib}/../plugins")
+        foreach(_plugin IN ITEMS platforms/libqxcb.so platforms/libqoffscreen.so imageformats/libqsvg.so imageformats/libqjpeg.so
+                                 iconengines/libqsvgicon.so printsupport/libcupsprintersupport.so
+                                 xcbglintegrations/libqxcb-egl-integration.so xcbglintegrations/libqxcb-glx-integration.so
+                                 platforminputcontexts/libcomposeplatforminputcontextplugin.so
+                                 platforminputcontexts/libibusplatforminputcontextplugin.so)
+            get_filename_component(_dir "${_plugin}" DIRECTORY)
+            install(FILES "${_st_plugins}/${_plugin}" DESTINATION plugins/${_dir})
+        endforeach()
+        file(WRITE "${CMAKE_BINARY_DIR}/qt.conf" "[Paths]\nPrefix = ..\nPlugins = plugins\n")
+        install(FILES "${CMAKE_BINARY_DIR}/qt.conf" DESTINATION ${ST_INSTALL_BINDIR})
+        get_target_property(_st_xml tinyxml2::tinyxml2 LOCATION)
+        get_filename_component(_st_xml_dir "${_st_xml}" DIRECTORY)
+        # CMake would look for dependencies in the system first and find an older Qt there, so they are listed. The graphics driver,
+        # X11, fontconfig and glibc must be those of the system. The XCB helpers next to tinyxml2 (conda) work with an older glibc.
+        set(_st_bundled "")
+        foreach(_lib IN ITEMS Core Gui Widgets Charts OpenGL OpenGLWidgets Svg PrintSupport DBus XcbQpa)
+            list(APPEND _st_bundled "${_st_qt_lib}/libQt6${_lib}.so.6*")
+        endforeach()
+        file(GLOB _st_bundled ${_st_bundled} "${_st_qt_lib}/libicu*.so.[0-9]*" "${_st_xml_dir}/libtinyxml2.so.[0-9]*" "${_st_xml_dir}/libxcb-*.so.*")
+        install(FILES ${_st_bundled} DESTINATION lib)
+        # The C++ runtime of the compiler, not an older one of the system.
+        foreach(_lib IN ITEMS libstdc++.so.6 libgcc_s.so.1)
+            execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${_lib} OUTPUT_VARIABLE _path OUTPUT_STRIP_TRAILING_WHITESPACE)
+            get_filename_component(_path "${_path}" REALPATH)
+            install(FILES "${_path}" DESTINATION lib RENAME ${_lib})
+        endforeach()
+        install(CODE "
+            set(_st_root \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+            foreach(_st_exe IN ITEMS StatStudio statcli)  # some compilers (conda) add their own folder
+                file(RPATH_SET FILE \"\${_st_root}/bin/\${_st_exe}\" NEW_RPATH \"\\\$ORIGIN/../lib\")
+            endforeach()")
+    endif()
 endif()
 
 # ---- documentation & spec catalog -------------------------------------------
@@ -148,9 +217,20 @@ endif()
 if(WIN32)
     set(CPACK_PACKAGE_FILE_NAME "StatStudio-${PROJECT_VERSION}-win64")
 else()
-    set(CPACK_PACKAGE_FILE_NAME "StatStudio-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}")
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}" _st_platform)
+    string(REPLACE "darwin" "macos" _st_platform "${_st_platform}")
+    set(CPACK_PACKAGE_FILE_NAME "StatStudio-${PROJECT_VERSION}-${_st_platform}")
+    set(CPACK_STRIP_FILES ON)
 endif()
-set(CPACK_GENERATOR "ZIP")
-set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+if(APPLE)
+    set(CPACK_GENERATOR "DragNDrop")
+elseif(UNIX)
+    set(CPACK_GENERATOR "TGZ")
+else()
+    set(CPACK_GENERATOR "ZIP")
+endif()
+if(NOT APPLE)  # the disk image would contain itself
+    set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+endif()
 message(STATUS "[st] CPack generator: ${CPACK_GENERATOR}")
 include(CPack)

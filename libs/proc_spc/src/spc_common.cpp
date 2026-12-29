@@ -1,5 +1,6 @@
 #include "spc_common.hpp"
 
+#include "st/core/number.hpp"
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -242,7 +243,7 @@ std::optional<double> parse_finite_number(std::string_view text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
     if (!text.empty() && text.front() == '+') text.remove_prefix(1);
     double v = 0.0;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+    const auto [end, ec] = st::core::from_chars(text.data(), text.data() + text.size(), v);
     if (ec != std::errc{} || end != text.data() + text.size() || !std::isfinite(v)) return std::nullopt;
     return v;
 }

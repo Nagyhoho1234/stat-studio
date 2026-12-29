@@ -1,3 +1,4 @@
+#include "st/core/number.hpp"
 #include "st/engine/registry.hpp"
 
 #include <algorithm>
@@ -29,7 +30,7 @@ std::optional<double> parse_double(std::string_view raw) {
     std::string_view s = trim_view(raw);
     if (s.size() > 1 && s.front() == '+' && s[1] != '-') s.remove_prefix(1);
     double v = 0.0;
-    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    const auto [end, ec] = st::core::from_chars(s.data(), s.data() + s.size(), v);
     if (s.empty() || ec != std::errc{} || end != s.data() + s.size()) return std::nullopt;
     return v;
 }

@@ -14,6 +14,7 @@
 #include "plots_helpers.hpp"
 #include "process_runner.hpp"
 
+#include "st/core/number.hpp"
 #include "st/engine/registry.hpp"
 
 #include <algorithm>
@@ -818,7 +819,7 @@ private:
                 const std::size_t at = align ? rows[i] : i;
                 txt[at] = f.text;
                 const char* end = f.text.data() + f.text.size();
-                const auto r = std::from_chars(f.text.data(), end, num[at]);
+                const auto r = st::core::from_chars(f.text.data(), end, num[at]);
                 (r.ec == std::errc() && r.ptr == end && !f.quoted ? numeric : text) = true;
             }
             const bool as_number = numeric && !text;
