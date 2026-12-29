@@ -226,7 +226,7 @@ TEST_CASE("MILSTD105E and SEQSAMPLING return valid acceptance plans", "[proc_spc
     ProcedureRequest r1;
     r1.options["LotSize"] = 1000;
     r1.options["AQL"] = 1.0;
-    r1.options["InspectionLevel"] = 2;
+    r1.options["InspectionLevel"] = "II";  // was 2: levels are now named as in the standard (S-1 to III)
     auto m105 = reg.find("MILSTD105E")->run(db, r1, job);
     REQUIRE(m105.has_value());
     CHECK(m105->scalars.at("sample_size") == Approx(80.0));

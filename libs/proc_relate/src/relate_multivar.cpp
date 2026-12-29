@@ -3,7 +3,9 @@
 //  (PCA, FACTOR, CLUSTER, KMEANS, DISCRIM, CANONICAL, CORRESP, MCORRESP, MDS, MVNORM)
 // =============================================================================
 
-#include "relate_common.hpp"
+#include "relate_fit.hpp"
+
+#include "st/math/goodness_of_fit.hpp"
 
 #include <memory>
 
@@ -13,6 +15,33 @@ using namespace st::engine;
 using namespace st::math;
 
 namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// Removes columns without variation and says so.
+void drop_constant_columns(CompleteMatrix& m, std::vector<std::string>& warnings) {
+    const Standardization s = standardize_matrix(m.X);
+    if (s.constant.empty()) return;
+    std::vector<Eigen::Index> keep;
+    std::vector<std::string> names, dropped;
+    for (Eigen::Index j = 0; j < m.X.cols(); ++j) {
+        const std::string& name = m.names[static_cast<size_t>(j)];
+        if (std::find(s.constant.begin(), s.constant.end(), j) != s.constant.end()) {
+            dropped.push_back(name);
+        } else {
+            keep.push_back(j);
+            names.push_back(name);
+        }
+    }
+    m.X = Eigen::MatrixXd(m.X(Eigen::placeholders::all, keep));
+    m.names = std::move(names);
+    warnings.push_back("Constant variables carry no information and were left out: " + join_names(dropped) + ".");
+}
+
+// Label of a categorical value; -0 is the same level as 0.
+std::string category_label(const st::model::Column& c, size_t row) {
+    return c.as_double(row) == 0.0 ? std::string("0") : c.as_string(row);
+}
 
 // Helper: Varimax orthogonal rotation on loadings matrix L (p x m)
 Eigen::MatrixXd varimax_rotate(const Eigen::MatrixXd& L_in, int max_iter = 100, double tol = 1e-6) {
@@ -103,17 +132,16 @@ public:
         st::core::JobContext& job) const override {
         auto mres = extract_matrix(db, req, req.input_list("Variables"), 3);
         if (!mres) return mres.error();
-        const auto& m = mres.value();
+        CompleteMatrix m = std::move(mres).value();
+        ProcedureOutput out;
+        drop_constant_columns(m, out.warnings);
         const Eigen::Index n = m.X.rows();
         const Eigen::Index p = m.X.cols();
-        if (p < 2) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                        "PCA requires at least 2 numeric variables.");
-        }
+        if (p < 2) return invalid_argument("PCA requires at least 2 numeric variables that vary.");
         const bool stdize = req.option_bool("standardize", true);
         const Standardization sx = standardize_matrix(m.X);
         Eigen::MatrixXd M = stdize ? sx.Z : (m.X.rowwise() - m.X.colwise().mean()).eval();
-        Eigen::MatrixXd S = stdize ? correlation_matrix(m.X) : covariance_matrix(m.X);
+        const Eigen::MatrixXd S = M.transpose() * M / static_cast<double>(n - 1);
 
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(S);
         if (es.info() != Eigen::Success) {
@@ -122,7 +150,7 @@ public:
         // Sort descending
         Eigen::VectorXd evals = es.eigenvalues().reverse().cwiseMax(0.0);
         Eigen::MatrixXd evecs = es.eigenvectors().rowwise().reverse();
-        const double total_var = std::max(evals.sum(), 1e-15);
+        const double total_var = evals.sum();
 
         int req_k = req.option_int("n_components", 0);
         int k_keep = req_k > 0 ? std::clamp(req_k, 1, static_cast<int>(p)) : static_cast<int>(p);
@@ -165,7 +193,7 @@ public:
             lt.rows.push_back(std::move(row));
         }
 
-        Eigen::MatrixXd scores = M * evecs.leftCols(k_keep);
+        const Eigen::MatrixXd scores = M * evecs.leftCols(std::max(k_keep, 2));
 
         PlotSpec sp;
         sp.key = "scores_plot";
@@ -180,7 +208,6 @@ public:
         pts.y = eigen_to_vec(scores.col(1));
         sp.series.push_back(std::move(pts));
 
-        ProcedureOutput out;
         out.procedure_id = "PCA";
         out.title = "Principal Components Analysis";
         out.scalars["eigenvalue_1"] = evals(0);
@@ -236,12 +263,13 @@ public:
         st::core::JobContext& job) const override {
         auto mres = extract_matrix(db, req, req.input_list("Variables"), 5);
         if (!mres) return mres.error();
-        const auto& m = mres.value();
+        CompleteMatrix m = std::move(mres).value();
+        ProcedureOutput out;
+        drop_constant_columns(m, out.warnings);
         const Eigen::Index p = m.X.cols();
-        if (p < 2) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "FACTOR requires at least 2 variables.");
-        }
-        Eigen::MatrixXd R = correlation_matrix(m.X);
+        if (p < 2) return invalid_argument("FACTOR requires at least 2 variables that vary.");
+        const Eigen::MatrixXd Zs = standardize_matrix(m.X).Z;
+        const Eigen::MatrixXd R = Zs.transpose() * Zs / static_cast<double>(m.X.rows() - 1);
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es0(R);
         Eigen::VectorXd evals0 = es0.eigenvalues().reverse().cwiseMax(0.0);
 
@@ -262,7 +290,11 @@ public:
             h2(j) = (Rinv(j, j) > 1e-8) ? std::clamp(1.0 - 1.0 / Rinv(j, j), 0.1, 0.99) : 0.5;
         }
         Eigen::MatrixXd L(p, nf);
-        for (int it = 0; it < 20; ++it) {
+        bool converged = false;
+        int iterations = 0;
+        while (iterations < 2000 && !converged) {
+            if (job.is_cancelled()) return cancelled_error();
+            ++iterations;
             Eigen::MatrixXd Rred = R;
             for (Eigen::Index j = 0; j < p; ++j) Rred(j, j) = h2(j);
             Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Rred);
@@ -274,7 +306,7 @@ public:
             Eigen::VectorXd new_h2 = L.rowwise().squaredNorm().cwiseMin(1.0);
             const double diff = (new_h2 - h2).lpNorm<Eigen::Infinity>();
             h2 = new_h2;
-            if (diff < 1e-4) break;
+            converged = diff < 1e-6;
         }
 
         const bool do_rot = req.option_bool("rotate", true) && nf > 1;
@@ -293,7 +325,7 @@ public:
             row.push_back(m.names[static_cast<size_t>(i)]);
             for (int f = 0; f < nf; ++f) row.push_back(L(i, f));
             row.push_back(comm(i));
-            row.push_back(std::max(0.0, 1.0 - comm(i)));
+            row.push_back(1.0 - comm(i));
             lt.rows.push_back(std::move(row));
         }
 
@@ -309,7 +341,22 @@ public:
             vt.rows.push_back({static_cast<int64_t>(f + 1), ssf, pct, cum});
         }
 
-        ProcedureOutput out;
+        std::vector<std::string> improper;
+        for (Eigen::Index i = 0; i < p; ++i) {
+            if (comm(i) >= 1.0 - 1e-6) improper.push_back(m.names[static_cast<size_t>(i)]);
+        }
+        if (!improper.empty()) {
+            out.warnings.push_back("Improper solution (Heywood case): the communality reaches or exceeds 1 for " +
+                                   join_names(improper) + ". Extract fewer factors or remove redundant variables.");
+        }
+        if (!converged) {
+            out.warnings.push_back("The communalities did not converge in " + std::to_string(iterations) +
+                                   " iterations; do not rely on these loadings.");
+        }
+        vt.footnotes.push_back(std::string("Principal axis iterations: ") + std::to_string(iterations) +
+                               (converged ? " (converged)" : " (not converged)"));
+        out.scalars["converged"] = converged ? 1.0 : 0.0;
+        out.scalars["max_communality"] = comm.maxCoeff();
         out.procedure_id = "FACTOR";
         out.title = "Factor Analysis (" + std::to_string(nf) + " factors)";
         out.scalars["n_factors"] = static_cast<double>(nf);
@@ -340,7 +387,7 @@ public:
         return {
             {"n_clusters", "Number of Clusters", OptionKind::Int, 3, 2, 20, true, {}, "Cut tree at K clusters"},
             {"linkage", "Linkage Method", OptionKind::Enum, "ward", 0, 0, false,
-             {"ward", "single", "complete", "average"}, "Agglomeration rule"},
+             {"ward", "single", "complete", "average"}, "Agglomeration rule (ward needs the Euclidean metric)"},
             {"metric", "Distance Metric", OptionKind::Enum, "euclidean", 0, 0, false,
              {"euclidean", "manhattan"}, "Distance metric"},
             {"standardize", "Standardize Variables", OptionKind::Bool, true, 0, 0, false, {}, "Z-score columns"}
@@ -372,6 +419,16 @@ public:
         const int K = std::clamp(req.option_int("n_clusters", 3), 2, static_cast<int>(n));
         const std::string linkage = to_lower_str(req.option_str("linkage", "ward"));
         const std::string metric = to_lower_str(req.option_str("metric", "euclidean"));
+        if (linkage != "ward" && linkage != "single" && linkage != "complete" && linkage != "average") {
+            return invalid_argument("CLUSTER: unknown linkage \"" + linkage + "\".");
+        }
+        if (metric != "euclidean" && metric != "manhattan") {
+            return invalid_argument("CLUSTER: unknown metric \"" + metric + "\".");
+        }
+        if (linkage == "ward" && metric != "euclidean") {
+            return invalid_argument("CLUSTER: Ward's method is defined for Euclidean distances only. Choose another "
+                                    "linkage for the " + metric + " metric.");
+        }
         const Eigen::MatrixXd X = req.option_bool("standardize", true) ? standardize_matrix(m.X).Z : m.X;
 
         // Pairwise distance matrix
@@ -390,35 +447,14 @@ public:
         std::vector<bool> active(n, true);
         for (size_t i = 0; i < n; ++i) members[i] = {i};
 
-        auto cluster_dist = [&](size_t a, size_t b) -> double {
-            const double na = static_cast<double>(members[a].size());
-            const double nb = static_cast<double>(members[b].size());
-            if (linkage == "single") {
-                double best = std::numeric_limits<double>::infinity();
-                for (size_t ia : members[a]) for (size_t ib : members[b])
-                    best = std::min(best, D(static_cast<Eigen::Index>(ia), static_cast<Eigen::Index>(ib)));
-                return best;
-            }
-            if (linkage == "complete") {
-                double worst = 0.0;
-                for (size_t ia : members[a]) for (size_t ib : members[b])
-                    worst = std::max(worst, D(static_cast<Eigen::Index>(ia), static_cast<Eigen::Index>(ib)));
-                return worst;
-            }
-            if (linkage == "average") {
-                double sum = 0.0;
-                for (size_t ia : members[a]) for (size_t ib : members[b])
-                    sum += D(static_cast<Eigen::Index>(ia), static_cast<Eigen::Index>(ib));
-                return sum / (na * nb);
-            }
-            // Ward linkage using centroids
-            Eigen::RowVectorXd ca = Eigen::RowVectorXd::Zero(X.cols());
-            Eigen::RowVectorXd cb = Eigen::RowVectorXd::Zero(X.cols());
-            for (size_t ia : members[a]) ca += X.row(static_cast<Eigen::Index>(ia));
-            for (size_t ib : members[b]) cb += X.row(static_cast<Eigen::Index>(ib));
-            ca /= na;
-            cb /= nb;
-            return std::sqrt((2.0 * na * nb / (na + nb)) * (ca - cb).squaredNorm());
+        // Distances between clusters are updated after each merge (Lance-Williams formulas). Ward
+        // distances are sqrt(2 na nb / (na + nb)) times the distance of the centroids.
+        const auto merged_distance = [&](double dik, double djk, double dij, double ni, double nj, double nk) {
+            if (linkage == "single") return std::min(dik, djk);
+            if (linkage == "complete") return std::max(dik, djk);
+            if (linkage == "average") return (ni * dik + nj * djk) / (ni + nj);
+            const double d2 = ((ni + nk) * dik * dik + (nj + nk) * djk * djk - nk * dij * dij) / (ni + nj + nk);
+            return std::sqrt(std::max(0.0, d2));
         };
 
         TableOutput mt;
@@ -429,16 +465,36 @@ public:
         std::vector<int> assignments(n, 0);
 
         size_t active_cnt = n;
+        const auto assign_clusters = [&] {
+            if (active_cnt != static_cast<size_t>(K)) return;
+            int cid = 1;
+            for (size_t i = 0; i < n; ++i) {
+                if (!active[i]) continue;
+                for (size_t idx : members[i]) assignments[idx] = cid;
+                cid++;
+            }
+        };
+        assign_clusters();  // K = n: every observation is its own cluster
         for (size_t step = 1; step < n; ++step) {
+            if (job.is_cancelled()) return cancelled_error();
             size_t bi = 0, bj = 0;
             double best_d = std::numeric_limits<double>::infinity();
             for (size_t i = 0; i < n; ++i) {
                 if (!active[i]) continue;
                 for (size_t j = i + 1; j < n; ++j) {
                     if (!active[j]) continue;
-                    const double d = cluster_dist(i, j);
+                    const double d = D(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j));
                     if (d < best_d) { best_d = d; bi = i; bj = j; }
                 }
+            }
+            const auto a = static_cast<Eigen::Index>(bi);
+            const auto b = static_cast<Eigen::Index>(bj);
+            for (size_t k = 0; k < n; ++k) {
+                if (!active[k] || k == bi || k == bj) continue;
+                const auto c = static_cast<Eigen::Index>(k);
+                D(a, c) = D(c, a) = merged_distance(D(a, c), D(b, c), D(a, b), static_cast<double>(members[bi].size()),
+                                                    static_cast<double>(members[bj].size()),
+                                                    static_cast<double>(members[k].size()));
             }
             members[bi].insert(members[bi].end(), members[bj].begin(), members[bj].end());
             members[bj].clear();
@@ -450,15 +506,10 @@ public:
                 mt.rows.push_back({static_cast<int64_t>(step), static_cast<int64_t>(bi + 1), static_cast<int64_t>(bj + 1),
                                    best_d, static_cast<int64_t>(members[bi].size()), static_cast<int64_t>(active_cnt)});
             }
-            if (active_cnt == static_cast<size_t>(K)) {
-                int cid = 1;
-                for (size_t i = 0; i < n; ++i) {
-                    if (active[i]) {
-                        for (size_t idx : members[i]) assignments[idx] = cid;
-                        cid++;
-                    }
-                }
-            }
+            assign_clusters();
+        }
+        if (n - 1 > mt.rows.size()) {
+            mt.footnotes.push_back("Last " + std::to_string(mt.rows.size()) + " of " + std::to_string(n - 1) + " merges.");
         }
 
         std::vector<int> counts(static_cast<size_t>(K), 0);
@@ -547,7 +598,18 @@ public:
         const auto& m = mres.value();
         const Eigen::Index n = m.X.rows();
         const Eigen::Index p = m.X.cols();
-        const int K = std::clamp(req.option_int("k", 3), 2, static_cast<int>(n));
+        ProcedureOutput out;
+        std::set<std::vector<double>> distinct;
+        const int wanted = std::clamp(req.option_int("k", 3), 2, 1000);
+        for (Eigen::Index i = 0; i < n && distinct.size() < static_cast<size_t>(wanted); ++i) {
+            distinct.insert(eigen_to_vec(m.X.row(i).transpose()));
+        }
+        if (distinct.size() < 2) return invalid_argument("KMEANS: all observations are identical.");
+        const int K = std::min(wanted, static_cast<int>(distinct.size()));
+        if (K < wanted) {
+            out.warnings.push_back("There are only " + std::to_string(K) + " different observations, so K was reduced "
+                                   "from " + std::to_string(wanted) + " to " + std::to_string(K) + ".");
+        }
         const int n_init = std::clamp(req.option_int("n_init", 10), 1, 50);
         const bool stdize = req.option_bool("standardize", true);
         const Eigen::MatrixXd X = stdize ? standardize_matrix(m.X).Z : m.X;
@@ -573,7 +635,7 @@ public:
                     d2[static_cast<size_t>(i)] = mn;
                     sum_d2 += mn;
                 }
-                if (sum_d2 <= 1e-15) {
+                if (!(sum_d2 > 0.0)) {
                     centers.row(c) = X.row(uid(rng));
                 } else {
                     std::discrete_distribution<Eigen::Index> dd(d2.begin(), d2.end());
@@ -582,7 +644,8 @@ public:
             }
 
             std::vector<int> labels(static_cast<size_t>(n), 0);
-            for (int it = 0; it < 100; ++it) {
+            for (int it = 0; it < 300; ++it) {
+                if (job.is_cancelled()) return cancelled_error();
                 bool changed = false;
                 for (Eigen::Index i = 0; i < n; ++i) {
                     int bc = 0;
@@ -596,17 +659,31 @@ public:
                         changed = true;
                     }
                 }
-                Eigen::MatrixXd new_c = Eigen::MatrixXd::Zero(K, p);
+                // An empty cluster takes over the observation farthest from its own center.
                 std::vector<int> cnt(static_cast<size_t>(K), 0);
+                for (int c : labels) cnt[static_cast<size_t>(c)]++;
+                for (int c = 0; c < K; ++c) {
+                    if (cnt[static_cast<size_t>(c)] > 0) continue;
+                    Eigen::Index far = -1;
+                    double worst = -1.0;
+                    for (Eigen::Index i = 0; i < n; ++i) {
+                        const int own = labels[static_cast<size_t>(i)];
+                        if (cnt[static_cast<size_t>(own)] < 2) continue;
+                        const double d = (X.row(i) - centers.row(own)).squaredNorm();
+                        if (d > worst) { worst = d; far = i; }
+                    }
+                    cnt[static_cast<size_t>(labels[static_cast<size_t>(far)])]--;
+                    labels[static_cast<size_t>(far)] = c;
+                    cnt[static_cast<size_t>(c)] = 1;
+                    centers.row(c) = X.row(far);
+                    changed = true;
+                }
+                Eigen::MatrixXd new_c = Eigen::MatrixXd::Zero(K, p);
                 for (Eigen::Index i = 0; i < n; ++i) {
                     const int c = labels[static_cast<size_t>(i)];
                     new_c.row(c) += X.row(i);
-                    cnt[static_cast<size_t>(c)]++;
                 }
-                for (int c = 0; c < K; ++c) {
-                    if (cnt[static_cast<size_t>(c)] > 0) new_c.row(c) /= static_cast<double>(cnt[static_cast<size_t>(c)]);
-                    else new_c.row(c) = X.row(uid(rng));
-                }
+                for (int c = 0; c < K; ++c) new_c.row(c) /= static_cast<double>(cnt[static_cast<size_t>(c)]);
                 centers = new_c;
                 if (!changed) break;
             }
@@ -621,7 +698,10 @@ public:
             }
         }
 
-        const double sil = compute_silhouette(X, best_labels, K);
+        // The silhouette compares all pairs of observations.
+        constexpr Eigen::Index kMaxSilhouette = 20000;
+        const double sil = n <= kMaxSilhouette ? compute_silhouette(X, best_labels, K, &job) : kNaN;
+        if (job.is_cancelled()) return cancelled_error();
 
         // Compute original-scale centroids
         Eigen::MatrixXd orig_c = Eigen::MatrixXd::Zero(K, p);
@@ -647,7 +727,7 @@ public:
         }
 
         const double tss = (X.rowwise() - X.colwise().mean()).squaredNorm();
-        const double bss_pct = (tss > 1e-15) ? 100.0 * std::clamp(1.0 - best_wcss / tss, 0.0, 1.0) : 0.0;
+        const double bss_pct = 100.0 * std::clamp(1.0 - best_wcss / tss, 0.0, 1.0);
         TableOutput sm;
         sm.key = "summary";
         sm.title = "K-Means Fit Summary";
@@ -679,7 +759,10 @@ public:
             pl.series.push_back(std::move(cs));
         }
 
-        ProcedureOutput out;
+        if (n > kMaxSilhouette) {
+            sm.footnotes.push_back("The silhouette score is not computed for more than " +
+                                   std::to_string(kMaxSilhouette) + " observations.");
+        }
         out.procedure_id = "KMEANS";
         out.title = "K-Means Clustering (K = " + std::to_string(K) + ")";
         out.scalars["wcss"] = best_wcss;
@@ -716,6 +799,7 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"centroids", "Group Means", OutputKind::Table, true, {}},
+            {"canonical", "Discriminant Functions", OutputKind::Table, true, {}},
             {"functions", "Linear Classification Functions", OutputKind::Table, true, {}},
             {"classification", "Classification Matrix", OutputKind::Table, true, {}},
             {"lda_plot", "Discriminant Projection", OutputKind::Plot, true, {}}
@@ -739,7 +823,14 @@ public:
             return st::core::make_error(st::core::ErrorCode::InvalidArgument, "DISCRIM requires at least 2 groups.");
         }
 
-        // Group means and pooled within-group covariance
+        if (n <= static_cast<Eigen::Index>(G)) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "DISCRIM needs more observations than groups; found " + std::to_string(n) +
+                                            " observations in " + std::to_string(G) + " groups.");
+        }
+        ProcedureOutput out;
+
+        // Group means, and the design of deviations from them
         Eigen::MatrixXd means = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(G), p);
         std::vector<int> counts(G, 0);
         for (Eigen::Index i = 0; i < n; ++i) {
@@ -747,41 +838,69 @@ public:
             means.row(g) += cxy.X.row(i);
             counts[static_cast<size_t>(g)]++;
         }
-        for (size_t g = 0; g < G; ++g) {
-            if (counts[g] > 0) means.row(static_cast<Eigen::Index>(g)) /= static_cast<double>(counts[g]);
+        for (size_t g = 0; g < G; ++g) means.row(static_cast<Eigen::Index>(g)) /= static_cast<double>(counts[g]);
+        const Eigen::RowVectorXd grand = cxy.X.colwise().mean();
+        Eigen::MatrixXd within(n, p);
+        for (Eigen::Index i = 0; i < n; ++i) within.row(i) = cxy.X.row(i) - means.row(cxy.y_idx[static_cast<size_t>(i)]);
+        std::vector<std::string> fixed;
+        for (Eigen::Index j = 0; j < p; ++j) {
+            if (!(within.col(j).cwiseAbs().maxCoeff() > 1e-12 * cxy.X.col(j).cwiseAbs().maxCoeff())) {
+                fixed.push_back(cxy.x_names[static_cast<size_t>(j)]);
+            }
         }
-        Eigen::MatrixXd W = Eigen::MatrixXd::Zero(p, p);
-        Eigen::MatrixXd B = Eigen::MatrixXd::Zero(p, p);
-        Eigen::RowVectorXd grand = cxy.X.colwise().mean();
-        for (Eigen::Index i = 0; i < n; ++i) {
-            const int g = cxy.y_idx[static_cast<size_t>(i)];
-            Eigen::VectorXd d = (cxy.X.row(i) - means.row(g)).transpose();
-            W += d * d.transpose();
-        }
-        for (size_t g = 0; g < G; ++g) {
-            Eigen::VectorXd d = (means.row(static_cast<Eigen::Index>(g)) - grand).transpose();
-            B += static_cast<double>(counts[g]) * d * d.transpose();
-        }
-        Eigen::MatrixXd Sp = W / static_cast<double>(std::max<Eigen::Index>(1, n - static_cast<Eigen::Index>(G)));
-        Sp.diagonal().array() += 1e-8 * std::max(1.0, Sp.diagonal().mean());
-        Eigen::MatrixXd Sp_inv = pseudoinverse(Sp, 1e-10);
-
-        // Linear classification function: score_g(x) = mu_g' Sp^-1 x - 0.5 mu_g' Sp^-1 mu_g + ln(prior_g)
-        Eigen::MatrixXd coef(p, static_cast<Eigen::Index>(G));
-        Eigen::VectorXd const_t(static_cast<Eigen::Index>(G));
-        for (size_t g = 0; g < G; ++g) {
-            const double prior = std::max(static_cast<double>(counts[g]) / static_cast<double>(n), 1e-6);
-            Eigen::VectorXd mu = means.row(static_cast<Eigen::Index>(g)).transpose();
-            coef.col(static_cast<Eigen::Index>(g)) = Sp_inv * mu;
-            const_t(static_cast<Eigen::Index>(g)) = -0.5 * mu.dot(coef.col(static_cast<Eigen::Index>(g))) + std::log(prior);
+        if (!fixed.empty()) {
+            return invalid_argument("DISCRIM: these variables do not vary within any group, so the within-group "
+                                    "covariance is singular: " + join_names(fixed) + ". Remove them.");
         }
 
+        // Everything is done in units of the pooled within-group standard deviation, measured
+        // from the grand mean. Variables that are combinations of others are left out.
+        const Design wd = make_design(within, false);
+        const Eigen::Index r = wd.rank;
+        if (const std::string alias = aliased_warning(wd.aliased, cxy.x_names); !alias.empty()) {
+            out.warnings.push_back(alias);
+        }
+        const double df_within = static_cast<double>(n - static_cast<Eigen::Index>(G));
+        const Eigen::LLT<Eigen::MatrixXd> pooled(wd.Z.transpose() * wd.Z / df_within);
+        if (pooled.info() != Eigen::Success) {
+            return st::core::make_error(st::core::ErrorCode::SingularMatrix,
+                                        "DISCRIM: the within-group covariance matrix is singular.");
+        }
+        const auto scaled = [&](const Eigen::MatrixXd& rows, bool centered) {
+            Eigen::MatrixXd out_m(rows.rows(), r);
+            for (Eigen::Index c = 0; c < r; ++c) {
+                const Eigen::Index j = wd.kept[static_cast<size_t>(c)];
+                out_m.col(c) = ((rows.col(j).array() - (centered ? grand(j) : 0.0)) / wd.scale(c)).matrix();
+            }
+            return out_m;
+        };
+
+        // Linear classification function: score_g(x) = mu_g' Sp^-1 x - 0.5 mu_g' Sp^-1 mu_g + ln(prior_g).
+        // The displayed functions use the original origin; scores are computed about the grand mean,
+        // which changes all groups by the same amount.
+        const auto functions = [&](bool centered, Eigen::MatrixXd& b, Eigen::VectorXd& c) {
+            const Eigen::MatrixXd mu = scaled(means, centered);
+            b = pooled.solve(mu.transpose());
+            c.resize(static_cast<Eigen::Index>(G));
+            for (size_t g = 0; g < G; ++g) {
+                const auto i = static_cast<Eigen::Index>(g);
+                c(i) = -0.5 * mu.row(i).dot(b.col(i)) + std::log(static_cast<double>(counts[g]) / static_cast<double>(n));
+            }
+        };
+        Eigen::MatrixXd coef_z, score_b;
+        Eigen::VectorXd const_t, score_c;
+        functions(false, coef_z, const_t);
+        functions(true, score_b, score_c);
+        Eigen::MatrixXd coef = Eigen::MatrixXd::Constant(p, static_cast<Eigen::Index>(G), kNaN);
+        for (Eigen::Index c = 0; c < r; ++c) coef.row(wd.kept[static_cast<size_t>(c)]) = coef_z.row(c) / wd.scale(c);
+
+        const Eigen::MatrixXd Xs = scaled(cxy.X, true);
+        const Eigen::MatrixXd scores = (Xs * score_b).rowwise() + score_c.transpose();
         std::vector<int> y_pred(static_cast<size_t>(n), 0);
         std::vector<std::string> pred_lbl(static_cast<size_t>(n));
         for (Eigen::Index i = 0; i < n; ++i) {
-            Eigen::VectorXd sc = coef.transpose() * cxy.X.row(i).transpose() + const_t;
             Eigen::Index best_g = 0;
-            sc.maxCoeff(&best_g);
+            scores.row(i).maxCoeff(&best_g);
             y_pred[static_cast<size_t>(i)] = static_cast<int>(best_g);
             pred_lbl[static_cast<size_t>(i)] = cxy.classes[static_cast<size_t>(best_g)];
         }
@@ -808,7 +927,9 @@ public:
         for (const auto& cl : cxy.classes) fn_t.headers.push_back(cl);
         for (Eigen::Index j = 0; j < p; ++j) {
             std::vector<CellValue> row = {cxy.x_names[static_cast<size_t>(j)]};
-            for (size_t g = 0; g < G; ++g) row.push_back(coef(j, static_cast<Eigen::Index>(g)));
+            for (size_t g = 0; g < G; ++g) {
+                row.push_back(cell_unless(wd.aliased[static_cast<size_t>(j)], coef(j, static_cast<Eigen::Index>(g))));
+            }
             fn_t.rows.push_back(std::move(row));
         }
         {
@@ -817,21 +938,42 @@ public:
             fn_t.rows.push_back(std::move(row));
         }
 
-        // Canonical projection via symmetric eigenproblem on Sp_inv^1/2 B Sp_inv^1/2
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> sp_es(Sp_inv);
-        Eigen::VectorXd s_sqrt = sp_es.eigenvalues().cwiseMax(0.0).cwiseSqrt();
-        Eigen::MatrixXd Sp_isqrt = sp_es.eigenvectors() * s_sqrt.asDiagonal() * sp_es.eigenvectors().transpose();
-        Eigen::MatrixXd M = Sp_isqrt * B * Sp_isqrt;
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> m_es(M);
-        Eigen::MatrixXd V = Sp_isqrt * m_es.eigenvectors().rowwise().reverse();
-        Eigen::MatrixXd Z = (cxy.X.rowwise() - grand) * V;
+        // Discriminant functions: with Sp = L L', the eigenvectors of L^-1 B L^-T give functions with
+        // pooled within-group variance 1. The eigenvalues of W^-1 B are those divided by n - G.
+        const Eigen::MatrixXd mu_c = scaled(means, true);
+        Eigen::MatrixXd B = Eigen::MatrixXd::Zero(r, r);
+        for (size_t g = 0; g < G; ++g) {
+            const Eigen::VectorXd dev = mu_c.row(static_cast<Eigen::Index>(g)).transpose();
+            B += static_cast<double>(counts[g]) * dev * dev.transpose();
+        }
+        const Eigen::MatrixXd half = pooled.matrixL().solve(B);
+        const Eigen::MatrixXd M = pooled.matrixL().solve(half.transpose());
+        const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> m_es(0.5 * (M + M.transpose()));
+        const Eigen::MatrixXd V = pooled.matrixU().solve(Eigen::MatrixXd(m_es.eigenvectors().rowwise().reverse()));
+        const Eigen::VectorXd lambda = m_es.eigenvalues().reverse().cwiseMax(0.0) / df_within;
+        const Eigen::MatrixXd Z = Xs * V;
+        const Eigen::Index s = std::min<Eigen::Index>(r, static_cast<Eigen::Index>(G) - 1);
+        TableOutput can;
+        can.key = "canonical";
+        can.title = "Discriminant Functions";
+        can.headers = {"Function", "Eigenvalue", "Relative %", "Canonical Correlation", "Wilks' Lambda",
+                       "Chi-Square", "Df", "P-Value"};
+        for (Eigen::Index j = 0; j < s; ++j) {
+            double log_wilks = 0.0;
+            for (Eigen::Index l = j; l < s; ++l) log_wilks -= std::log1p(lambda(l));
+            const double chi2 = -(static_cast<double>(n) - 1.0 - 0.5 * static_cast<double>(r + static_cast<Eigen::Index>(G))) * log_wilks;
+            const Eigen::Index df = (r - j) * (static_cast<Eigen::Index>(G) - 1 - j);
+            can.rows.push_back({static_cast<int64_t>(j + 1), lambda(j), 100.0 * lambda(j) / lambda.head(s).sum(),
+                                std::sqrt(lambda(j) / (1.0 + lambda(j))), std::exp(log_wilks), chi2,
+                                static_cast<int64_t>(df), upper_chi2_p(chi2, static_cast<double>(df))});
+        }
 
         PlotSpec pl;
         pl.key = "lda_plot";
         pl.title = "Linear Discriminant Projection";
         pl.kind = PlotKind::Scatter;
         pl.x_label = "LD1";
-        pl.y_label = (p >= 2) ? "LD2" : "Index";
+        pl.y_label = (r >= 2) ? "LD2" : "Index";
         for (size_t g = 0; g < G; ++g) {
             PlotSeries gs;
             gs.name = cxy.classes[g];
@@ -839,18 +981,19 @@ public:
             for (Eigen::Index i = 0; i < n; ++i) {
                 if (cxy.y_idx[static_cast<size_t>(i)] == static_cast<int>(g)) {
                     gs.x.push_back(Z(i, 0));
-                    gs.y.push_back(p >= 2 ? Z(i, 1) : static_cast<double>(i));
+                    gs.y.push_back(r >= 2 ? Z(i, 1) : static_cast<double>(i));
                 }
             }
             pl.series.push_back(std::move(gs));
         }
 
-        ProcedureOutput out;
         out.procedure_id = "DISCRIM";
         out.title = "Linear Discriminant Analysis — " + cxy.y_name;
         out.scalars["accuracy"] = acc;
         out.scalars["n_groups"] = static_cast<double>(G);
+        out.scalars["eigenvalue_1"] = lambda(0);
         out.tables.push_back(std::move(mu_t));
+        out.tables.push_back(std::move(can));
         out.tables.push_back(std::move(fn_t));
         out.tables.push_back(std::move(cm));
         out.plots.push_back(std::move(pl));
@@ -900,30 +1043,38 @@ public:
         if (!mres) return mres.error();
         const auto& m = mres.value();
         const Eigen::Index n = m.X.rows();
-        const Eigen::Index px = static_cast<Eigen::Index>(x_names.size());
-        const Eigen::Index py = static_cast<Eigen::Index>(y_names.size());
+        const Eigen::Index kx = static_cast<Eigen::Index>(x_names.size());
+        const Eigen::Index ky = static_cast<Eigen::Index>(y_names.size());
 
-        const Standardization sx = standardize_matrix(m.X.leftCols(px));
-        const Standardization sy = standardize_matrix(m.X.rightCols(py));
-        const double df_n = static_cast<double>(std::max<Eigen::Index>(1, n - 1));
-        Eigen::MatrixXd Sxx = (sx.Z.transpose() * sx.Z) / df_n;
-        Eigen::MatrixXd Syy = (sy.Z.transpose() * sy.Z) / df_n;
-        Eigen::MatrixXd Sxy = (sx.Z.transpose() * sy.Z) / df_n;
-
-        auto inv_sqrt = [](const Eigen::MatrixXd& A) -> Eigen::MatrixXd {
-            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(A);
-            Eigen::VectorXd ev = es.eigenvalues().cwiseMax(1e-10).cwiseSqrt().cwiseInverse();
-            return es.eigenvectors() * ev.asDiagonal() * es.eigenvectors().transpose();
+        // Each set is standardised and reduced to independent variables. With Z = Q R the canonical
+        // correlations are the singular values of Qx'Qy, and R^-1 maps back to coefficients.
+        const Design dx = make_design(m.X.leftCols(kx));
+        const Design dy = make_design(m.X.rightCols(ky));
+        const Eigen::Index px = dx.rank - 1;
+        const Eigen::Index py = dy.rank - 1;
+        if (px == 0 || py == 0) {
+            return invalid_argument(std::string("CANONICAL: every variable of ") + (px == 0 ? "Set1" : "Set2") + " is constant.");
+        }
+        struct Factor {
+            Eigen::MatrixXd Q;
+            Eigen::MatrixXd Rinv;
         };
-        Eigen::MatrixXd Sxx_is = inv_sqrt(Sxx);
-        Eigen::MatrixXd Syy_is = inv_sqrt(Syy);
-        Eigen::MatrixXd K = Sxx_is * Sxy * Syy_is;
-        Eigen::JacobiSVD<Eigen::MatrixXd> svd(K, Eigen::ComputeThinU | Eigen::ComputeThinV);
+        const auto factor = [&](const Design& d) {
+            const Eigen::Index k = d.rank - 1;
+            const Eigen::HouseholderQR<Eigen::MatrixXd> qr(d.Z.rightCols(k));
+            Factor f;
+            f.Q = qr.householderQ() * Eigen::MatrixXd::Identity(n, k);
+            f.Rinv = qr.matrixQR().topRows(k).triangularView<Eigen::Upper>().solve(Eigen::MatrixXd::Identity(k, k));
+            return f;
+        };
+        const Factor fx = factor(dx);
+        const Factor fy = factor(dy);
+        const Eigen::JacobiSVD<Eigen::MatrixXd> svd(fx.Q.transpose() * fy.Q, Eigen::ComputeThinU | Eigen::ComputeThinV);
         const Eigen::VectorXd r = svd.singularValues().cwiseMin(1.0).cwiseMax(0.0);
         const Eigen::Index nc = r.size();
-
-        Eigen::MatrixXd A = Sxx_is * svd.matrixU();
-        Eigen::MatrixXd B = Syy_is * svd.matrixV();
+        const double root = std::sqrt(static_cast<double>(n - 1));
+        const Eigen::MatrixXd A = root * fx.Rinv * svd.matrixU();
+        const Eigen::MatrixXd B = root * fy.Rinv * svd.matrixV();
 
         TableOutput ct;
         ct.key = "correlations";
@@ -931,14 +1082,15 @@ public:
         ct.headers = {"Number", "Eigenvalue (r²)", "Canonical Corr (r)", "Wilks' Lambda", "Chi-Square", "Df", "P-Value"};
         for (Eigen::Index k = 0; k < nc; ++k) {
             double lam = 1.0;
-            for (Eigen::Index j = k; j < nc; ++j) lam *= std::max(1e-12, 1.0 - r(j) * r(j));
-            const double bart = -(static_cast<double>(n - 1) - 0.5 * static_cast<double>(px + py + 1)) * safe_log(lam);
+            for (Eigen::Index j = k; j < nc; ++j) lam *= 1.0 - r(j) * r(j);
+            if (lam < 1e-14) lam = 0.0;  // perfect correlation up to rounding
+            const double bart = -(static_cast<double>(n - 1) - 0.5 * static_cast<double>(px + py + 1)) * std::log(lam);
             const double df = static_cast<double>((px - k) * (py - k));
             ct.rows.push_back({static_cast<int64_t>(k + 1), r(k) * r(k), r(k), lam, bart, static_cast<int64_t>(df), upper_chi2_p(bart, df)});
         }
 
         auto make_coef_t = [&](const std::string& key, const std::string& title,
-                               const std::vector<std::string>& names, const Eigen::MatrixXd& C) {
+                               const std::vector<std::string>& names, const Design& d, const Eigen::MatrixXd& C) {
             TableOutput t;
             t.key = key;
             t.title = title;
@@ -946,7 +1098,11 @@ public:
             for (Eigen::Index k = 0; k < nc; ++k) t.headers.push_back("CV" + std::to_string(k + 1));
             for (size_t i = 0; i < names.size(); ++i) {
                 std::vector<CellValue> row = {names[i]};
-                for (Eigen::Index k = 0; k < nc; ++k) row.push_back(C(static_cast<Eigen::Index>(i), k));
+                const auto at = std::find(d.kept.begin(), d.kept.end(), static_cast<Eigen::Index>(i));
+                for (Eigen::Index k = 0; k < nc; ++k) {
+                    if (at == d.kept.end()) row.push_back(std::monostate{});
+                    else row.push_back(C(static_cast<Eigen::Index>(at - d.kept.begin()), k));
+                }
                 t.rows.push_back(std::move(row));
             }
             return t;
@@ -955,11 +1111,15 @@ public:
         ProcedureOutput out;
         out.procedure_id = "CANONICAL";
         out.title = "Canonical Correlation Analysis";
+        for (const auto& [d, names] : {std::pair{&dx, &x_names}, std::pair{&dy, &y_names}}) {
+            const std::string alias = aliased_warning(d->aliased, with_constant(*names));
+            if (!alias.empty()) out.warnings.push_back(alias);
+        }
         out.scalars["canonical_r1"] = nc > 0 ? r(0) : 0.0;
         out.scalars["canonical_r1_sq"] = nc > 0 ? r(0) * r(0) : 0.0;
         out.tables.push_back(std::move(ct));
-        out.tables.push_back(make_coef_t("coef_x", "Standardized Coefficients for Set 1", x_names, A));
-        out.tables.push_back(make_coef_t("coef_y", "Standardized Coefficients for Set 2", y_names, B));
+        out.tables.push_back(make_coef_t("coef_x", "Standardized Coefficients for Set 1", x_names, dx, A));
+        out.tables.push_back(make_coef_t("coef_y", "Standardized Coefficients for Set 2", y_names, dy, B));
         out.analysis_summary = out.title + ": First canonical correlation r1 = " + fmt_num(nc > 0 ? r(0) : 0.0, 4);
         job.report_progress(1.0, "Done");
         return out;
@@ -1005,8 +1165,8 @@ public:
         for (size_t i = 0; i < nrows; ++i) {
             if (req.is_row_excluded(i)) continue;
             if (cr.value()->is_missing(i) || cc.value()->is_missing(i)) continue;
-            std::string rv = cr.value()->as_string(i);
-            std::string cv = cc.value()->as_string(i);
+            std::string rv = category_label(*cr.value(), i);
+            std::string cv = category_label(*cc.value(), i);
             rset.insert(rv);
             cset.insert(cv);
             pairs.emplace_back(std::move(rv), std::move(cv));
@@ -1017,6 +1177,10 @@ public:
         const Eigen::Index C = static_cast<Eigen::Index>(clbls.size());
         if (R < 2 || C < 2 || pairs.empty()) {
             return st::core::make_error(st::core::ErrorCode::InsufficientData, "CORRESP requires at least a 2x2 contingency table.");
+        }
+        if (std::min(R, C) > 1000 || R * C > 4000000) {
+            return invalid_argument("CORRESP: a table of " + std::to_string(R) + " x " + std::to_string(C) +
+                                    " categories is too large. Are both variables categorical?");
         }
         std::unordered_map<std::string, Eigen::Index> rm, cm;
         for (Eigen::Index i = 0; i < R; ++i) rm[rlbls[static_cast<size_t>(i)]] = i;
@@ -1155,7 +1319,7 @@ public:
             std::vector<std::string> rec;
             for (const auto* c : cols) {
                 if (c->is_missing(r)) { ok = false; break; }
-                rec.push_back(c->as_string(r));
+                rec.push_back(category_label(*c, r));
             }
             if (ok) rows_data.push_back(std::move(rec));
         }
@@ -1175,24 +1339,32 @@ public:
             }
         }
         const Eigen::Index n = static_cast<Eigen::Index>(rows_data.size());
-        Eigen::MatrixXd Z = Eigen::MatrixXd::Zero(n, total_cats);
-        for (Eigen::Index i = 0; i < n; ++i) {
-            for (size_t q = 0; q < cols.size(); ++q) {
-                Z(i, maps[q][rows_data[static_cast<size_t>(i)][q]]) = 1.0;
-            }
+        const Eigen::Index Qn = static_cast<Eigen::Index>(cols.size());
+        if (total_cats > 1500) {
+            return invalid_argument("MCORRESP: " + std::to_string(total_cats) +
+                                    " categories in total are too many (limit 1500). Are all variables categorical?");
         }
-        const double Q = static_cast<double>(cols.size());
-        Eigen::MatrixXd P = Z / (static_cast<double>(n) * Q);
-        Eigen::VectorXd r_mass = P.rowwise().sum();
-        Eigen::VectorXd c_mass = P.colwise().sum();
-        Eigen::VectorXd dr = r_mass.cwiseMax(1e-12).cwiseSqrt().cwiseInverse();
-        Eigen::VectorXd dc = c_mass.cwiseMax(1e-12).cwiseSqrt().cwiseInverse();
-        Eigen::MatrixXd S = dr.asDiagonal() * (P - r_mass * c_mass.transpose()) * dc.asDiagonal();
-        Eigen::JacobiSVD<Eigen::MatrixXd> svd(S, Eigen::ComputeThinU | Eigen::ComputeThinV);
-        const Eigen::Index ndim = std::max<Eigen::Index>(1, std::min<Eigen::Index>(5, total_cats - static_cast<Eigen::Index>(Q)));
-        Eigen::VectorXd ev = svd.singularValues().head(ndim).array().square().matrix();
-        const double tot_inert = std::max(ev.sum(), 1e-15);
-        Eigen::MatrixXd ccoord = dc.asDiagonal() * svd.matrixV().leftCols(ndim) * svd.singularValues().head(ndim).asDiagonal();
+        if (total_cats == Qn) return invalid_argument("MCORRESP: every variable has a single category.");
+        // The indicator matrix Z has row masses 1/n, so S'S follows from the Burt table Z'Z and
+        // the n x J matrix itself is never formed.
+        Eigen::MatrixXd burt = Eigen::MatrixXd::Zero(total_cats, total_cats);
+        for (const auto& rec : rows_data) {
+            std::vector<Eigen::Index> at(cols.size());
+            for (size_t q = 0; q < cols.size(); ++q) at[q] = maps[q][rec[q]];
+            for (Eigen::Index a : at) for (Eigen::Index b : at) burt(a, b) += 1.0;
+        }
+        const double Q = static_cast<double>(Qn);
+        const Eigen::VectorXd c_mass = burt.diagonal() / (static_cast<double>(n) * Q);
+        const Eigen::VectorXd dc = c_mass.cwiseSqrt().cwiseInverse();
+        const Eigen::MatrixXd SS =
+            dc.asDiagonal() * (burt / (static_cast<double>(n) * Q * Q) - c_mass * c_mass.transpose()) * dc.asDiagonal();
+        const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(SS);
+        const Eigen::Index ndim = std::min<Eigen::Index>({5, total_cats - Qn, n - 1});
+        const Eigen::VectorXd ev = es.eigenvalues().reverse().head(ndim).cwiseMax(0.0);
+        const Eigen::VectorXd sv = ev.cwiseSqrt();
+        const double tot_inert = static_cast<double>(total_cats) / Q - 1.0;  // trace of S'S
+        const Eigen::MatrixXd vectors = es.eigenvectors().rowwise().reverse();
+        const Eigen::MatrixXd ccoord = dc.asDiagonal() * vectors.leftCols(ndim) * sv.asDiagonal();
 
         TableOutput it;
         it.key = "inertia";
@@ -1202,8 +1374,9 @@ public:
         for (Eigen::Index d = 0; d < ndim; ++d) {
             const double pct = 100.0 * ev(d) / tot_inert;
             cum += pct;
-            it.rows.push_back({static_cast<int64_t>(d + 1), svd.singularValues()(d), ev(d), pct, cum});
+            it.rows.push_back({static_cast<int64_t>(d + 1), sv(d), ev(d), pct, cum});
         }
+        it.footnotes.push_back("Percentages of the total inertia over all " + std::to_string(total_cats - Qn) + " dimensions.");
         TableOutput ct;
         ct.key = "categories";
         ct.title = "Category Coordinates";
@@ -1276,45 +1449,74 @@ public:
         if (!mres) return mres.error();
         const auto& m = mres.value();
         const Eigen::Index n = m.X.rows();
+        const Eigen::Index p = m.X.cols();
         const int dim = std::clamp(req.option_int("dimensions", 2), 2, std::min(5, static_cast<int>(n) - 1));
         const std::string metric = to_lower_str(req.option_str("metric", "euclidean"));
-
-        Eigen::MatrixXd D = Eigen::MatrixXd::Zero(n, n);
-        for (Eigen::Index i = 0; i < n; ++i) {
-            for (Eigen::Index j = i + 1; j < n; ++j) {
-                Eigen::VectorXd dvec = (m.X.row(i) - m.X.row(j)).transpose();
-                const double d = (metric == "manhattan") ? dvec.cwiseAbs().sum() : dvec.norm();
-                D(i, j) = D(j, i) = d;
-            }
+        if (metric != "euclidean" && metric != "manhattan") {
+            return invalid_argument("MDS: unknown metric \"" + metric + "\".");
         }
-        // Double centering: B = -0.5 * H * D^2 * H
-        Eigen::MatrixXd D2 = D.array().square().matrix();
-        Eigen::MatrixXd H = Eigen::MatrixXd::Identity(n, n) - Eigen::MatrixXd::Constant(n, n, 1.0 / static_cast<double>(n));
-        Eigen::MatrixXd B = -0.5 * H * D2 * H;
+        const bool manhattan = metric == "manhattan";
+        constexpr Eigen::Index kMaxManhattan = 2000;
+        constexpr Eigen::Index kMaxStress = 20000;
+        if (manhattan && n > kMaxManhattan) {
+            return invalid_argument("MDS with the manhattan metric needs an n x n distance matrix and supports up to " +
+                                    std::to_string(kMaxManhattan) + " observations, found " + std::to_string(n) +
+                                    ". Use the euclidean metric or fewer rows.");
+        }
+        const Eigen::MatrixXd Xc = m.X.rowwise() - m.X.colwise().mean();
+        if (!(Xc.cwiseAbs().maxCoeff() > 1e-13 * m.X.cwiseAbs().maxCoeff())) {
+            return invalid_argument("MDS: all observations are identical.");
+        }
+        const Eigen::MatrixXd P = m.X.transpose();  // one observation per column
+        const auto distance = [&](Eigen::Index i, Eigen::Index j) {
+            return manhattan ? (P.col(i) - P.col(j)).lpNorm<1>() : (P.col(i) - P.col(j)).norm();
+        };
 
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(B);
-        Eigen::VectorXd evals = es.eigenvalues().reverse();
-        Eigen::MatrixXd evecs = es.eigenvectors().rowwise().reverse();
-        double pos_sum = 0.0;
-        for (Eigen::Index j = 0; j < n; ++j) if (evals(j) > 0.0) pos_sum += evals(j);
-        pos_sum = std::max(pos_sum, 1e-15);
-
+        Eigen::VectorXd evals = Eigen::VectorXd::Zero(std::max<Eigen::Index>(dim, manhattan ? n : p));
         Eigen::MatrixXd coords = Eigen::MatrixXd::Zero(n, dim);
-        for (int d = 0; d < dim; ++d) {
-            coords.col(d) = evecs.col(d) * std::sqrt(std::max(0.0, evals(d)));
+        if (manhattan) {
+            // Double centering: B = -0.5 * H * D^2 * H
+            Eigen::MatrixXd B(n, n);
+            for (Eigen::Index i = 0; i < n; ++i) {
+                if (job.is_cancelled()) return cancelled_error();
+                for (Eigen::Index j = 0; j <= i; ++j) B(i, j) = B(j, i) = std::pow(distance(i, j), 2);
+            }
+            const Eigen::VectorXd row_mean = B.rowwise().mean();
+            const double mean = row_mean.mean();
+            B.colwise() -= row_mean;
+            B.rowwise() -= row_mean.transpose();
+            B.array() += mean;
+            B *= -0.5;
+            const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(B);
+            evals = es.eigenvalues().reverse();
+            for (int d = 0; d < dim; ++d) {
+                coords.col(d) = es.eigenvectors().col(n - 1 - d) * std::sqrt(std::max(0.0, evals(d)));
+            }
+        } else {
+            // For Euclidean distances B = Xc Xc', whose nonzero eigenvalues are those of the p x p
+            // matrix Xc'Xc; the coordinates are the principal component scores.
+            const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Xc.transpose() * Xc);
+            evals.head(p) = es.eigenvalues().reverse().cwiseMax(0.0);
+            for (int d = 0; d < std::min<Eigen::Index>(dim, p); ++d) coords.col(d) = Xc * es.eigenvectors().col(p - 1 - d);
         }
+        const double pos_sum = evals.cwiseMax(0.0).sum();
 
         // Kruskal's Stress-1
-        double num = 0.0, den = 0.0;
-        for (Eigen::Index i = 0; i < n; ++i) {
-            for (Eigen::Index j = i + 1; j < n; ++j) {
-                const double dhat = (coords.row(i) - coords.row(j)).norm();
-                const double diff = D(i, j) - dhat;
-                num += diff * diff;
-                den += D(i, j) * D(i, j);
+        double stress = kNaN;
+        if (n <= kMaxStress) {
+            const Eigen::MatrixXd Ct = coords.transpose();
+            double num = 0.0, den = 0.0;
+            for (Eigen::Index i = 0; i < n; ++i) {
+                if (job.is_cancelled()) return cancelled_error();
+                for (Eigen::Index j = i + 1; j < n; ++j) {
+                    const double dij = distance(i, j);
+                    const double diff = dij - (Ct.col(i) - Ct.col(j)).norm();
+                    num += diff * diff;
+                    den += dij * dij;
+                }
             }
+            stress = std::sqrt(num / den);
         }
-        const double stress = (den > 1e-15) ? std::sqrt(num / den) : 0.0;
 
         TableOutput et;
         et.key = "eigenvalues";
@@ -1326,7 +1528,12 @@ public:
 
         TableOutput ct;
         ct.key = "coordinates";
-        ct.title = "MDS Configuration Coordinates (First 50)";
+        ct.title = n > 50 ? "MDS Configuration Coordinates (First 50 of " + std::to_string(n) + ")"
+                          : std::string("MDS Configuration Coordinates");
+        if (n > kMaxStress) {
+            et.footnotes.push_back("Stress compares all pairs of observations and is not computed for more than " +
+                                   std::to_string(kMaxStress) + " observations.");
+        }
         ct.headers.push_back("Row");
         for (int d = 0; d < dim; ++d) ct.headers.push_back("Dim " + std::to_string(d + 1));
         for (Eigen::Index i = 0; i < std::min<Eigen::Index>(n, 50); ++i) {
@@ -1363,6 +1570,37 @@ public:
     }
 };
 
+struct RoystonH {
+    double h{kNaN};
+    double df{kNaN};
+    double p{kNaN};
+};
+
+// Royston's (1983) H: the Shapiro-Wilk P-values are turned into chi-square(1) scores and their
+// average is referred to a chi-square whose degrees of freedom allow for the correlation of the
+// variables. cross is Z'Z of the standardised data. The approximation covers n = 4 to 2000.
+RoystonH royston_h(const std::vector<double>& sw_p, const Eigen::MatrixXd& cross, Eigen::Index n) {
+    RoystonH out;
+    if (n < 4 || n > 2000) return out;
+    const double p = static_cast<double>(sw_p.size());
+    double sum = 0.0;
+    for (double pv : sw_p) sum += pv > 0.0 ? std::pow(normal_quantile(0.5 * pv), 2) : std::numeric_limits<double>::infinity();
+    const double ln = std::log(static_cast<double>(n));
+    constexpr double mu = 0.715;
+    const double nu = 0.21364 + 0.015124 * ln * ln - 0.0018034 * ln * ln * ln;
+    double c = 0.0;  // mean correlation of the scores
+    for (Eigen::Index i = 0; i < cross.rows(); ++i) {
+        for (Eigen::Index j = 0; j < i; ++j) {
+            const double r = std::clamp(cross(i, j) / std::sqrt(cross(i, i) * cross(j, j)), -1.0, 1.0);
+            c += std::pow(r, 5) * (1.0 - mu / nu * std::pow(1.0 - r, mu)) * 2.0 / (p * (p - 1.0));
+        }
+    }
+    out.df = p / (1.0 + (p - 1.0) * c);
+    out.h = out.df * sum / p;
+    out.p = upper_chi2_p(out.h, out.df);
+    return out;
+}
+
 // =============================================================================
 // 29. MVNORM — Multivariate Normality Test (Mardia's Skewness & Kurtosis)
 // =============================================================================
@@ -1370,7 +1608,7 @@ class MvnormProcedure final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("MVNORM", "Multivariate Normality Test", "Relate/Multivariate Methods/Multivariate Normality",
-                         "Tests multivariate normality using Mardia's skewness and kurtosis tests with Mahalanobis D² chi-square Q-Q plot.",
+                         "Tests multivariate normality using Royston's H test and Mardia's skewness and kurtosis tests with Mahalanobis D² chi-square Q-Q plot.",
                          {"multivariate normality", "mardia", "mahalanobis", "QQ"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -1379,6 +1617,8 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"tests", "Mardia's Multivariate Normality Tests", OutputKind::Table, true, {}},
+            {"shapiro_wilk", "Shapiro-Wilk Tests by Variable", OutputKind::Table, true, {}},
+            {"royston", "Royston's H Test", OutputKind::Table, true, {}},
             {"qq_plot", "Mahalanobis D² Chi-Square Q-Q Plot", OutputKind::Plot, true, {}}
         };
     }
@@ -1395,14 +1635,41 @@ public:
         const double nd = static_cast<double>(n);
         const double pd = static_cast<double>(p);
 
-        Eigen::MatrixXd Xc = m.X.rowwise() - m.X.colwise().mean();
-        Eigen::MatrixXd S = (Xc.transpose() * Xc) / nd; // MLE covariance for Mardia
-        Eigen::MatrixXd Sinv = pseudoinverse(S, 1e-10);
-        Eigen::MatrixXd G = Xc * Sinv * Xc.transpose(); // n x n Mahalanobis inner products
+        if (n <= p) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "MVNORM needs more observations than variables; found " + std::to_string(n) +
+                                            " observations of " + std::to_string(p) + " variables.");
+        }
+        if (p > 60) return invalid_argument("MVNORM supports up to 60 variables, found " + std::to_string(p) + ".");
+        const Design d = make_design(m.X);
+        if (d.deficient()) {
+            std::vector<std::string> redundant;
+            for (Eigen::Index j = 0; j < p; ++j) {
+                if (d.aliased[static_cast<size_t>(j + 1)]) redundant.push_back(m.names[static_cast<size_t>(j)]);
+            }
+            return st::core::make_error(st::core::ErrorCode::SingularMatrix,
+                                        "MVNORM: the covariance matrix is singular because these variables are constant "
+                                        "or combinations of the others: " + join_names(redundant) + ". Remove them.");
+        }
+        // Whitened data: n x p with identity (maximum likelihood) covariance.
+        const Eigen::HouseholderQR<Eigen::MatrixXd> qr(d.Z.rightCols(p));
+        const Eigen::MatrixXd Y = std::sqrt(nd) * (qr.householderQ() * Eigen::MatrixXd::Identity(n, p));
 
-        // Mardia's b1,p (skewness) and b2,p (kurtosis)
-        const double b1p = G.array().cube().sum() / (nd * nd);
-        Eigen::VectorXd d2 = G.diagonal().cwiseMax(0.0);
+        // Mardia's b1,p (skewness) is the sum of squared third moments of the whitened data, and
+        // b2,p (kurtosis) the mean fourth power of the distance; no n x n matrix is needed.
+        double b1p = 0.0;
+        for (Eigen::Index i = 0; i < p; ++i) {
+            if (job.is_cancelled()) return cancelled_error();
+            for (Eigen::Index j = i; j < p; ++j) {
+                const Eigen::VectorXd yy = Y.col(i).cwiseProduct(Y.col(j));
+                for (Eigen::Index k = j; k < p; ++k) {
+                    const double moment = yy.dot(Y.col(k)) / nd;
+                    const double orderings = (i == j && j == k) ? 1.0 : (i == j || j == k) ? 3.0 : 6.0;
+                    b1p += orderings * moment * moment;
+                }
+            }
+        }
+        const Eigen::VectorXd d2 = Y.rowwise().squaredNorm();
         const double b2p = d2.array().square().sum() / nd;
 
         const double skew_stat = (nd / 6.0) * b1p;
@@ -1418,6 +1685,27 @@ public:
         tt.headers = {"Test", "Coefficient", "Statistic", "Df", "P-Value"};
         tt.rows.push_back({"Mardia Skewness (b1,p)", b1p, skew_stat, static_cast<int64_t>(skew_df), skew_p});
         tt.rows.push_back({"Mardia Kurtosis (b2,p)", b2p, kurt_z, std::monostate{}, kurt_p});
+
+        TableOutput sw;
+        sw.key = "shapiro_wilk";
+        sw.title = "Shapiro-Wilk Tests by Variable";
+        sw.headers = {"Variable", "Mean", "Standard Deviation", "W", "P-Value"};
+        std::vector<double> sw_p;
+        for (Eigen::Index j = 0; j < p; ++j) {
+            const auto test = shapiro_wilk_test(eigen_to_vec(m.X.col(j)));
+            sw.rows.push_back({m.names[static_cast<size_t>(j)], d.center(j), d.scale(j), test.statistic, test.p_value});
+            sw_p.push_back(test.p_value);
+        }
+        if (n > 5000) sw.footnotes.push_back("The Shapiro-Wilk test is not available for more than 5000 observations.");
+
+        const RoystonH royston = royston_h(sw_p, d.Z.rightCols(p).transpose() * d.Z.rightCols(p), n);
+        TableOutput rt;
+        rt.key = "royston";
+        rt.title = "Royston's H Test of Multivariate Normality";
+        rt.headers = {"Test", "Statistic", "Equivalent Df", "P-Value"};
+        rt.rows.push_back({"Royston's H", royston.h, royston.df, royston.p});
+        rt.footnotes.push_back("Combines the Shapiro-Wilk tests of the variables (Royston 1983).");
+        if (std::isnan(royston.p)) rt.footnotes.push_back("Not available: the test needs 4 to 2000 observations.");
 
         // Chi-square Q-Q plot
         std::vector<double> d2_sorted = eigen_to_vec(d2);
@@ -1454,14 +1742,20 @@ public:
         ProcedureOutput out;
         out.procedure_id = "MVNORM";
         out.title = "Multivariate Normality Test";
+        out.scalars["royston_h"] = royston.h;
+        out.scalars["royston_df"] = royston.df;
+        out.scalars["royston_pvalue"] = royston.p;
         out.scalars["mardia_skewness"] = b1p;
         out.scalars["skewness_pvalue"] = skew_p;
         out.scalars["mardia_kurtosis"] = b2p;
         out.scalars["kurtosis_pvalue"] = kurt_p;
-        out.alert_status = (skew_p < 0.05 || kurt_p < 0.05) ? "warning" : "ok";
+        out.alert_status = (skew_p < 0.05 || kurt_p < 0.05 || royston.p < 0.05) ? "warning" : "ok";
         out.tables.push_back(std::move(tt));
+        out.tables.push_back(std::move(sw));
+        out.tables.push_back(std::move(rt));
         out.plots.push_back(std::move(qq));
-        out.analysis_summary = out.title + ": Skewness p = " + fmt_num(skew_p, 4) +
+        out.analysis_summary = out.title + (std::isnan(royston.p) ? std::string(": ") : ": Royston p = " + fmt_num(royston.p, 4) + ", ") +
+                               "Skewness p = " + fmt_num(skew_p, 4) +
                                ", Kurtosis p = " + fmt_num(kurt_p, 4);
         job.report_progress(1.0, "Done");
         return out;

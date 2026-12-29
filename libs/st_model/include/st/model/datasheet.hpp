@@ -64,7 +64,8 @@ public:
     [[nodiscard]] Datasheet& active_sheet() { return sheets_[active_sheet_]; }
     [[nodiscard]] const Datasheet& active_sheet() const { return sheets_[active_sheet_]; }
 
-    // Resolve "col" (active sheet) or "A.col" (specific sheet). Case-insensitive.
+    // Case-insensitive. Tries the literal name on the active sheet, then "A.col" as a column of
+    // sheet A, then the literal name on the other sheets.
     [[nodiscard]] const Column* resolve_column(std::string_view qualified_name,
                                                std::size_t* out_sheet = nullptr) const noexcept;
     [[nodiscard]] Column* resolve_column_mut(std::string_view qualified_name,

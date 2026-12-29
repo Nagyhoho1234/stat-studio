@@ -6,6 +6,7 @@
 #include "st/core/job.hpp"
 #include "st/core/types.hpp"
 #include "st/engine/output.hpp"
+#include "st/engine/procedure.hpp"
 #include "st/engine/registry.hpp"
 #include "st/model/datasheet.hpp"
 #include "st/model/session.hpp"
@@ -21,7 +22,8 @@ struct ScriptExecutionResult {
     std::vector<st::engine::ProcedureOutput> outputs;
     std::vector<std::string> log;
     int procedures_run{0};
-    int errors{0};
+    int errors{0};    // invalid values, unknown inputs, failed or skipped steps
+    int warnings{0};  // ignored tags and warnings of the procedures (see log)
 };
 
 // Optional callback for loading external data sources referenced by <data Source="..."/>.
@@ -39,14 +41,20 @@ using ProcedureRunnerCallback =
 
 // Parse and execute a STATGRAPHICS-compatible XML script against the given session
 // and procedure registry. Updates session globals, graphics profile, loaded sheets,
-// saved result columns, run log, and analysis instances.
+// saved result columns, run log, and analysis instances. Changes to sheets go through
+// Session::execute, so they can be undone.
+//
+// PYTHON_EXEC and R_EXEC run only when the caller passes a policy that allows it;
+// nothing in the XML can grant that. Otherwise they are added to the session without
+// being run or passed to proc_runner, with a warning in the log and an output that says so.
 st::core::Result<ScriptExecutionResult> execute_xml_script(
     std::string_view xml_text,
     st::model::Session& session,
     const st::engine::ProcedureRegistry& registry,
     st::core::JobContext& job,
     DataLoaderCallback data_loader = {},
-    ProcedureRunnerCallback proc_runner = {});
+    ProcedureRunnerCallback proc_runner = {},
+    const st::engine::ExternalCodePolicy& external_code = {});
 
 // Serialize a Session's globals, graphics profile, data sources, and analyses
 // into STATGRAPHICS-compatible XML script text.

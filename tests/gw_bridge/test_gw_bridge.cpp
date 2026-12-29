@@ -435,3 +435,94 @@ TEST_CASE("Import real geostat-workbench sample .gwproj if present", "[gw_bridge
     REQUIRE(datasets.has_value());
     REQUIRE(datasets->size() == summary->dataset_count);
 }
+
+TEST_CASE("gwproj export never replaces a project with other contents", "[gw_bridge][gwproj]") {
+    TempDir tmp("gwproj_refuse");
+    Datasheet sheet("Assays");
+    sheet.add_column(Column::make_numeric("Cu", {1.0, 2.0}));
+    sheet.add_column(Column::make_text("Hole", {"a", "b"}));
+    CHECK(st::gw_bridge::gwproj_skipped_columns(sheet) == std::vector<std::string>{"Hole"});
+
+    // A workbench project ("app" holds its version number there).
+    const fs::path foreign = tmp.path / "foreign.gwproj";
+    const std::string original = R"({"app":"0.1.0","format":"gwproj","name":"Mine","objects":[],"version":1})";
+    write_text_file(foreign / "project.json", original);
+    const auto r = st::gw_bridge::export_datasheet_to_gwproj(sheet, foreign);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == st::core::ErrorCode::InvalidArgument);
+    const auto bytes = read_raw_file(foreign / "project.json");
+    CHECK(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()) == original);
+    CHECK_FALSE(fs::exists(foreign / "data"));
+
+    const fs::path broken = tmp.path / "broken.gwproj";
+    write_text_file(broken / "project.json", "{oops");
+    CHECK_FALSE(st::gw_bridge::export_datasheet_to_gwproj(sheet, broken).has_value());
+
+    // The same datasheet may be exported again; a second datasheet may not push it out.
+    const fs::path own = tmp.path / "own.gwproj";
+    REQUIRE(st::gw_bridge::export_datasheet_to_gwproj(sheet, own, "P").has_value());
+    sheet.columns[0].numeric[0] = 9.0;
+    REQUIRE(st::gw_bridge::export_datasheet_to_gwproj(sheet, own, "P").has_value());
+    CHECK(st::gw_bridge::import_gwproj_datasets(own)->at(0).columns[0].numeric[0] == 9.0);
+    Datasheet second("Other");
+    second.add_column(Column::make_numeric("v", {1.0}));
+    CHECK_FALSE(st::gw_bridge::export_datasheet_to_gwproj(second, own, "P").has_value());
+    CHECK(st::gw_bridge::import_gwproj_datasets(own)->size() == 1);
+
+    Datasheet bad("Bad");  // a name that is not UTF-8 is an error, not an exception
+    bad.add_column(Column::make_numeric("\xE9", {1.0}));
+    CHECK_FALSE(st::gw_bridge::write_gwcol(bad, tmp.path / "bad.gwcol").has_value());
+}
+
+TEST_CASE("gwproj version fields beyond 32 bits are not truncated", "[gw_bridge][errors]") {
+    TempDir tmp("gwproj_version");
+    for (const char* version : {"4294967297", "18446744073709551615"}) {
+        INFO(version);
+        write_text_file(tmp.path / "project.json",
+                        std::string(R"({"format":"gwproj","name":"F","objects":[],"version":)") + version + "}");
+        const auto r = st::gw_bridge::inspect_gwproj(tmp.path);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().code == st::core::ErrorCode::UnsupportedFormat);
+    }
+}
+
+TEST_CASE("gwproj import prefers the metadata of a newer sidecar", "[gw_bridge][gwproj]") {
+    // Rule of the workbench's persistence.cpp: sidecars are written first, so a revision that
+    // differs from the object file's means an interrupted save, and the sidecar's meta wins.
+    TempDir tmp("gwproj_sidecar");
+    const std::string id = "11111111-1111-4111-8111-111111111111";
+    write_text_file(tmp.path / "project.json",
+                    R"({"app":"0.1.0","format":"gwproj","name":"S","objects":[")" + id + R"("],"version":1})");
+    const auto write_project = [&](int sidecar_revision) {
+        write_text_file(tmp.path / "objects" / (id + ".json"),
+                        json{{"id", id}, {"kind", "dataset"}, {"name", "D"}, {"revision", 4},
+                             {"schema_version", 1},
+                             {"payload", {{"roles", {{"x", {0}}}}, {"weights", json::array()}}}}
+                            .dump());
+        json header{{"rows", 1}, {"dtype", "f64le"},
+                    {"columns", json::array({json{{"name", "a"}}, json{{"name", "b"}}})},
+                    {"meta", {{"roles", {{"x", {1}}}}}}};
+        if (sidecar_revision > 0) header["revision"] = sidecar_revision;
+        std::string text = header.dump();
+        std::string file("GWCOL\0\1\0", 8);
+        for (unsigned i = 0; i < 8; ++i) file.push_back(static_cast<char>((text.size() >> (8U * i)) & 0xFFU));
+        file += text;
+        file.resize((file.size() + 7) / 8 * 8, '\0');
+        file.append(16, '\0');  // two columns of one zero each
+        write_text_file(tmp.path / "data" / (id + ".gwcol"), file);
+    };
+    const auto x_column = [&] {
+        const auto r = st::gw_bridge::import_gwproj_datasets(tmp.path);
+        REQUIRE(r.has_value());
+        return r->at(0).columns[0].role == ColumnRole::X ? 0 : 1;
+    };
+    write_project(4);
+    CHECK(x_column() == 0);
+    write_project(5);
+    CHECK(x_column() == 1);
+    CHECK(st::gw_bridge::import_gwproj_datasets(tmp.path)->at(0).rev == 5);
+    write_project(3);  // after an undo the newer sidecar has the lower number
+    CHECK(x_column() == 1);
+    write_project(0);
+    CHECK(x_column() == 0);
+}

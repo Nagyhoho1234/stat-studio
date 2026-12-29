@@ -10,7 +10,9 @@
 #include <QToolTip>
 #include <QWheelEvent>
 
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -25,9 +27,10 @@ namespace {
 }
 
 [[nodiscard]] double nice_step(double range, int targetTicks) {
-    if (range <= 0.0 || !std::isfinite(range)) return 1.0;
+    if (!(range > 0.0) || !std::isfinite(range)) return 1.0;
     const double rough = range / std::max(1, targetTicks);
     const double exp10 = std::pow(10.0, std::floor(std::log10(rough)));
+    if (!(exp10 > 0.0)) return range;
     const double f = rough / exp10;
     double nf = 1.0;
     if (f < 1.5) nf = 1.0;
@@ -39,11 +42,61 @@ namespace {
 
 [[nodiscard]] QString fmt_num(double v) {
     if (!std::isfinite(v)) return QStringLiteral("NaN");
-    if (std::abs(v) < 1e-12) return QStringLiteral("0");
+    if (v == 0.0) return QStringLiteral("0");
     if (std::abs(v) >= 1e6 || std::abs(v) < 1e-3) {
         return QString::number(v, 'g', 4);
     }
     return QString::number(v, 'g', 5);
+}
+
+// Tick label with enough digits to tell neighbouring ticks apart.
+[[nodiscard]] QString fmt_tick(double v, double step) {
+    if (std::abs(v) < step * 1e-6) return QStringLiteral("0");
+    const double mag = std::abs(v);
+    const int step10 = static_cast<int>(std::floor(std::log10(step) + 1e-9));
+    if (mag < 1e6 && step >= 1e-4) return QString::number(v, 'f', std::max(0, -step10));
+    const int digits = static_cast<int>(std::floor(std::log10(mag) + 1e-9)) - step10 + 1;
+    return QString::number(v, 'g', std::clamp(digits, 1, 12));
+}
+
+// Calls fn(value, step) for each axis tick. The tick index is an integer and the
+// number of ticks is limited, so a step below the spacing of doubles at `lo`
+// cannot loop forever.
+template <class F>
+void for_each_tick(double lo, double hi, int target, F&& fn) {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo)) return;
+    const double step = nice_step(hi - lo, target);
+    const double first = std::ceil(lo / step - 1e-9);
+    double prev = std::numeric_limits<double>::quiet_NaN();
+    for (int k = 0; k < 50; ++k) {
+        const double v = (first + k) * step;
+        if (v > hi + step * 1e-9 || v == prev) return;
+        fn(v, step);
+        prev = v;
+    }
+}
+
+// Make [lo, hi] a usable axis range: finite, ordered and not empty. "Empty" is
+// judged relative to the values, so data in the 1e-15 range keeps its shape and
+// constant data at 1e17 gets room around it.
+void fix_range(double& lo, double& hi) {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || hi < lo) { lo = 0.0; hi = 1.0; return; }
+    constexpr double kLimit = 4e307;  // keeps hi - lo and the padding finite
+    lo = std::clamp(lo, -kLimit, kLimit);
+    hi = std::clamp(hi, -kLimit, kLimit);
+    const double mag = std::max(std::abs(lo), std::abs(hi));
+    if (hi - lo <= mag * 1e-12) {
+        const double pad = mag > 0.0 ? mag * 0.05 : 0.5;
+        lo -= pad;
+        hi += pad;
+    }
+}
+
+[[nodiscard]] double quantile_sorted(const std::vector<double>& v, double q) {
+    const double pos = q * static_cast<double>(v.size() - 1);
+    const auto i = static_cast<std::size_t>(pos);
+    const double f = pos - static_cast<double>(i);
+    return i + 1 < v.size() ? v[i] * (1.0 - f) + v[i + 1] * f : v[i];
 }
 
 [[nodiscard]] Qt::PenStyle parse_pen_style(const std::string& style) {
@@ -87,13 +140,13 @@ namespace {
 
 [[nodiscard]] double map_x(double x, const QRectF& area, double xMin, double xMax) {
     const double span = (xMax - xMin);
-    if (std::abs(span) < 1e-18) return area.center().x();
+    if (!(std::abs(span) > 0.0)) return area.center().x();
     return area.left() + (x - xMin) / span * area.width();
 }
 
 [[nodiscard]] double map_y(double y, const QRectF& area, double yMin, double yMax) {
     const double span = (yMax - yMin);
-    if (std::abs(span) < 1e-18) return area.center().y();
+    if (!(std::abs(span) > 0.0)) return area.center().y();
     return area.bottom() - (y - yMin) / span * area.height();
 }
 
@@ -103,6 +156,7 @@ PlotCanvasWidget::PlotCanvasWidget(QWidget* parent) : QWidget(parent) {
     setMinimumSize(280, 200);
     setMouseTracking(true);
     setAutoFillBackground(false);
+    setFocusPolicy(Qt::ClickFocus);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
@@ -134,19 +188,29 @@ void PlotCanvasWidget::resetView() {
     update();
 }
 
-QImage PlotCanvasWidget::renderToImage(int width, int height) const {
-    QImage img(std::max(64, width), std::max(64, height), QImage::Format_ARGB32_Premultiplied);
+QImage PlotCanvasWidget::renderToImage(int width, int height, double scale) const {
+    const int w = std::max(64, width);
+    const int h = std::max(64, height);
+    const double k = std::clamp(scale, 0.25, 8.0);
+    QImage img(static_cast<int>(std::lround(w * k)), static_cast<int>(std::lround(h * k)),
+               QImage::Format_ARGB32_Premultiplied);
+    if (img.isNull()) return img;
     img.fill(QColor(QString::fromStdString(profile_.background_color)));
     QPainter painter(&img);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
-    paintScene(painter, QRectF(0.0, 0.0, static_cast<double>(img.width()), static_cast<double>(img.height())), nullptr);
+    painter.scale(k, k);
+    paintScene(painter, QRectF(0.0, 0.0, w, h), nullptr);
+    painter.end();
+    // Set last: font sizes in points follow the image DPI while painting.
+    img.setDotsPerMeterX(static_cast<int>(std::lround(96.0 * k / 0.0254)));
+    img.setDotsPerMeterY(static_cast<int>(std::lround(96.0 * k / 0.0254)));
     return img;
 }
 
-bool PlotCanvasWidget::exportPng(const QString& filePath, int width, int height) const {
-    const QImage img = renderToImage(width, height);
-    return img.save(filePath, "PNG");
+bool PlotCanvasWidget::exportPng(const QString& filePath, int width, int height, double scale) const {
+    const QImage img = renderToImage(width, height, scale);
+    return !img.isNull() && img.save(filePath, "PNG");
 }
 
 bool PlotCanvasWidget::exportSvg(const QString& filePath, int width, int height) const {
@@ -227,6 +291,11 @@ void PlotCanvasWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 void PlotCanvasWidget::wheelEvent(QWheelEvent* event) {
+    // Inside a scroll area the wheel scrolls the page until the plot was clicked.
+    if (!hasFocus() && !(event->modifiers() & Qt::ControlModifier)) {
+        event->ignore();
+        return;
+    }
     const double steps = static_cast<double>(event->angleDelta().y()) / 120.0;
     const double factor = std::pow(1.15, steps);
     zoom_ = std::clamp(zoom_ * factor, 0.25, 20.0);
@@ -290,11 +359,8 @@ void PlotCanvasWidget::computeAutoBounds(double& xMin, double& xMax,
         yMax = spec_.y_max;
     }
 
-    if (!std::isfinite(xMin) || !std::isfinite(xMax)) { xMin = 0.0; xMax = 1.0; }
-    if (!std::isfinite(yMin) || !std::isfinite(yMax)) { yMin = 0.0; yMax = 1.0; }
-
-    if (std::abs(xMax - xMin) < 1e-12) { xMin -= 0.5; xMax += 0.5; }
-    if (std::abs(yMax - yMin) < 1e-12) { yMin -= 0.5; yMax += 0.5; }
+    fix_range(xMin, xMax);
+    fix_range(yMin, yMax);
 
     // Apply mild padding when no explicit bounds were given
     if (!spec_.has_x_bounds) {
@@ -349,8 +415,7 @@ void PlotCanvasWidget::paintScene(QPainter& p, const QRectF& bounds,
     const bool hasLegend = profile_.show_legend && spec_.show_legend && spec_.series.size() > 1;
     const double rightMargin = hasLegend ? 132.0 :
         ((spec_.kind == st::engine::PlotKind::Heatmap ||
-          spec_.kind == st::engine::PlotKind::Contour ||
-          spec_.kind == st::engine::PlotKind::Surface3D) ? 74.0 :
+          spec_.kind == st::engine::PlotKind::Contour) ? 74.0 :
          (spec_.kind == st::engine::PlotKind::Pareto ? 58.0 : 24.0));
     const double leftMargin = 68.0;
     const double bottomMargin = 50.0;
@@ -366,7 +431,9 @@ void PlotCanvasWidget::paintScene(QPainter& p, const QRectF& bounds,
 
     // Check if empty
     const bool hasMatrix = !spec_.matrix.empty();
-    const bool hasSeries = !spec_.series.empty();
+    const bool hasSeries = std::any_of(spec_.series.begin(), spec_.series.end(), [](const auto& ser) {
+        return !ser.y.empty() || !ser.lower.empty();
+    });
     if (!hasMatrix && !hasSeries) {
         p.setPen(QColor("#94A3B8"));
         p.setFont(QFont(fontFam, profile_.axis_font_size));
@@ -388,15 +455,25 @@ void PlotCanvasWidget::paintScene(QPainter& p, const QRectF& bounds,
             break;
         case st::engine::PlotKind::Heatmap:
         case st::engine::PlotKind::Contour:
-        case st::engine::PlotKind::Surface3D:
             drawHeatmapOrContour(p, area, hoverOut);
+            break;
+        case st::engine::PlotKind::Surface3D:
+            drawSurface(p, area, hoverOut);
+            break;
+        case st::engine::PlotKind::MultiPanel:
+            drawMultiPanel(p, area, hoverOut);
+            break;
+        case st::engine::PlotKind::Diagram:
+            drawDiagram(p, area, hoverOut);
             break;
         case st::engine::PlotKind::Pie:
             drawPie(p, area, hoverOut);
             break;
         case st::engine::PlotKind::Polar:
+            drawPolar(p, area, hoverOut);
+            break;
         case st::engine::PlotKind::Radar:
-            drawPolarOrRadar(p, area, hoverOut);
+            drawRadar(p, area, hoverOut);
             break;
         case st::engine::PlotKind::Candlestick:
             drawCandlestick(p, area, hoverOut);
@@ -415,7 +492,8 @@ void PlotCanvasWidget::paintScene(QPainter& p, const QRectF& bounds,
             break;
     }
 
-    if (hasLegend && spec_.kind != st::engine::PlotKind::Pie) {
+    if (hasLegend && spec_.kind != st::engine::PlotKind::Pie &&
+        spec_.kind != st::engine::PlotKind::MultiPanel) {
         drawLegend(p, bounds, area);
     }
 
@@ -444,12 +522,10 @@ void PlotCanvasWidget::drawAxesAndGrid(QPainter& p, const QRectF& area,
     const QFont axisFont(QString::fromStdString(profile_.font_family), profile_.axis_font_size, QFont::Medium);
 
     // Y grid & ticks
-    const double yStep = nice_step(yMax - yMin, 6);
-    const double yStart = std::ceil(yMin / yStep) * yStep;
     p.setFont(labelFont);
-    for (double yv = yStart; yv <= yMax + 1e-12; yv += yStep) {
+    for_each_tick(yMin, yMax, 6, [&](double yv, double step) {
         const double sy = map_y(yv, area, yMin, yMax);
-        if (sy < area.top() - 1.0 || sy > area.bottom() + 1.0) continue;
+        if (sy < area.top() - 1.0 || sy > area.bottom() + 1.0) return;
         if (profile_.show_grid_y) {
             p.setPen(QPen(gridCol, 1.0));
             p.drawLine(QPointF(area.left(), sy), QPointF(area.right(), sy));
@@ -458,8 +534,8 @@ void PlotCanvasWidget::drawAxesAndGrid(QPainter& p, const QRectF& area,
         p.drawLine(QPointF(area.left() - 4.0, sy), QPointF(area.left(), sy));
         p.setPen(textCol);
         p.drawText(QRectF(area.left() - 62.0, sy - 9.0, 54.0, 18.0),
-                   Qt::AlignRight | Qt::AlignVCenter, fmt_num(yv));
-    }
+                   Qt::AlignRight | Qt::AlignVCenter, fmt_tick(yv, step));
+    });
 
     // X grid & ticks
     if (categoricalX && !xCats.empty()) {
@@ -474,11 +550,9 @@ void PlotCanvasWidget::drawAxesAndGrid(QPainter& p, const QRectF& area,
                        Qt::AlignHCenter | Qt::AlignTop, xCats[i].left(12));
         }
     } else {
-        const double xStep = nice_step(xMax - xMin, 7);
-        const double xStart = std::ceil(xMin / xStep) * xStep;
-        for (double xv = xStart; xv <= xMax + 1e-12; xv += xStep) {
+        for_each_tick(xMin, xMax, 7, [&](double xv, double step) {
             const double sx = map_x(xv, area, xMin, xMax);
-            if (sx < area.left() - 1.0 || sx > area.right() + 1.0) continue;
+            if (sx < area.left() - 1.0 || sx > area.right() + 1.0) return;
             if (profile_.show_grid_x) {
                 p.setPen(QPen(gridCol, 1.0));
                 p.drawLine(QPointF(sx, area.top()), QPointF(sx, area.bottom()));
@@ -487,8 +561,8 @@ void PlotCanvasWidget::drawAxesAndGrid(QPainter& p, const QRectF& area,
             p.drawLine(QPointF(sx, area.bottom()), QPointF(sx, area.bottom() + 4.0));
             p.setPen(textCol);
             p.drawText(QRectF(sx - 34.0, area.bottom() + 5.0, 68.0, 18.0),
-                       Qt::AlignHCenter | Qt::AlignTop, fmt_num(xv));
-        }
+                       Qt::AlignHCenter | Qt::AlignTop, fmt_tick(xv, step));
+        });
     }
 
     // Plot frame border
@@ -707,80 +781,152 @@ void PlotCanvasWidget::drawBarOrHist(QPainter& p, const QRectF& area,
         }
     }
 
-    double xMin = 0.0, xMax = static_cast<double>(std::max<std::size_t>(1, n));
-    double yMin = 0.0, yMax = 1.0;
-    bool firstY = true;
-    for (const auto& s : spec_.series) {
-        for (double yv : s.y) {
-            if (!is_finite_d(yv)) continue;
-            if (firstY) { yMin = std::min(0.0, yv); yMax = std::max(0.0, yv); firstY = false; }
-            else { yMin = std::min(yMin, yv); yMax = std::max(yMax, yv); }
-        }
-        if (isHist) {
-            for (double xv : s.x) {
-                if (is_finite_d(xv)) {
-                    xMin = (s.x.front() == xv) ? xv : std::min(xMin, xv);
-                    xMax = (s.x.front() == xv) ? xv : std::max(xMax, xv);
-                }
+    const std::size_t nSeries = spec_.series.size();
+    // Diverging charts place their stacked bars themselves, from lower to upper.
+    const auto has_ends = [](const st::engine::PlotSeries& s) {
+        return s.lower.size() == s.y.size() && s.upper.size() == s.y.size();
+    };
+    const auto is_overlay = [&](std::size_t si) { return si > 0 && spec_.series[si].show_line; };
+
+    // Value range, with stacked series added up per category (negative values stack downwards).
+    double yMin = 0.0, yMax = 0.0;
+    std::size_t nSlots = 0;       // side-by-side bars per category
+    bool stackSlot = false;       // one of them holds the stack
+    std::vector<double> pos(n, 0.0), neg(n, 0.0);
+    for (std::size_t si = 0; si < nSeries; ++si) {
+        const auto& s = spec_.series[si];
+        const bool stacked = !isHist && !is_overlay(si) && s.stacked;
+        if (!is_overlay(si) && !(stacked && stackSlot)) ++nSlots;
+        stackSlot = stackSlot || stacked;
+        for (std::size_t i = 0; i < s.y.size(); ++i) {
+            double v = s.y[i];
+            if (!is_finite_d(v)) continue;
+            if (stacked && has_ends(s)) {
+                if (!is_finite_d(s.lower[i]) || !is_finite_d(s.upper[i])) continue;
+                yMin = std::min({yMin, s.lower[i], s.upper[i]});
+                yMax = std::max({yMax, s.lower[i], s.upper[i]});
+                continue;
             }
+            if (stacked && i < n) v = (v >= 0.0 ? pos[i] : neg[i]) += v;
+            yMin = std::min(yMin, v);
+            yMax = std::max(yMax, v);
         }
     }
-    if (isHist && !s0.x.empty()) {
-        double minX = s0.x.front();
-        double maxX = s0.x.front();
-        for (double xv : s0.x) { if (is_finite_d(xv)) { minX = std::min(minX, xv); maxX = std::max(maxX, xv); } }
-        const double binW = (n > 1) ? std::max(1e-9, (maxX - minX) / static_cast<double>(n - 1)) : 1.0;
-        xMin = minX - binW * 0.5;
-        xMax = maxX + binW * 0.5;
+    for (const auto& rl : spec_.ref_lines) {
+        if (rl.horizontal && is_finite_d(rl.value)) {
+            yMin = std::min(yMin, rl.value);
+            yMax = std::max(yMax, rl.value);
+        }
     }
     if (spec_.has_y_bounds && spec_.y_max > spec_.y_min) { yMin = spec_.y_min; yMax = spec_.y_max; }
-    if (std::abs(yMax - yMin) < 1e-12) yMax = yMin + 1.0;
-    yMax += (yMax - yMin) * 0.08;
+    if (yMax <= yMin) yMax = yMin + 1.0;
+    fix_range(yMin, yMax);
+    const double yPad = (yMax - yMin) * 0.08;
+    yMax += yPad;
+    if (yMin < 0.0 && !spec_.has_y_bounds) yMin -= yPad;
+
+    // Bars sit at their category index. Histogram bars sit at their x value, and
+    // the axis also covers reference lines (specification limits) and overlay curves.
+    double xMin = 0.0, xMax = static_cast<double>(n);
+    double binW = 1.0;
+    if (isHist) {
+        std::vector<double> centres;
+        for (double xv : s0.x) if (is_finite_d(xv)) centres.push_back(xv);
+        std::sort(centres.begin(), centres.end());
+        if (!centres.empty()) {
+            double gap = std::numeric_limits<double>::infinity();
+            for (std::size_t i = 1; i < centres.size(); ++i) {
+                if (centres[i] > centres[i - 1]) gap = std::min(gap, centres[i] - centres[i - 1]);
+            }
+            binW = std::isfinite(gap) ? gap : (centres[0] != 0.0 ? std::abs(centres[0]) * 0.1 : 1.0);
+            xMin = centres.front() - binW * 0.5;
+            xMax = centres.back() + binW * 0.5;
+        }
+        const auto include = [&](double v) {
+            if (is_finite_d(v)) { xMin = std::min(xMin, v); xMax = std::max(xMax, v); }
+        };
+        for (std::size_t si = 1; si < nSeries; ++si) {
+            for (double xv : spec_.series[si].x) include(xv);
+        }
+        const double barsMin = xMin, barsMax = xMax;
+        for (const auto& rl : spec_.ref_lines) if (!rl.horizontal) include(rl.value);
+        const double xPad = (xMax - xMin) * 0.03;  // keep a limit off the frame
+        if (xMin < barsMin) xMin -= xPad;
+        if (xMax > barsMax) xMax += xPad;
+        if (spec_.has_x_bounds && spec_.x_max > spec_.x_min) { xMin = spec_.x_min; xMax = spec_.x_max; }
+        fix_range(xMin, xMax);
+    }
 
     drawAxesAndGrid(p, area, xMin, xMax, yMin, yMax, !isHist, cats);
 
     p.save();
     p.setClipRect(area);
     const double sy0 = map_y(0.0, area, yMin, yMax);
-    const std::size_t nSeries = spec_.series.size();
     const double groupW = area.width() / static_cast<double>(n);
-    const double barW = isHist ? (groupW * 0.94) : (groupW * 0.78 / static_cast<double>(std::max<std::size_t>(1, nSeries)));
+    const double barW = isHist ? binW / (xMax - xMin) * area.width() * 0.96
+                               : groupW * 0.78 / static_cast<double>(std::max<std::size_t>(1, nSlots));
 
+    std::fill(pos.begin(), pos.end(), 0.0);
+    std::fill(neg.begin(), neg.end(), 0.0);
+    std::size_t nextSlot = 0;
+    std::size_t stackAt = nSlots;  // slot of the stack, once assigned
     for (std::size_t si = 0; si < nSeries; ++si) {
         const auto& s = spec_.series[si];
         QColor c = seriesColor(si, s);
-        if (s.show_line && si > 0) {
-            // Overlay density / normal curve
+        if (is_overlay(si)) {
+            // Overlay density / normal curve (histogram) or line over the categories
             QPainterPath path;
             bool started = false;
             for (std::size_t i = 0; i < s.y.size(); ++i) {
-                const double xv = (i < s.x.size()) ? s.x[i] : static_cast<double>(i);
-                if (!is_finite_d(xv) || !is_finite_d(s.y[i])) continue;
+                const double xv = isHist && i < s.x.size() ? s.x[i] : static_cast<double>(i) + 0.5;
+                if (!is_finite_d(xv) || !is_finite_d(s.y[i])) { started = false; continue; }
                 const double sx = map_x(xv, area, xMin, xMax);
                 const double sy = map_y(s.y[i], area, yMin, yMax);
                 if (!started) { path.moveTo(sx, sy); started = true; }
                 else { path.lineTo(sx, sy); }
             }
-            p.setPen(QPen(c, 2.0));
+            p.setPen(QPen(c, 2.0, parse_pen_style(s.line_style)));
             p.setBrush(Qt::NoBrush);
             p.drawPath(path);
             continue;
+        }
+        const bool stacked = !isHist && s.stacked;
+        std::size_t slot = 0;
+        if (stacked) {
+            if (stackAt == nSlots) stackAt = nextSlot++;
+            slot = stackAt;
+        } else {
+            slot = nextSlot++;
         }
         QColor fill = c;
         if (isHist) fill.setAlpha(185);
         p.setPen(QPen(c.darker(125), 0.9));
         p.setBrush(fill);
         for (std::size_t i = 0; i < s.y.size(); ++i) {
-            if (!is_finite_d(s.y[i])) continue;
-            const double sy = map_y(s.y[i], area, yMin, yMax);
-            const double sx = isHist && i < s.x.size()
-                ? map_x(s.x[i], area, xMin, xMax) - barW * 0.5
-                : area.left() + static_cast<double>(i) * groupW + groupW * 0.11 + static_cast<double>(si) * barW;
-            const QRectF r(sx, std::min(sy, sy0), std::max(2.0, barW), std::abs(sy0 - sy));
+            const double v = s.y[i];
+            if (!is_finite_d(v)) continue;
+            double from = 0.0;
+            double to = v;
+            if (stacked && has_ends(s)) {
+                from = s.lower[i];
+                to = s.upper[i];
+                if (!is_finite_d(from) || !is_finite_d(to)) continue;
+            } else if (stacked && i < n) {
+                double& acc = v >= 0.0 ? pos[i] : neg[i];
+                from = acc;
+                to = acc += v;
+            }
+            const double syFrom = stacked ? map_y(from, area, yMin, yMax) : sy0;
+            const double sy = map_y(to, area, yMin, yMax);
+            const double sx = isHist
+                ? map_x(i < s.x.size() ? s.x[i] : static_cast<double>(i), area, xMin, xMax) - barW * 0.5
+                : area.left() + static_cast<double>(i) * groupW + groupW * 0.11 + static_cast<double>(slot) * barW;
+            const QRectF r(sx, std::min(sy, syFrom), std::max(2.0, barW), std::abs(syFrom - sy));
             p.drawRect(r);
             if (hoverOut) {
                 QString lbl = (i < cats.size()) ? cats[i] : fmt_num((i < s.x.size()) ? s.x[i] : static_cast<double>(i + 1));
-                hoverOut->push_back({r.center(), QStringLiteral("%1: %2").arg(lbl, fmt_num(s.y[i]))});
+                if (nSeries > 1 && !s.name.empty()) lbl += QStringLiteral(", ") + QString::fromStdString(s.name);
+                hoverOut->push_back({r.center(), QStringLiteral("%1: %2").arg(lbl, fmt_num(v))});
             }
         }
     }
@@ -856,131 +1002,214 @@ void PlotCanvasWidget::drawPareto(QPainter& p, const QRectF& area,
 
 void PlotCanvasWidget::drawBoxOrViolin(QPainter& p, const QRectF& area,
                                        std::vector<HoverPoint>* hoverOut) const {
-    const std::size_t n = spec_.series.size();
-    if (n == 0) return;
-
-    std::vector<QString> cats;
+    using st::engine::PlotKind;
+    struct Box {
+        double lo{0}, q1{0}, med{0}, q3{0}, hi{0};
+        std::vector<double> outliers;
+        std::vector<double> at, width;  // violin outline: value and density
+        QString name;
+        QColor color;
+        double x{0};  // position given by the procedure, matches overlay series
+    };
+    std::vector<Box> boxes;
     double yMin = std::numeric_limits<double>::infinity();
     double yMax = -std::numeric_limits<double>::infinity();
+    const auto include = [&](double v) {
+        if (is_finite_d(v)) { yMin = std::min(yMin, v); yMax = std::max(yMax, v); }
+    };
 
-    struct BoxStats { double lo, q1, med, q3, hi; std::vector<double> outliers; QString name; };
-    std::vector<BoxStats> boxes;
-    boxes.reserve(n);
+    const auto is_box_kind = [](PlotKind k) { return k == PlotKind::BoxWhisker || k == PlotKind::Violin; };
+    const bool typed = std::any_of(spec_.series.begin(), spec_.series.end(),
+                                   [&](const auto& s) { return is_box_kind(s.kind); });
+    double maxDensity = 0.0;
 
-    for (std::size_t si = 0; si < n; ++si) {
+    for (std::size_t si = 0; si < spec_.series.size(); ++si) {
         const auto& s = spec_.series[si];
-        BoxStats b{};
-        b.name = s.name.empty() ? QStringLiteral("G%1").arg(si + 1) : QString::fromStdString(s.name);
-        if (!s.lower.empty() && !s.upper.empty() && !s.extra.empty()) {
-            b.q1 = s.lower[0];
-            b.q3 = s.upper[0];
-            b.med = s.extra[0];
-            b.lo = (s.lower.size() > 1) ? s.lower[1] : b.q1;
-            b.hi = (s.upper.size() > 1) ? s.upper[1] : b.q3;
+        if (typed && !is_box_kind(s.kind)) {  // e.g. group means drawn over the boxes
+            for (double v : s.y) include(v);
+            continue;
+        }
+        const QColor color = seriesColor(si, s);
+        const QString name = s.name.empty() ? QStringLiteral("G%1").arg(si + 1) : QString::fromStdString(s.name);
+        const std::size_t m = s.lower.size();
+        const bool summary = m > 0 && s.upper.size() == m && s.extra.size() >= m;
+
+        if (summary) {
+            // One box per entry: lower = Q1, upper = Q3, extra = median. Whiskers are
+            // size/z per entry, or extra[1..2] when there is a single box.
+            for (std::size_t i = 0; i < m; ++i) {
+                Box b;
+                b.q1 = s.lower[i];
+                b.q3 = s.upper[i];
+                b.med = s.extra[i];
+                if (!is_finite_d(b.q1) || !is_finite_d(b.q3) || !is_finite_d(b.med)) continue;
+                b.lo = b.q1;
+                b.hi = b.q3;
+                if (m == 1 && s.extra.size() >= 3) {
+                    b.lo = s.extra[1];
+                    b.hi = s.extra[2];
+                } else if (s.size.size() == m && s.z.size() == m) {
+                    b.lo = s.size[i];
+                    b.hi = s.z[i];
+                }
+                if (!is_finite_d(b.lo)) b.lo = b.q1;
+                if (!is_finite_d(b.hi)) b.hi = b.q3;
+                b.lo = std::min(b.lo, b.q1);
+                b.hi = std::max(b.hi, b.q3);
+                b.name = (i < s.labels.size() && !s.labels[i].empty()) ? QString::fromStdString(s.labels[i])
+                       : (m == 1 ? name : QStringLiteral("G%1").arg(i + 1));
+                b.color = color;
+                b.x = (s.x.size() == m) ? s.x[i] : static_cast<double>(boxes.size() + 1);
+                boxes.push_back(std::move(b));
+            }
         } else {
             std::vector<double> vals;
-            vals.reserve(s.y.size());
             for (double v : s.y) if (is_finite_d(v)) vals.push_back(v);
             if (vals.empty()) continue;
             std::sort(vals.begin(), vals.end());
-            auto pct = [&](double q) {
-                const double pos = q * static_cast<double>(vals.size() - 1);
-                const std::size_t idx = static_cast<std::size_t>(pos);
-                const double frac = pos - static_cast<double>(idx);
-                if (idx + 1 < vals.size()) return vals[idx] * (1.0 - frac) + vals[idx + 1] * frac;
-                return vals[idx];
-            };
-            b.q1 = pct(0.25);
-            b.med = pct(0.50);
-            b.q3 = pct(0.75);
+            Box b;
+            b.q1 = quantile_sorted(vals, 0.25);
+            b.med = quantile_sorted(vals, 0.50);
+            b.q3 = quantile_sorted(vals, 0.75);
             const double iqr = b.q3 - b.q1;
-            const double loFence = b.q1 - 1.5 * iqr;
-            const double hiFence = b.q3 + 1.5 * iqr;
-            b.lo = b.q1; b.hi = b.q3;
+            b.lo = b.q1;
+            b.hi = b.q3;
             for (double v : vals) {
-                if (v < loFence || v > hiFence) b.outliers.push_back(v);
+                if (v < b.q1 - 1.5 * iqr || v > b.q3 + 1.5 * iqr) b.outliers.push_back(v);
                 else { b.lo = std::min(b.lo, v); b.hi = std::max(b.hi, v); }
             }
+            b.name = name;
+            b.color = color;
+            b.x = static_cast<double>(boxes.size() + 1);
+            boxes.push_back(std::move(b));
         }
-        yMin = std::min(yMin, b.lo);
-        yMax = std::max(yMax, b.hi);
-        for (double ov : b.outliers) { yMin = std::min(yMin, ov); yMax = std::max(yMax, ov); }
-        cats.push_back(b.name);
-        boxes.push_back(std::move(b));
+
+        // The density trace of a violin: x = value, y = density.
+        if (spec_.kind == PlotKind::Violin && m == 1 && !boxes.empty() &&
+            s.x.size() == s.y.size() && s.x.size() > 2) {
+            auto& b = boxes.back();
+            for (std::size_t i = 0; i < s.x.size(); ++i) {
+                if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) continue;
+                b.at.push_back(s.x[i]);
+                b.width.push_back(std::max(0.0, s.y[i]));
+                maxDensity = std::max(maxDensity, s.y[i]);
+                include(s.x[i]);
+            }
+        }
     }
     if (boxes.empty()) return;
-    if (std::abs(yMax - yMin) < 1e-12) { yMin -= 0.5; yMax += 0.5; }
-    const double pad = (yMax - yMin) * 0.1;
-    yMin -= pad; yMax += pad;
 
-    drawAxesAndGrid(p, area, 0.0, static_cast<double>(boxes.size()), yMin, yMax, true, cats);
+    std::vector<QString> cats;
+    for (const auto& b : boxes) {
+        cats.push_back(b.name);
+        include(b.lo);
+        include(b.hi);
+        for (double ov : b.outliers) include(ov);
+    }
+    for (const auto& rl : spec_.ref_lines) if (rl.horizontal) include(rl.value);
+    fix_range(yMin, yMax);
+    const double pad = (yMax - yMin) * 0.08;
+    yMin -= pad;
+    yMax += pad;
+    if (spec_.has_y_bounds && spec_.y_max > spec_.y_min) { yMin = spec_.y_min; yMax = spec_.y_max; }
 
-    const double slotW = area.width() / static_cast<double>(boxes.size());
+    const double nBoxes = static_cast<double>(boxes.size());
+    drawAxesAndGrid(p, area, 0.0, nBoxes, yMin, yMax, true, cats);
+    p.save();
+    p.setClipRect(area);
+
+    const double slotW = area.width() / nBoxes;
     const double boxW = std::min(56.0, slotW * 0.5);
 
     for (std::size_t i = 0; i < boxes.size(); ++i) {
         const auto& b = boxes[i];
-        const QColor c = seriesColor(i, spec_.series[i]);
+        const QColor c = b.color;
         const double cx = area.left() + (static_cast<double>(i) + 0.5) * slotW;
-        const double syLo = map_y(b.lo, area, yMin, yMax);
-        const double syQ1 = map_y(b.q1, area, yMin, yMax);
-        const double syMed = map_y(b.med, area, yMin, yMax);
-        const double syQ3 = map_y(b.q3, area, yMin, yMax);
-        const double syHi = map_y(b.hi, area, yMin, yMax);
+        const auto sy = [&](double v) { return map_y(v, area, yMin, yMax); };
+        const bool violin = !b.at.empty() && maxDensity > 0.0;
 
-        if (spec_.kind == st::engine::PlotKind::Violin) {
-            // Symmetric diamond/violin envelope using quartiles and whiskers
-            QPainterPath vp;
-            vp.moveTo(cx, syHi);
-            vp.cubicTo(cx + boxW * 0.65, syQ3, cx + boxW * 0.65, syQ1, cx, syLo);
-            vp.cubicTo(cx - boxW * 0.65, syQ1, cx - boxW * 0.65, syQ3, cx, syHi);
-            QColor vc = c; vc.setAlpha(110);
+        if (violin) {
+            const double half = std::min(110.0, slotW * 0.42);
+            QPolygonF outline;
+            for (std::size_t k = 0; k < b.at.size(); ++k) {
+                outline.push_back(QPointF(cx + half * b.width[k] / maxDensity, sy(b.at[k])));
+            }
+            for (std::size_t k = b.at.size(); k-- > 0;) {
+                outline.push_back(QPointF(cx - half * b.width[k] / maxDensity, sy(b.at[k])));
+            }
+            QColor vc = c;
+            vc.setAlpha(110);
             p.setBrush(vc);
             p.setPen(QPen(c.darker(120), 1.4));
-            p.drawPath(vp);
+            p.drawPolygon(outline);
         }
 
         // Whiskers
         p.setPen(QPen(c.darker(130), 1.4));
-        p.drawLine(QPointF(cx, syLo), QPointF(cx, syHi));
-        p.drawLine(QPointF(cx - boxW * 0.28, syLo), QPointF(cx + boxW * 0.28, syLo));
-        p.drawLine(QPointF(cx - boxW * 0.28, syHi), QPointF(cx + boxW * 0.28, syHi));
+        if (b.lo < b.q1) {
+            p.drawLine(QPointF(cx, sy(b.lo)), QPointF(cx, sy(b.q1)));
+            p.drawLine(QPointF(cx - boxW * 0.28, sy(b.lo)), QPointF(cx + boxW * 0.28, sy(b.lo)));
+        }
+        if (b.hi > b.q3) {
+            p.drawLine(QPointF(cx, sy(b.q3)), QPointF(cx, sy(b.hi)));
+            p.drawLine(QPointF(cx - boxW * 0.28, sy(b.hi)), QPointF(cx + boxW * 0.28, sy(b.hi)));
+        }
 
-        // Box
-        QColor fill = c; fill.setAlpha(spec_.kind == st::engine::PlotKind::Violin ? 200 : 140);
+        // Box and median
+        QColor fill = c;
+        fill.setAlpha(violin ? 200 : 140);
         p.setBrush(fill);
-        const double innerW = (spec_.kind == st::engine::PlotKind::Violin) ? boxW * 0.28 : boxW;
-        p.drawRect(QRectF(cx - innerW * 0.5, syQ3, innerW, std::max(2.0, syQ1 - syQ3)));
-
-        // Median line
+        const double innerW = violin ? boxW * 0.28 : boxW;
+        p.drawRect(QRectF(cx - innerW * 0.5, sy(b.q3), innerW, std::max(2.0, sy(b.q1) - sy(b.q3))));
         p.setPen(QPen(QColor("#0F172A"), 2.2));
-        p.drawLine(QPointF(cx - innerW * 0.5, syMed), QPointF(cx + innerW * 0.5, syMed));
+        p.drawLine(QPointF(cx - innerW * 0.5, sy(b.med)), QPointF(cx + innerW * 0.5, sy(b.med)));
 
         // Outliers
         p.setPen(QPen(QColor("#DC2626"), 1.0));
         p.setBrush(QColor("#DC2626"));
-        for (double ov : b.outliers) {
-            const double oy = map_y(ov, area, yMin, yMax);
-            p.drawEllipse(QPointF(cx, oy), 3.2, 3.2);
-        }
+        for (double ov : b.outliers) p.drawEllipse(QPointF(cx, sy(ov)), 3.2, 3.2);
 
         if (hoverOut) {
-            hoverOut->push_back({QPointF(cx, syMed),
+            hoverOut->push_back({QPointF(cx, sy(b.med)),
                 QStringLiteral("%1 | Q1=%2 Med=%3 Q3=%4")
                     .arg(b.name, fmt_num(b.q1), fmt_num(b.med), fmt_num(b.q3))});
         }
     }
-    drawReferenceLines(p, area, 0.0, static_cast<double>(boxes.size()), yMin, yMax);
+
+    // Overlay series: a marker at the box with the same position
+    for (std::size_t si = 0; typed && si < spec_.series.size(); ++si) {
+        const auto& s = spec_.series[si];
+        if (is_box_kind(s.kind)) continue;
+        const QColor c = seriesColor(si, s);
+        p.setPen(QPen(c.darker(120), 0.8));
+        p.setBrush(c);
+        for (std::size_t k = 0; k < s.y.size(); ++k) {
+            const double xv = k < s.x.size() ? s.x[k] : static_cast<double>(k + 1);
+            const auto it = std::find_if(boxes.begin(), boxes.end(), [&](const Box& b) { return b.x == xv; });
+            if (it == boxes.end() || !is_finite_d(s.y[k])) continue;
+            const QPointF pt(area.left() + (static_cast<double>(it - boxes.begin()) + 0.5) * slotW,
+                             map_y(s.y[k], area, yMin, yMax));
+            const double r = std::max(2.0, s.marker_size * 0.55);
+            p.drawEllipse(pt, r, r);
+            if (hoverOut) {
+                hoverOut->push_back({pt, QStringLiteral("%1 %2: %3")
+                    .arg(it->name, QString::fromStdString(s.name), fmt_num(s.y[k]))});
+            }
+        }
+    }
+    drawReferenceLines(p, area, 0.0, nBoxes, yMin, yMax);
+    p.restore();
 }
 
 void PlotCanvasWidget::drawHeatmapOrContour(QPainter& p, const QRectF& area,
                                             std::vector<HoverPoint>* hoverOut) const {
-    if (spec_.matrix.empty() || spec_.matrix[0].empty()) {
+    if (std::all_of(spec_.matrix.begin(), spec_.matrix.end(), [](const auto& r) { return r.empty(); })) {
         drawCartesian(p, area, hoverOut);
         return;
     }
     const std::size_t rows = spec_.matrix.size();
-    const std::size_t cols = spec_.matrix[0].size();
+    std::size_t cols = 0;
+    for (const auto& row : spec_.matrix) cols = std::max(cols, row.size());
     double vMin = std::numeric_limits<double>::infinity();
     double vMax = -std::numeric_limits<double>::infinity();
     for (const auto& row : spec_.matrix) {
@@ -989,7 +1218,7 @@ void PlotCanvasWidget::drawHeatmapOrContour(QPainter& p, const QRectF& area,
         }
     }
     if (!std::isfinite(vMin) || !std::isfinite(vMax)) { vMin = 0.0; vMax = 1.0; }
-    if (std::abs(vMax - vMin) < 1e-12) vMax = vMin + 1.0;
+    if (!(vMax > vMin)) vMax = vMin + 1.0;
 
     const double cw = area.width() / static_cast<double>(cols);
     const double ch = area.height() / static_cast<double>(rows);
@@ -1115,8 +1344,113 @@ void PlotCanvasWidget::drawPie(QPainter& p, const QRectF& area,
     }
 }
 
-void PlotCanvasWidget::drawPolarOrRadar(QPainter& p, const QRectF& area,
-                                        std::vector<HoverPoint>* hoverOut) const {
+void PlotCanvasWidget::drawPolar(QPainter& p, const QRectF& area,
+                                 std::vector<HoverPoint>* hoverOut) const {
+    // Polar series carry Cartesian coordinates: x = r cos(theta), y = r sin(theta).
+    // Wind rose: lower/upper = radii, extra = centre and size = width of the sector in
+    // degrees, clockwise from north.
+    const auto is_wedge = [](const st::engine::PlotSeries& s) {
+        const std::size_t n = s.x.size();
+        return n > 0 && s.lower.size() == n && s.upper.size() == n && s.extra.size() == n && s.size.size() == n;
+    };
+    const bool compass = std::any_of(spec_.series.begin(), spec_.series.end(), is_wedge);
+    double rMax = 0.0;
+    for (const auto& s : spec_.series) {
+        for (std::size_t i = 0; i < s.x.size() && i < s.y.size(); ++i) {
+            const double r = std::hypot(s.x[i], s.y[i]);
+            if (is_finite_d(r)) rMax = std::max(rMax, r);
+            if (is_wedge(s) && is_finite_d(s.upper[i])) rMax = std::max(rMax, s.upper[i]);
+        }
+    }
+    if (!(rMax > 0.0)) rMax = 1.0;
+    const double step = nice_step(rMax, 4);
+    const double rings = std::ceil(rMax / step - 1e-9);
+    const double scale = std::min(area.width(), area.height()) * 0.44 / (rings * step);
+    const QPointF center = area.center();
+    const auto to_px = [&](double x, double y) {
+        return QPointF(center.x() + x * scale, center.y() - y * scale);
+    };
+
+    p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.label_font_size));
+    const QColor textCol(QString::fromStdString(profile_.text_color));
+    const double outer = rings * step * scale;
+    for (int deg = 0; deg < 360; deg += 45) {
+        const double th = deg * std::numbers::pi / 180.0;
+        const QPointF dir(std::cos(th), -std::sin(th));
+        p.setPen(QPen(QColor("#CBD5E1"), 1.0));
+        p.drawLine(center, center + dir * outer);
+        const QPointF lp = center + dir * (outer + 14.0);
+        p.setPen(textCol);
+        const int shown = compass ? (450 - deg) % 360 : deg;
+        p.drawText(QRectF(lp.x() - 20.0, lp.y() - 9.0, 40.0, 18.0), Qt::AlignCenter,
+                   QString::number(shown) + QChar(0x00B0));
+    }
+    p.setBrush(Qt::NoBrush);
+    for (int k = 1; k <= static_cast<int>(rings); ++k) {
+        p.setPen(QPen(QColor("#CBD5E1"), 1.0));
+        p.drawEllipse(center, k * step * scale, k * step * scale);
+        p.setPen(textCol);
+        p.drawText(QPointF(center.x() + 3.0, center.y() - k * step * scale - 2.0), fmt_tick(k * step, step));
+    }
+
+    for (std::size_t si = 0; si < spec_.series.size(); ++si) {
+        const auto& s = spec_.series[si];
+        const QColor c = seriesColor(si, s);
+        if (is_wedge(s)) {
+            p.setPen(QPen(c.darker(120), 0.8));
+            p.setBrush(c);
+            for (std::size_t i = 0; i < s.x.size(); ++i) {
+                const double r0 = s.lower[i], r1 = s.upper[i], mid = s.extra[i];
+                const double w = std::min(s.size[i], 360.0);
+                if (!is_finite_d(r0) || !is_finite_d(r1) || !is_finite_d(mid) || !(w > 0.0) || !(r1 > r0)) continue;
+                const int steps = std::max(2, static_cast<int>(std::ceil(w / 3.0)));
+                const auto on_arc = [&](double r, int k) {
+                    const double az = (mid - w * 0.5 + w * k / steps) * std::numbers::pi / 180.0;
+                    return to_px(r * std::sin(az), r * std::cos(az));
+                };
+                QPolygonF wedge;
+                for (int k = 0; k <= steps; ++k) wedge.push_back(on_arc(r1, k));
+                for (int k = steps; k >= 0; --k) wedge.push_back(on_arc(r0, k));
+                p.drawPolygon(wedge);
+                if (hoverOut) {
+                    const double az = mid * std::numbers::pi / 180.0, r = 0.5 * (r0 + r1);
+                    const QString where = i < s.labels.size() ? QString::fromStdString(s.labels[i])
+                                                              : fmt_num(mid) + QChar(0x00B0);
+                    hoverOut->push_back({to_px(r * std::sin(az), r * std::cos(az)),
+                                         QStringLiteral("%1 %2: %3").arg(QString::fromStdString(s.name), where,
+                                                                         fmt_num(r1 - r0))});
+                }
+            }
+            continue;
+        }
+        QPolygonF pts;
+        for (std::size_t i = 0; i < s.x.size() && i < s.y.size(); ++i) {
+            if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) continue;
+            const QPointF pt = to_px(s.x[i], s.y[i]);
+            pts.push_back(pt);
+            if (hoverOut) {
+                double deg = std::atan2(s.y[i], s.x[i]) * 180.0 / std::numbers::pi;
+                if (deg < 0.0) deg += 360.0;
+                hoverOut->push_back({pt, QStringLiteral("r = %1, %2%3")
+                    .arg(fmt_num(std::hypot(s.x[i], s.y[i])), QString::number(deg, 'f', 1), QString(QChar(0x00B0)))});
+            }
+        }
+        if (s.show_line) {
+            p.setPen(QPen(c, std::max(1.0, s.line_width), parse_pen_style(s.line_style)));
+            p.setBrush(Qt::NoBrush);
+            p.drawPolyline(pts);
+        }
+        if (s.show_markers) {
+            p.setPen(QPen(c.darker(120), 0.8));
+            p.setBrush(c);
+            const double r = std::max(2.0, s.marker_size * 0.55);
+            for (const auto& pt : pts) p.drawEllipse(pt, r, r);
+        }
+    }
+}
+
+void PlotCanvasWidget::drawRadar(QPainter& p, const QRectF& area,
+                                 std::vector<HoverPoint>* hoverOut) const {
     const double rad = std::min(area.width(), area.height()) * 0.42;
     const QPointF center = area.center();
     double vMax = 1e-9;
@@ -1180,28 +1514,54 @@ void PlotCanvasWidget::drawCandlestick(QPainter& p, const QRectF& area,
         drawCartesian(p, area, hoverOut);
         return;
     }
-    double yMin = s.lower[0], yMax = s.upper[0];
-    for (std::size_t i = 0; i < n; ++i) {
-        yMin = std::min({yMin, s.lower[i], s.y[i]});
-        yMax = std::max({yMax, s.upper[i], s.y[i]});
+    double yMin = std::numeric_limits<double>::infinity();
+    double yMax = -std::numeric_limits<double>::infinity();
+    for (const auto& ser : spec_.series) {
+        for (const auto* v : {&ser.y, &ser.lower, &ser.upper}) {
+            for (double d : *v) if (is_finite_d(d)) { yMin = std::min(yMin, d); yMax = std::max(yMax, d); }
+        }
     }
-    if (std::abs(yMax - yMin) < 1e-12) { yMin -= 0.5; yMax += 0.5; }
-    drawAxesAndGrid(p, area, 0.0, static_cast<double>(n), yMin, yMax);
-    const double slotW = area.width() / static_cast<double>(n);
-    const double bw = std::max(3.0, slotW * 0.56);
+    fix_range(yMin, yMax);
+    // Period i is centred on x = i, counted from 1.
+    const double xMin = 0.5, xMax = static_cast<double>(n) + 0.5;
+    drawAxesAndGrid(p, area, xMin, xMax, yMin, yMax);
+    const double bw = std::max(3.0, area.width() / static_cast<double>(n) * 0.56);
     for (std::size_t i = 0; i < n; ++i) {
-        const double open = (i < s.extra.size()) ? s.extra[i] : s.y[i];
         const double close = s.y[i];
-        const bool up = close >= open;
-        const QColor c = up ? QColor("#16A34A") : QColor("#DC2626");
-        const double cx = area.left() + (static_cast<double>(i) + 0.5) * slotW;
+        const bool hasOpen = i < s.extra.size() && is_finite_d(s.extra[i]);
+        const double open = hasOpen ? s.extra[i] : close;
+        if (!is_finite_d(close) || !is_finite_d(s.lower[i]) || !is_finite_d(s.upper[i])) continue;
+        const QColor c = !hasOpen ? seriesColor(0, s) : close >= open ? QColor("#16A34A") : QColor("#DC2626");
+        const double cx = map_x(static_cast<double>(i + 1), area, xMin, xMax);
         p.setPen(QPen(c.darker(120), 1.2));
         p.drawLine(QPointF(cx, map_y(s.lower[i], area, yMin, yMax)),
                    QPointF(cx, map_y(s.upper[i], area, yMin, yMax)));
         const double syO = map_y(open, area, yMin, yMax);
         const double syC = map_y(close, area, yMin, yMax);
-        p.setBrush(c);
-        p.drawRect(QRectF(cx - bw * 0.5, std::min(syO, syC), bw, std::max(2.0, std::abs(syC - syO))));
+        if (hasOpen) {
+            p.setBrush(c);
+            p.drawRect(QRectF(cx - bw * 0.5, std::min(syO, syC), bw, std::max(2.0, std::abs(syC - syO))));
+        } else {
+            p.drawLine(QPointF(cx, syC), QPointF(cx + bw * 0.5, syC));  // high-low-close
+        }
+        if (hoverOut) {
+            hoverOut->push_back({QPointF(cx, syC), QStringLiteral("%1: H %2  L %3  C %4")
+                .arg(i + 1).arg(fmt_num(s.upper[i]), fmt_num(s.lower[i]), fmt_num(close))});
+        }
+    }
+    // Moving averages and similar lines
+    for (std::size_t si = 1; si < spec_.series.size(); ++si) {
+        const auto& l = spec_.series[si];
+        QPolygonF line;
+        for (std::size_t i = 0; i < l.y.size(); ++i) {
+            const double xv = i < l.x.size() ? l.x[i] : static_cast<double>(i + 1);
+            if (is_finite_d(xv) && is_finite_d(l.y[i])) {
+                line.push_back(QPointF(map_x(xv, area, xMin, xMax), map_y(l.y[i], area, yMin, yMax)));
+            }
+        }
+        p.setPen(QPen(seriesColor(si, l), std::max(1.0, l.line_width), parse_pen_style(l.line_style)));
+        p.setBrush(Qt::NoBrush);
+        p.drawPolyline(line);
     }
 }
 
@@ -1211,25 +1571,32 @@ void PlotCanvasWidget::drawWaterfall(QPainter& p, const QRectF& area,
     const std::size_t n = s.y.size();
     if (n == 0) return;
 
+    // lower/upper: the total before and after the step, else accumulate from 0.
+    const bool ends = s.lower.size() == n && s.upper.size() == n;
+    const auto finite_or = [](double v, double other) { return is_finite_d(v) ? v : other; };
     std::vector<QString> cats;
     double cum = 0.0, yMin = 0.0, yMax = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         cats.push_back(i < s.labels.size() ? QString::fromStdString(s.labels[i]) : QString::number(i + 1));
         cum += is_finite_d(s.y[i]) ? s.y[i] : 0.0;
-        yMin = std::min(yMin, cum);
-        yMax = std::max(yMax, cum);
+        yMin = std::min({yMin, cum, ends ? finite_or(s.lower[i], 0.0) : 0.0});
+        yMax = std::max({yMax, cum, ends ? finite_or(s.upper[i], 0.0) : 0.0});
     }
-    if (std::abs(yMax - yMin) < 1e-12) yMax = yMin + 1.0;
-    drawAxesAndGrid(p, area, 0.0, static_cast<double>(n), yMin, yMax * 1.1, true, cats);
+    if (!(yMax > yMin)) yMax = yMin + 1.0;
+    const double room = 0.05 * (yMax - yMin);
+    if (yMax > 0.0) yMax += room;
+    if (yMin < 0.0) yMin -= room;
+    drawAxesAndGrid(p, area, 0.0, static_cast<double>(n), yMin, yMax, true, cats);
 
     const double slotW = area.width() / static_cast<double>(n);
     const double bw = slotW * 0.68;
     double run = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
         const double delta = is_finite_d(s.y[i]) ? s.y[i] : 0.0;
-        const double next = run + delta;
-        const double sy0 = map_y(run, area, yMin, yMax * 1.1);
-        const double sy1 = map_y(next, area, yMin, yMax * 1.1);
+        if (ends) run = finite_or(delta >= 0.0 ? s.lower[i] : s.upper[i], run);
+        const double next = ends ? finite_or(delta >= 0.0 ? s.upper[i] : s.lower[i], run) : run + delta;
+        const double sy0 = map_y(run, area, yMin, yMax);
+        const double sy1 = map_y(next, area, yMin, yMax);
         const double sx = area.left() + static_cast<double>(i) * slotW + (slotW - bw) * 0.5;
         const QColor c = delta >= 0.0 ? QColor("#16A34A") : QColor("#DC2626");
         p.setBrush(c);
@@ -1259,6 +1626,14 @@ void PlotCanvasWidget::drawParallelCoords(QPainter& p, const QRectF& area,
         }
     }
 
+    // Values in [0, 1] are normalised already, over all rows; keep that scale.
+    const bool normalised = std::all_of(axMin.begin(), axMin.end(), [](double v) { return !(v < -1e-9); }) &&
+                            std::all_of(axMax.begin(), axMax.end(), [](double v) { return !(v > 1.0 + 1e-9); });
+    if (normalised) {
+        std::fill(axMin.begin(), axMin.end(), 0.0);
+        std::fill(axMax.begin(), axMax.end(), 1.0);
+    }
+
     p.setPen(QPen(QColor("#94A3B8"), 1.2));
     for (std::size_t a = 0; a < nAxes; ++a) {
         const double sx = area.left() + area.width() * static_cast<double>(a) / static_cast<double>(nAxes - 1);
@@ -1274,12 +1649,13 @@ void PlotCanvasWidget::drawParallelCoords(QPainter& p, const QRectF& area,
         QColor c = seriesColor(si, s);
         c.setAlpha(150);
         p.setPen(QPen(c, 1.3));
+        p.setBrush(Qt::NoBrush);
         QPainterPath path;
         bool started = false;
         for (std::size_t a = 0; a < s.y.size(); ++a) {
-            if (!is_finite_d(s.y[a]) || axMax[a] <= axMin[a]) { started = false; continue; }
+            if (!is_finite_d(s.y[a])) { started = false; continue; }
             const double sx = area.left() + area.width() * static_cast<double>(a) / static_cast<double>(nAxes - 1);
-            const double sy = map_y(s.y[a], area, axMin[a], axMax[a]);
+            const double sy = map_y(s.y[a], area, axMin[a], axMax[a]);  // constant axis: centre
             if (!started) { path.moveTo(sx, sy); started = true; }
             else path.lineTo(sx, sy);
         }
@@ -1289,16 +1665,55 @@ void PlotCanvasWidget::drawParallelCoords(QPainter& p, const QRectF& area,
 
 void PlotCanvasWidget::drawTernary(QPainter& p, const QRectF& area,
                                    std::vector<HoverPoint>* hoverOut) const {
-    const double h = std::min(area.height() * 0.9, area.width() * 0.866);
-    const double w = h / 0.866;
+    const double kH = std::sqrt(3.0) * 0.5;
+    const double h = std::min(area.height() * 0.9, area.width() * kH);
+    const double w = h / kH;
     const QPointF top(area.center().x(), area.center().y() - h * 0.5);
     const QPointF left(area.center().x() - w * 0.5, area.center().y() + h * 0.5);
     const QPointF right(area.center().x() + w * 0.5, area.center().y() + h * 0.5);
 
-    QPolygonF tri{top, left, right};
+    // Two encodings are in use. Mixture designs give the three proportions in
+    // x, y, z. TERNARYPLOT gives plot coordinates of a unit triangle, tx = b + c/2
+    // and ty = c * sqrt(3)/2, with z = a, so that a + tx + ty/sqrt(3) = 1.
+    bool cartesian = true;
+    bool proportions = true;
+    for (const auto& s : spec_.series) {
+        if (s.z.size() < s.x.size()) cartesian = false;
+        for (std::size_t i = 0; i < s.x.size() && i < s.y.size() && i < s.z.size(); ++i) {
+            if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i]) || !is_finite_d(s.z[i])) continue;
+            if (std::abs(s.z[i] + s.x[i] + s.y[i] / std::sqrt(3.0) - 1.0) > 1e-6) cartesian = false;
+            if (std::abs(s.z[i] + s.x[i] + s.y[i] - 1.0) > 1e-6) proportions = false;
+        }
+    }
+    // Points that all lie on one edge fit both; only TERNARYPLOT names the components.
+    if (cartesian && proportions) cartesian = spec_.col_labels.size() == 3;
+
     p.setPen(QPen(QColor("#1E293B"), 1.5));
     p.setBrush(QColor("#F8FAFC"));
-    p.drawPolygon(tri);
+    p.drawPolygon(QPolygonF{top, left, right});
+    p.setPen(QPen(QColor("#CBD5E1"), 0.8));
+    for (int k = 1; k < 5; ++k) {
+        const double f = k / 5.0;
+        p.drawLine(top * f + left * (1.0 - f), top * f + right * (1.0 - f));
+        p.drawLine(left * f + top * (1.0 - f), left * f + right * (1.0 - f));
+        p.drawLine(right * f + top * (1.0 - f), right * f + left * (1.0 - f));
+    }
+
+    std::array<QString, 3> names;  // top, left, right
+    if (spec_.col_labels.size() == 3) {
+        const std::array<int, 3> at = cartesian ? std::array{2, 0, 1} : std::array{0, 1, 2};
+        for (std::size_t k = 0; k < 3; ++k) {
+            names[k] = QString::fromStdString(spec_.col_labels[static_cast<std::size_t>(at[k])]);
+        }
+    } else {
+        names = {QString::fromStdString(spec_.x_label), QString::fromStdString(spec_.y_label),
+                 QString::fromStdString(spec_.z_label)};
+    }
+    p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.axis_font_size));
+    p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+    p.drawText(QRectF(top.x() + 8.0, top.y() - 8.0, 160.0, 18.0), Qt::AlignLeft | Qt::AlignVCenter, names[0]);
+    p.drawText(QRectF(left.x() - 80.0, left.y() + 3.0, 160.0, 18.0), Qt::AlignCenter, names[1]);
+    p.drawText(QRectF(right.x() - 80.0, right.y() + 3.0, 160.0, 18.0), Qt::AlignCenter, names[2]);
 
     for (std::size_t si = 0; si < spec_.series.size(); ++si) {
         const auto& s = spec_.series[si];
@@ -1306,17 +1721,308 @@ void PlotCanvasWidget::drawTernary(QPainter& p, const QRectF& area,
         p.setBrush(c);
         p.setPen(QPen(c.darker(120), 0.8));
         for (std::size_t i = 0; i < s.x.size() && i < s.y.size(); ++i) {
-            const double a = s.x[i];
-            const double b = s.y[i];
-            const double d = (i < s.z.size()) ? s.z[i] : std::max(0.0, 1.0 - a - b);
-            const double sum = std::max(1e-12, a + b + d);
-            const double fa = a / sum, fb = b / sum, fd = d / sum;
-            const QPointF pt = top * fa + left * fb + right * fd;
+            double fTop = 0.0, fLeft = 0.0, fRight = 0.0;
+            if (cartesian) {
+                fTop = s.y[i] / kH;
+                fLeft = s.z[i];
+                fRight = 1.0 - fTop - fLeft;
+            } else {
+                const double d = i < s.z.size() ? s.z[i] : std::max(0.0, 1.0 - s.x[i] - s.y[i]);
+                const double sum = s.x[i] + s.y[i] + d;
+                fTop = s.x[i] / sum;
+                fLeft = s.y[i] / sum;
+                fRight = d / sum;
+            }
+            if (!is_finite_d(fTop) || !is_finite_d(fLeft) || !is_finite_d(fRight)) continue;
+            const QPointF pt = top * fTop + left * fLeft + right * fRight;
             p.drawEllipse(pt, 4.0, 4.0);
             if (hoverOut) {
+                const auto a = cartesian ? std::array{fLeft, fRight, fTop} : std::array{fTop, fLeft, fRight};
                 hoverOut->push_back({pt, QStringLiteral("(%1, %2, %3)")
-                    .arg(fmt_num(fa), fmt_num(fb), fmt_num(fd))});
+                    .arg(fmt_num(a[0]), fmt_num(a[1]), fmt_num(a[2]))});
             }
+        }
+    }
+}
+
+void PlotCanvasWidget::drawSurface(QPainter& p, const QRectF& area,
+                                   std::vector<HoverPoint>* hoverOut) const {
+    const std::size_t rows = spec_.matrix.size();
+    std::size_t cols = rows > 0 ? spec_.matrix[0].size() : 0;
+    for (const auto& r : spec_.matrix) cols = std::min(cols, r.size());
+    if (rows < 2 || cols < 2) {
+        drawHeatmapOrContour(p, area, hoverOut);
+        return;
+    }
+    double vMin = std::numeric_limits<double>::infinity();
+    double vMax = -std::numeric_limits<double>::infinity();
+    for (const auto& row : spec_.matrix) {
+        for (double v : row) if (is_finite_d(v)) { vMin = std::min(vMin, v); vMax = std::max(vMax, v); }
+    }
+    fix_range(vMin, vMax);
+
+    // Isometric projection of the unit cube. u runs along the columns (right and
+    // towards the viewer), v along the rows (left and towards the viewer), w is up.
+    const double sx = area.width() * 0.46;
+    const double sy = area.height() * 0.24;
+    const double sz = area.height() * 0.44;
+    const QPointF origin(area.center().x(), area.top() + sz + area.height() * 0.04);
+    const auto project = [&](double u, double v, double w) {
+        return QPointF(origin.x() + (u - v) * sx, origin.y() + (u + v) * sy - w * sz);
+    };
+    const auto at = [&](std::size_t r, std::size_t c) {
+        return project(static_cast<double>(c) / static_cast<double>(cols - 1),
+                       static_cast<double>(r) / static_cast<double>(rows - 1),
+                       (spec_.matrix[r][c] - vMin) / (vMax - vMin));
+    };
+
+    p.setPen(QPen(QColor("#94A3B8"), 1.0));
+    p.setBrush(QColor("#F8FAFC"));
+    p.drawPolygon(QPolygonF{project(0, 0, 0), project(1, 0, 0), project(1, 1, 0), project(0, 1, 0)});
+    p.drawLine(project(0, 0, 0), project(0, 0, 1));
+    p.drawLine(project(1, 0, 0), project(1, 0, 1));
+    p.drawLine(project(0, 1, 0), project(0, 1, 1));
+    p.drawLine(project(0, 0, 1), project(1, 0, 1));
+    p.drawLine(project(0, 0, 1), project(0, 1, 1));
+
+    // Far patches first
+    for (std::size_t d = 0; d + 3 <= rows + cols - 1; ++d) {
+        for (std::size_t r = 0; r + 1 < rows && r <= d; ++r) {
+            const std::size_t c = d - r;
+            if (c + 1 >= cols) continue;
+            const double z[4] = {spec_.matrix[r][c], spec_.matrix[r][c + 1],
+                                 spec_.matrix[r + 1][c + 1], spec_.matrix[r + 1][c]};
+            if (!std::all_of(std::begin(z), std::end(z), is_finite_d)) continue;
+            const double t = (0.25 * (z[0] + z[1] + z[2] + z[3]) - vMin) / (vMax - vMin);
+            p.setBrush(viridis_color(t));
+            p.setPen(QPen(QColor(15, 23, 42, 90), 0.6));
+            p.drawPolygon(QPolygonF{at(r, c), at(r, c + 1), at(r + 1, c + 1), at(r + 1, c)});
+        }
+    }
+
+    p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.label_font_size));
+    p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+    const auto text = [&](QPointF pt, const QString& t, Qt::Alignment align = Qt::AlignCenter) {
+        p.drawText(QRectF(pt.x() - 60.0, pt.y() - 9.0, 120.0, 18.0), align | Qt::AlignVCenter, t);
+    };
+    const auto label = [&](const std::vector<std::string>& v, std::size_t i) {
+        return i < v.size() ? QString::fromStdString(v[i]) : QString();
+    };
+    // Columns (x) vary along the front left edge, v = 1; rows (y) along the front
+    // right edge, u = 1.
+    text(project(0.05, 1, 0) + QPointF(-68.0, 10.0), label(spec_.col_labels, 0), Qt::AlignRight);
+    text(project(0.95, 1, 0) + QPointF(-68.0, 10.0), label(spec_.col_labels, cols - 1), Qt::AlignRight);
+    text(project(1, 0.05, 0) + QPointF(68.0, 10.0), label(spec_.row_labels, 0), Qt::AlignLeft);
+    text(project(1, 0.95, 0) + QPointF(68.0, 10.0), label(spec_.row_labels, rows - 1), Qt::AlignLeft);
+    text(project(0.5, 1, 0) + QPointF(-74.0, 14.0), QString::fromStdString(spec_.x_label), Qt::AlignRight);
+    text(project(1, 0.5, 0) + QPointF(74.0, 14.0), QString::fromStdString(spec_.y_label), Qt::AlignLeft);
+    text(project(0, 1, 0) + QPointF(-64.0, 0.0), fmt_num(vMin), Qt::AlignRight);
+    text(project(0, 1, 1) + QPointF(-64.0, 0.0), fmt_num(vMax), Qt::AlignRight);
+    if (hoverOut) {
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) {
+                if (!is_finite_d(spec_.matrix[r][c])) continue;
+                hoverOut->push_back({at(r, c), QStringLiteral("(%1, %2): %3")
+                    .arg(label(spec_.row_labels, r), label(spec_.col_labels, c), fmt_num(spec_.matrix[r][c]))});
+            }
+        }
+    }
+}
+
+void PlotCanvasWidget::drawMultiPanel(QPainter& p, const QRectF& area,
+                                      std::vector<HoverPoint>* hoverOut) const {
+    const std::size_t n = spec_.series.size();
+    double xMin = 0, xMax = 1, yMin = 0, yMax = 1;
+    computeAutoBounds(xMin, xMax, yMin, yMax);
+    const QRectF whole(area.left(), area.top(), area.width() + 100.0 * (profile_.show_legend && spec_.show_legend && n > 1),
+                       area.height());
+    const auto nCols = static_cast<std::size_t>(std::ceil(std::sqrt(static_cast<double>(n))));
+    const std::size_t nRows = (n + nCols - 1) / nCols;
+    const double cw = whole.width() / static_cast<double>(nCols);
+    const double ch = whole.height() / static_cast<double>(nRows);
+    const QColor textCol(QString::fromStdString(profile_.text_color));
+    const QFont lf(QString::fromStdString(profile_.font_family), std::max(7, profile_.label_font_size - 1));
+
+    for (std::size_t si = 0; si < n; ++si) {
+        const auto& s = spec_.series[si];
+        const std::size_t row = si / nCols;
+        const std::size_t col = si % nCols;
+        const QRectF cell(whole.left() + static_cast<double>(col) * cw, whole.top() + static_cast<double>(row) * ch, cw, ch);
+        const QRectF strip(cell.left() + 3.0, cell.top() + 2.0, cell.width() - 6.0, 16.0);
+        const QRectF panel(strip.left(), strip.bottom(), strip.width(), std::max(10.0, cell.height() - 22.0));
+        p.fillRect(strip, QColor("#E2E8F0"));
+        p.setFont(lf);
+        p.setPen(textCol);
+        p.drawText(strip, Qt::AlignCenter, QString::fromStdString(s.name));
+        for_each_tick(xMin, xMax, 4, [&](double v, double step) {
+            const double sx = map_x(v, panel, xMin, xMax);
+            p.setPen(QPen(QColor(QString::fromStdString(profile_.grid_color)), 1.0));
+            p.drawLine(QPointF(sx, panel.top()), QPointF(sx, panel.bottom()));
+            if (si + nCols >= n) {
+                p.setPen(textCol);
+                p.drawText(QRectF(sx - 30.0, panel.bottom() + 2.0, 60.0, 14.0), Qt::AlignHCenter | Qt::AlignTop, fmt_tick(v, step));
+            }
+        });
+        for_each_tick(yMin, yMax, 4, [&](double v, double step) {
+            const double sy = map_y(v, panel, yMin, yMax);
+            p.setPen(QPen(QColor(QString::fromStdString(profile_.grid_color)), 1.0));
+            p.drawLine(QPointF(panel.left(), sy), QPointF(panel.right(), sy));
+            if (col == 0) {
+                p.setPen(textCol);
+                p.drawText(QRectF(panel.left() - 58.0, sy - 8.0, 54.0, 16.0), Qt::AlignRight | Qt::AlignVCenter, fmt_tick(v, step));
+            }
+        });
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(QString::fromStdString(profile_.axis_color)), 1.0));
+        p.drawRect(panel);
+        p.save();
+        p.setClipRect(panel);
+        const QColor c = seriesColor(si, s);
+        p.setPen(QPen(c.darker(120), 0.8));
+        p.setBrush(c);
+        const double r = std::max(2.0, s.marker_size * 0.5);
+        for (std::size_t i = 0; i < s.x.size() && i < s.y.size(); ++i) {
+            if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) continue;
+            const QPointF pt(map_x(s.x[i], panel, xMin, xMax), map_y(s.y[i], panel, yMin, yMax));
+            p.drawEllipse(pt, r, r);
+            if (hoverOut) {
+                hoverOut->push_back({pt, QStringLiteral("%1: (%2, %3)")
+                    .arg(QString::fromStdString(s.name), fmt_num(s.x[i]), fmt_num(s.y[i]))});
+            }
+        }
+        p.restore();
+    }
+    p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.axis_font_size, QFont::Medium));
+    p.setPen(textCol);
+    p.drawText(QRectF(whole.left(), whole.bottom() + 18.0, whole.width(), 20.0), Qt::AlignCenter,
+               QString::fromStdString(spec_.x_label));
+    p.save();
+    p.translate(whole.left() - 58.0, whole.center().y());
+    p.rotate(-90.0);
+    p.drawText(QRectF(-whole.height() * 0.5, -10.0, whole.height(), 20.0), Qt::AlignCenter,
+               QString::fromStdString(spec_.y_label));
+    p.restore();
+}
+
+void PlotCanvasWidget::drawDiagram(QPainter& p, const QRectF& area,
+                                   std::vector<HoverPoint>* hoverOut) const {
+    // Series of facial features scaled to 0..1 are Chernoff faces; anything else
+    // (cause-and-effect, Euler) is plain geometry.
+    const bool faces = std::all_of(spec_.series.begin(), spec_.series.end(), [](const auto& s) {
+        return s.kind == st::engine::PlotKind::Radar && s.labels.size() == s.y.size() && !s.y.empty();
+    }) && spec_.series[0].labels[0] == "Face Height";
+    if (!faces) {
+        // Polylines, points and texts in data coordinates: equal aspect, no axes.
+        double x0 = 0, x1 = 1, y0 = 0, y1 = 1;
+        computeAutoBounds(x0, x1, y0, y1);
+        const double k = std::min(area.width() / (x1 - x0), area.height() / (y1 - y0));
+        const auto to_px = [&](double x, double y) {
+            return area.center() + QPointF((x - 0.5 * (x0 + x1)) * k, (0.5 * (y0 + y1) - y) * k);
+        };
+        p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.label_font_size));
+        for (std::size_t si = 0; si < spec_.series.size(); ++si) {
+            const auto& s = spec_.series[si];
+            const QColor c = seriesColor(si, s);
+            const bool line = s.kind == st::engine::PlotKind::Line || s.show_line;
+            const std::size_t m = std::min(s.x.size(), s.y.size());
+            QPainterPath path;
+            bool started = false;
+            for (std::size_t i = 0; line && i < m; ++i) {
+                if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) { started = false; continue; }
+                if (started) path.lineTo(to_px(s.x[i], s.y[i]));
+                else path.moveTo(to_px(s.x[i], s.y[i]));
+                started = true;
+            }
+            p.setPen(QPen(c, std::max(1.0, s.line_width), parse_pen_style(s.line_style)));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+            const double r = std::max(2.0, s.marker_size * 0.55);
+            for (std::size_t i = 0; i < m; ++i) {
+                if (!is_finite_d(s.x[i]) || !is_finite_d(s.y[i])) continue;
+                const QPointF pt = to_px(s.x[i], s.y[i]);
+                if (s.show_markers) {
+                    p.setPen(QPen(c.darker(120), 0.8));
+                    p.setBrush(c);
+                    p.drawEllipse(pt, r, r);
+                }
+                if (i < s.labels.size() && !s.labels[i].empty()) {
+                    const QString text = QString::fromStdString(s.labels[i]);
+                    p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+                    if (s.show_markers || line) {
+                        p.drawText(QRectF(pt.x() + r + 3.0, pt.y() - 18.0, 260.0, 18.0),
+                                   Qt::AlignLeft | Qt::AlignVCenter, text);
+                    } else {
+                        p.drawText(QRectF(pt.x() - 130.0, pt.y() - 9.0, 260.0, 18.0), Qt::AlignCenter, text);
+                    }
+                    if (hoverOut) hoverOut->push_back({pt, text});
+                }
+            }
+        }
+        return;
+    }
+    const std::size_t n = spec_.series.size();
+    const auto nCols = static_cast<std::size_t>(
+        std::ceil(std::sqrt(static_cast<double>(n) * area.width() / std::max(1.0, area.height()))));
+    const std::size_t nRows = (n + nCols - 1) / nCols;
+    const double cw = area.width() / static_cast<double>(nCols);
+    const double ch = area.height() / static_cast<double>(nRows);
+    p.setFont(QFont(QString::fromStdString(profile_.font_family), profile_.label_font_size));
+    for (std::size_t si = 0; si < n; ++si) {
+        const auto& s = spec_.series[si];
+        // A feature without a variable stays at its middle value.
+        const auto f = [&](const char* name) {
+            for (std::size_t i = 0; i < s.labels.size(); ++i) {
+                if (s.labels[i] == name && is_finite_d(s.y[i])) return std::clamp(s.y[i], 0.0, 1.0);
+            }
+            return 0.5;
+        };
+        const QRectF cell(area.left() + static_cast<double>(si % nCols) * cw,
+                          area.top() + static_cast<double>(si / nCols) * ch, cw, ch - 16.0);
+        const double u = std::min(cell.width(), cell.height()) * 0.5;
+        const QPointF c = cell.center();
+        const double fw = u * (0.55 + 0.35 * f("Face Width"));
+        const double fh = u * (0.60 + 0.35 * f("Face Height"));
+        const QColor line = seriesColor(si, s).darker(130);
+        QColor skin = seriesColor(si, s);
+        skin.setAlpha(45);
+        p.setPen(QPen(line, 1.6));
+        p.setBrush(skin);
+        const double ear = u * (0.05 + 0.12 * f("Ear Size"));
+        p.drawEllipse(QPointF(c.x() - fw, c.y()), ear, ear * 1.4);
+        p.drawEllipse(QPointF(c.x() + fw, c.y()), ear, ear * 1.4);
+        p.drawEllipse(c, fw, fh);
+        const double ex = fw * (0.28 + 0.24 * f("Eye Spacing"));
+        const double ey = c.y() - fh * 0.22;
+        const double er = u * (0.06 + 0.09 * f("Eye Size"));
+        const double slant = er * 1.6 * (f("Eyebrow Slant") - 0.5);
+        for (const double side : {-1.0, 1.0}) {
+            const QPointF eye(c.x() + side * ex, ey);
+            p.setBrush(Qt::white);
+            p.drawEllipse(eye, er, er * 0.75);
+            p.setBrush(line);
+            const double pr = er * (0.2 + 0.45 * f("Pupil Size"));
+            p.drawEllipse(eye, pr, pr);
+            p.drawLine(QPointF(eye.x() - side * er, ey - er * 1.5 + slant),
+                       QPointF(eye.x() + side * er, ey - er * 1.5 - slant));
+        }
+        const double nose = fh * (0.10 + 0.22 * f("Nose Length"));
+        p.drawLine(QPointF(c.x(), c.y() - nose * 0.4), QPointF(c.x(), c.y() + nose * 0.6));
+        const double mw = fw * (0.22 + 0.38 * f("Mouth Width"));
+        const double my = c.y() + fh * 0.48;
+        const double smile = fh * 0.36 * (f("Mouth Smile") - 0.5);
+        QPainterPath mouth(QPointF(c.x() - mw, my - smile * 0.5));
+        mouth.quadTo(QPointF(c.x(), my + smile * 1.5), QPointF(c.x() + mw, my - smile * 0.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(mouth);
+        p.setPen(QColor(QString::fromStdString(profile_.text_color)));
+        p.drawText(QRectF(cell.left(), cell.bottom(), cell.width(), 15.0), Qt::AlignCenter,
+                   QString::fromStdString(s.name));
+        if (hoverOut) {
+            QString tip = QString::fromStdString(s.name);
+            for (std::size_t i = 0; i < s.y.size(); ++i) {
+                tip += QStringLiteral("\n%1: %2").arg(QString::fromStdString(s.labels[i]), fmt_num(s.y[i]));
+            }
+            hoverOut->push_back({c, tip});
         }
     }
 }

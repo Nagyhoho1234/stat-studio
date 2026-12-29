@@ -8,32 +8,151 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
+#include <charconv>
+#include <csignal>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
 
 using nlohmann::json;
 
-void print_usage() {
-    std::cout
-        << "StatStudio CLI (statcli)\n"
-        << "Usage:\n"
-        << "  statcli list [--json] [--category <cat>]\n"
-        << "  statcli describe <ID> [--json]\n"
-        << "  statcli run <ID> (--sample <name> | --data <path>) [--input k=v ...]\n"
-        << "              [--opt k=v ...] [--select <expr>] [--save] [--json] [--html <out.html>]\n"
-        << "  statcli script <file.sgs>\n"
-        << "  statcli import-gwproj <dir.gwproj>\n"
-        << "  statcli self-test\n";
+// Exit codes: 0 success, 1 the work failed, 2 the command line is wrong, 130 cancelled.
+constexpr int kFailed = 1;
+constexpr int kUsage = 2;
+constexpr int kCancelled = 130;
+
+constexpr std::string_view kUsageList = "  statcli list [--json] [--category <cat>]\n";
+constexpr std::string_view kUsageDescribe = "  statcli describe <ID> [--json]\n";
+constexpr std::string_view kUsageRun =
+    "  statcli run <ID> [--sample <name> | --data <path>] [--input k=v ...]\n"
+    "              [--encoding <name>] [--opt k=v ...] [--select <expr>] [--json]\n"
+    "              [--html <out.html>] [--save <out.csv>] [--images-dir <dir>]\n"
+    "              [--allow-scripts] [--python <path>] [--rscript <path>]\n"
+    "              [--script-timeout <seconds>]\n";
+constexpr std::string_view kScriptNotes =
+    "\n"
+    "  --allow-scripts   let PYTHON_EXEC and R_EXEC run their code on this computer.\n"
+    "                    Off by default; use it only with code you trust.\n"
+    "  --python, --rscript   interpreter to use instead of the one found automatically\n"
+    "  --script-timeout  stop a script after this many seconds (default 60)\n";
+constexpr std::string_view kRunNotes =
+    "\n"
+    "  --data   CSV/TSV, GeoEAS (.dat, .gslib, .geoeas) or .gwcol file\n"
+    "  --encoding  auto (default), utf-8, utf-16, utf-16be, windows-1250, windows-1252\n"
+    "  --save   write the data sheet with the result columns appended as CSV\n"
+    "  Data may be left out for procedures without required inputs.\n"
+    "  --images-dir      save the pictures a script produced; existing files are kept\n"
+    "  Use 'statcli describe <ID>' for the input and option names.\n";
+constexpr std::string_view kUsageScript =
+    "  statcli script <file.sgs> [--json] [--html <out.html>]\n"
+    "              [--allow-scripts] [--python <path>] [--rscript <path>]\n"
+    "              [--script-timeout <seconds>]\n";
+constexpr std::string_view kUsageGwproj =
+    "  statcli import-gwproj <dir.gwproj> [--save <out.stproj>]\n";
+constexpr std::string_view kUsageSelfTest = "  statcli self-test\n";
+
+void print_usage(std::ostream& os) {
+    os << "StatStudio CLI (statcli)\n"
+       << "Usage:\n"
+       << kUsageList << kUsageDescribe << kUsageRun << kUsageScript << kUsageGwproj << kUsageSelfTest
+       << "\nExit codes: 0 success, 1 failure, 2 wrong command line, 130 cancelled (Ctrl+C).\n";
 }
+
+int usage_error(const std::string& message, std::string_view usage) {
+    std::cerr << "Error: " << message << "\nUsage:\n" << usage;
+    return kUsage;
+}
+
+[[nodiscard]] bool wants_help(const std::vector<std::string>& args) {
+    return std::any_of(args.begin(), args.end(),
+                       [](const std::string& a) { return a == "--help" || a == "-h"; });
+}
+
+int print_help(std::string_view usage, std::string_view notes = {}, std::string_view more = {}) {
+    std::cout << "Usage:\n" << usage << notes << more;
+    return 0;
+}
+
+// Value of the flag at args[i]; reports a missing one. Advances i.
+[[nodiscard]] bool take_value(const std::vector<std::string>& args, std::size_t& i,
+                              std::string& value, std::string& error) {
+    if (i + 1 >= args.size() || args[i + 1].rfind("--", 0) == 0) {
+        error = "missing value after " + args[i];
+        return false;
+    }
+    value = args[++i];
+    return true;
+}
+
+// Handles --allow-scripts and its companions. False: args[i] is something else.
+[[nodiscard]] bool take_script_flag(const std::vector<std::string>& args, std::size_t& i,
+                                    st::engine::ExternalCodePolicy& policy, std::string& error) {
+    const std::string flag = args[i];
+    if (flag == "--allow-scripts") {
+        policy.allowed = true;
+        return true;
+    }
+    if (flag != "--python" && flag != "--rscript" && flag != "--script-timeout") return false;
+    std::string value;
+    if (!take_value(args, i, value, error)) return true;
+    if (flag == "--script-timeout") {
+        int seconds = 0;
+        const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+        if (ec != std::errc{} || end != value.data() + value.size() || seconds < 1) {
+            error = "--script-timeout needs a whole number of seconds, got '" + value + "'";
+        } else {
+            policy.timeout_seconds = seconds;
+        }
+        return true;
+    }
+    std::error_code ec;
+    const auto path = std::filesystem::absolute(st::app::path_from_utf8(value), ec);
+    if (ec || !std::filesystem::is_regular_file(path, ec)) {
+        error = "no such program: " + value;
+    } else {
+        (flag == "--python" ? policy.python_path : policy.r_path) = st::app::path_to_utf8(path);
+    }
+    return true;
+}
+
+// Text from data files need not be valid UTF-8; a plain dump() would throw on it.
+[[nodiscard]] std::string to_text(const json& j, int indent) {
+    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+}
+
+void print_json(const json& j) {
+    std::cout << to_text(j, 2) << "\n";
+}
+
+// The job Ctrl+C cancels.
+st::core::JobContext g_job;
+
+#ifdef _WIN32
+BOOL WINAPI on_console_event(DWORD type) {
+    if (type != CTRL_C_EVENT || g_job.is_cancelled()) return FALSE;  // second time: terminate
+    g_job.request_cancel();
+    return TRUE;
+}
+#else
+void on_interrupt(int sig) {
+    g_job.request_cancel();
+    std::signal(sig, SIG_DFL);
+}
+#endif
 
 [[nodiscard]] std::string to_lower_copy(std::string_view sv) {
     std::string out;
@@ -87,40 +206,32 @@ void print_usage() {
     return true;
 }
 
-[[nodiscard]] json parse_option_value(const std::string& raw) {
-    const std::string lower = to_lower_copy(raw);
-    if (lower == "true") return true;
-    if (lower == "false") return false;
-    try {
-        std::size_t consumed = 0;
-        const long long iv = std::stoll(raw, &consumed);
-        if (consumed == raw.size()) return iv;
-    } catch (...) {}
-    try {
-        std::size_t consumed = 0;
-        const double dv = std::stod(raw, &consumed);
-        if (consumed == raw.size()) return dv;
-    } catch (...) {}
-    return raw;
-}
-
 [[nodiscard]] int cmd_list(const st::app::AppService& app, const std::vector<std::string>& args) {
+    if (wants_help(args)) return print_help(kUsageList);
     bool as_json = false;
     std::string category;
+    std::string error;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--json") {
             as_json = true;
-        } else if (args[i] == "--category" && i + 1 < args.size()) {
-            category = args[++i];
+        } else if (args[i] == "--category") {
+            if (!take_value(args, i, category, error)) return usage_error(error, kUsageList);
         } else {
-            std::cerr << "Unknown argument for list: " << args[i] << "\n";
-            return 1;
+            return usage_error("unknown argument for list: " + args[i], kUsageList);
         }
     }
 
     const auto items = category.empty()
         ? app.registry().list_all()
         : app.registry().list_by_category(category);
+    if (!category.empty() && items.empty()) {
+        std::set<std::string> known;
+        for (const auto& m : app.registry().list_all()) known.insert(m.category);
+        std::string names;
+        for (const auto& k : known) names += (names.empty() ? "" : ", ") + k;
+        std::cerr << "Error: unknown category '" << category << "'. Categories: " << names << "\n";
+        return kUsage;
+    }
 
     if (as_json) {
         json arr = json::array();
@@ -135,7 +246,7 @@ void print_usage() {
                 {"aliases", m.aliases}
             });
         }
-        std::cout << arr.dump(2) << "\n";
+        print_json(arr);
     } else {
         for (const auto& m : items) {
             std::cout << m.id << "\t[" << m.category << "]\t" << m.display_name << "\n";
@@ -146,25 +257,20 @@ void print_usage() {
 }
 
 [[nodiscard]] int cmd_describe(const st::app::AppService& app, const std::vector<std::string>& args) {
-    if (args.empty()) {
-        std::cerr << "Error: describe requires a procedure ID\n";
-        return 1;
-    }
+    if (wants_help(args)) return print_help(kUsageDescribe);
     std::string id;
     bool as_json = false;
     for (const auto& a : args) {
         if (a == "--json") as_json = true;
-        else if (id.empty()) id = a;
-        else {
-            std::cerr << "Unknown argument for describe: " << a << "\n";
-            return 1;
-        }
+        else if (id.empty() && a.rfind("--", 0) != 0) id = a;
+        else return usage_error("unknown argument for describe: " + a, kUsageDescribe);
     }
+    if (id.empty()) return usage_error("describe needs a procedure ID", kUsageDescribe);
 
     auto proc = app.registry().find(id);
     if (!proc) {
-        std::cerr << "Unknown procedure: " << id << "\n";
-        return 1;
+        std::cerr << "Error: unknown procedure: " << id << "\n";
+        return kFailed;
     }
 
     const auto meta = proc->metadata();
@@ -199,6 +305,7 @@ void print_usage() {
                 {"key", o.key},
                 {"label", o.label},
                 {"kind", option_kind_name(o.kind)},
+                {"required", o.required},
                 {"default_value", o.default_value},
                 {"has_bounds", o.has_bounds},
                 {"min_val", o.min_val},
@@ -225,7 +332,7 @@ void print_usage() {
                 {"description", s.description}
             });
         }
-        std::cout << j.dump(2) << "\n";
+        print_json(j);
     } else {
         std::cout << meta.id << " — " << meta.display_name << "\n"
                   << "Category: " << meta.category << "\n"
@@ -241,8 +348,14 @@ void print_usage() {
             std::cout << "\nOptions:\n";
             for (const auto& o : opts) {
                 std::cout << "  - " << o.key << " (" << option_kind_name(o.kind)
-                          << ", default=" << o.default_value.dump() << "): "
-                          << o.label << "\n";
+                          << (o.required ? ", required"
+                              : o.default_value.is_null() ? ", unset by default"
+                              : ", default=" + to_text(o.default_value, -1));
+                if (o.has_bounds) std::cout << ", " << o.min_val << " to " << o.max_val;
+                for (std::size_t k = 0; k < o.enum_choices.size(); ++k) {
+                    std::cout << (k == 0 ? ", one of " : " | ") << o.enum_choices[k];
+                }
+                std::cout << "): " << o.label << "\n";
             }
         }
         if (!outs.empty()) {
@@ -263,103 +376,168 @@ void print_usage() {
     return 0;
 }
 
+[[nodiscard]] st::core::Result<void> load_data(st::app::AppService& app, const std::string& path,
+                                               const st::io::ImportOptions& options) {
+    const auto p = st::app::path_from_utf8(path);
+    const std::string ext = to_lower_copy(st::app::path_to_utf8(p.extension()));
+    if (ext == ".dat" || ext == ".gslib" || ext == ".geoeas") return app.import_geoeas(p, options);
+    if (ext == ".gwcol") return app.import_gwcol(p);
+    return app.import_csv(p, options);
+}
+
 [[nodiscard]] int cmd_run(st::app::AppService& app, const std::vector<std::string>& args) {
-    if (args.empty()) {
-        std::cerr << "Error: run requires a procedure ID\n";
-        return 1;
+    if (wants_help(args)) return print_help(kUsageRun, kRunNotes, kScriptNotes);
+    if (args.empty() || args[0].rfind("--", 0) == 0) {
+        return usage_error("run needs a procedure ID", kUsageRun);
     }
 
     const std::string proc_id = args[0];
+    const auto proc = app.registry().find(proc_id);
+    if (!proc) {
+        std::cerr << "Error: unknown procedure: " << proc_id << "\n";
+        return kFailed;
+    }
+
     std::string sample_name;
+    std::vector<std::string> notes;
+    st::io::ImportOptions import;
+    import.notes = &notes;
     std::string data_path;
     std::string html_path;
+    std::string save_path;
+    std::string images_dir;
     bool as_json = false;
-    bool save_cols = false;
     st::engine::ProcedureRequest req;
+    req.preferences = app.session().preferences;
 
+    const auto name_eq = st::model::Datasheet::name_eq;
+    std::string error;
     for (std::size_t i = 1; i < args.size(); ++i) {
         const auto& a = args[i];
-        if (a == "--sample" && i + 1 < args.size()) {
-            sample_name = args[++i];
-        } else if (a == "--data" && i + 1 < args.size()) {
-            data_path = args[++i];
-        } else if (a == "--input" && i + 1 < args.size()) {
-            std::string k, v;
-            if (!split_kv(args[++i], k, v)) {
-                std::cerr << "Invalid --input format (expected k=v)\n";
-                return 1;
-            }
-            req.inputs[k] = v;
-        } else if (a == "--opt" && i + 1 < args.size()) {
-            std::string k, v;
-            if (!split_kv(args[++i], k, v)) {
-                std::cerr << "Invalid --opt format (expected k=v)\n";
-                return 1;
-            }
-            req.options[k] = parse_option_value(v);
-        } else if (a == "--select" && i + 1 < args.size()) {
-            req.select_expr = args[++i];
-        } else if (a == "--html" && i + 1 < args.size()) {
-            html_path = args[++i];
-        } else if (a == "--json") {
+        if (a == "--json") {
             as_json = true;
-        } else if (a == "--save") {
-            save_cols = true;
-        } else {
-            std::cerr << "Unknown argument for run: " << a << "\n";
-            return 1;
+            continue;
+        }
+        if (take_script_flag(args, i, app.external_code().policy, error)) {
+            if (!error.empty()) return usage_error(error, kUsageRun);
+            continue;
+        }
+        std::string value;
+        if (a != "--sample" && a != "--data" && a != "--input" && a != "--opt" && a != "--select" &&
+            a != "--html" && a != "--save" && a != "--encoding" && a != "--images-dir") {
+            return usage_error("unknown argument for run: " + a, kUsageRun);
+        }
+        if (!take_value(args, i, value, error)) return usage_error(error, kUsageRun);
+        if (a == "--sample") sample_name = value;
+        else if (a == "--data") data_path = value;
+        else if (a == "--select") req.select_expr = value;
+        else if (a == "--html") html_path = value;
+        else if (a == "--save") save_path = value;
+        else if (a == "--images-dir") images_dir = value;
+        else if (a == "--encoding") {
+            const auto enc = st::io::parse_text_encoding(value);
+            if (!enc) return usage_error("unknown encoding: " + value, kUsageRun);
+            import.encoding = *enc;
+        }
+        else {
+            std::string k, v;
+            if (!split_kv(value, k, v)) {
+                return usage_error("expected name=value after " + a + ", got '" + value + "'", kUsageRun);
+            }
+            std::vector<std::string> known;
+            if (a == "--input") {
+                for (const auto& f : proc->inputs()) known.push_back(f.key);
+            } else {
+                for (const auto& o : proc->options()) known.push_back(o.key);
+                for (const auto& pane : proc->outputs()) {
+                    for (const auto& o : pane.pane_options) known.push_back(o.key);
+                }
+            }
+            const auto it = std::find_if(known.begin(), known.end(),
+                                         [&](const std::string& n) { return name_eq(n, k); });
+            if (it == known.end()) {
+                std::string names;
+                for (const auto& n : known) names += (names.empty() ? "" : ", ") + n;
+                std::cerr << "Error: " << proc->metadata().id << " has no "
+                          << (a == "--input" ? "input" : "option") << " '" << k << "'. "
+                          << (known.empty() ? "It has none." : "Known: " + names) << "\n";
+                return kUsage;
+            }
+            // Option values stay text here; the engine converts them by declared kind.
+            if (a == "--input") req.inputs[*it] = v;
+            else req.options[*it] = v;
         }
     }
 
-    if (sample_name.empty() == data_path.empty()) {
-        std::cerr << "Error: specify exactly one of --sample <name> or --data <path>\n";
-        return 1;
+    if (!sample_name.empty() && !data_path.empty()) {
+        return usage_error("give only one of --sample and --data", kUsageRun);
+    }
+    const auto specs = proc->inputs();
+    const bool needs_data = std::any_of(specs.begin(), specs.end(), [](const auto& f) { return f.required; });
+    if (needs_data && sample_name.empty() && data_path.empty()) {
+        return usage_error("give the data with --sample <name> or --data <path>", kUsageRun);
     }
 
     st::core::Result<void> load_res;
-    if (!sample_name.empty()) {
-        load_res = app.load_sample(sample_name);
-    } else {
-        const std::filesystem::path p(data_path);
-        const std::string ext = to_lower_copy(p.extension().string());
-        if (ext == ".dat" || ext == ".gslib" || ext == ".geoeas") {
-            load_res = app.import_geoeas(p);
-        } else if (ext == ".gwcol") {
-            load_res = app.import_gwcol(p);
-        } else {
-            load_res = app.import_csv(p);
-        }
-    }
+    if (!sample_name.empty()) load_res = app.load_sample(sample_name);
+    else if (!data_path.empty()) load_res = load_data(app, data_path, import);
+    for (const auto& n : notes) std::cerr << "Note: " << n << "\n";
     if (!load_res) {
         std::cerr << "Failed to load dataset: " << load_res.error().message << "\n";
-        return 1;
+        return kFailed;
     }
 
-    st::core::JobContext job;
-    auto res = app.run_procedure(proc_id, req, job);
+    if (st::app::runs_external_code(*proc) && !app.external_code().policy.allowed) {
+        std::cerr << "Note: the script is not run without --allow-scripts\n";
+    }
+    auto res = app.run_procedure(proc_id, req, g_job);
     if (!res) {
         std::cerr << "Procedure failed [" << st::core::error_code_name(res.error().code)
                   << "]: " << res.error().message << "\n";
-        return 1;
+        return res.error().code == st::core::ErrorCode::Cancelled ? kCancelled : kFailed;
     }
 
-    if (save_cols) {
+    std::size_t n_saved = 0;
+    if (!save_path.empty()) {
+        if (res->saveable_columns.empty()) {
+            std::cerr << "Error: this analysis has no result columns to save\n";
+            return kFailed;
+        }
         auto saved = app.save_columns(*res);
+        if (saved) {
+            n_saved = saved->size();
+            auto written = app.export_csv(st::app::path_from_utf8(save_path));
+            if (!written) saved = written.error();
+        }
         if (!saved) {
-            std::cerr << "Warning: failed to save columns: " << saved.error().message << "\n";
+            std::cerr << "Failed to save result columns: " << saved.error().message << "\n";
+            return kFailed;
         }
     }
 
     if (!html_path.empty()) {
-        auto hres = app.export_html(*res, html_path);
+        auto hres = app.export_html(*res, st::app::path_from_utf8(html_path));
         if (!hres) {
             std::cerr << "Failed to write HTML report: " << hres.error().message << "\n";
-            return 1;
+            return kFailed;
         }
     }
 
+    std::vector<std::filesystem::path> images;
+    if (!images_dir.empty()) {
+        notes.clear();
+        auto saved = st::app::save_images(*res, st::app::path_from_utf8(images_dir), &notes);
+        for (const auto& n : notes) std::cerr << "Note: " << n << "\n";
+        if (!saved) {
+            std::cerr << "Failed to save images: " << saved.error().message << "\n";
+            return kFailed;
+        }
+        images = std::move(*saved);
+        if (res->images.empty()) std::cerr << "Note: this analysis produced no images\n";
+    }
+
     if (as_json) {
-        std::cout << res->to_json().dump(2) << "\n";
+        print_json(res->to_json());
     } else {
         std::cout << "=== " << res->title << " (" << res->procedure_id << ") ===\n";
         if (!res->analysis_summary.empty()) {
@@ -374,6 +552,11 @@ void print_usage() {
                 std::cout << "  - " << pl.key << ": " << pl.title << "\n";
             }
         }
+        if (!res->images.empty()) {
+            std::cout << "Images: " << res->images.size()
+                      << (images_dir.empty() ? " (save them with --images-dir)" : "") << "\n";
+            for (const auto& path : images) std::cout << "  - " << st::app::path_to_utf8(path) << "\n";
+        }
         if (!res->warnings.empty()) {
             std::cout << "Warnings:\n";
             for (const auto& w : res->warnings) {
@@ -383,34 +566,101 @@ void print_usage() {
         if (!html_path.empty()) {
             std::cout << "HTML exported to: " << html_path << "\n";
         }
+        if (!save_path.empty()) {
+            std::cout << "Data and " << n_saved << " result column(s) written to: " << save_path << "\n";
+        }
     }
     return 0;
 }
 
 [[nodiscard]] int cmd_script(st::app::AppService& app, const std::vector<std::string>& args) {
-    if (args.empty()) {
-        std::cerr << "Error: script requires a .sgs file path\n";
-        return 1;
+    if (wants_help(args)) return print_help(kUsageScript, kScriptNotes);
+    std::string path;
+    std::string html_path;
+    std::string error;
+    bool as_json = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--json") as_json = true;
+        else if (take_script_flag(args, i, app.external_code().policy, error)) {
+            if (!error.empty()) return usage_error(error, kUsageScript);
+        } else if (args[i] == "--html") {
+            if (!take_value(args, i, html_path, error)) return usage_error(error, kUsageScript);
+        } else if (path.empty() && args[i].rfind("--", 0) != 0) path = args[i];
+        else return usage_error("unknown argument for script: " + args[i], kUsageScript);
     }
-    std::ifstream ifs(args[0], std::ios::binary);
+    if (path.empty()) return usage_error("script needs an .sgs file", kUsageScript);
+
+    std::ifstream ifs(st::app::path_from_utf8(path), std::ios::binary);
     if (!ifs) {
-        std::cerr << "Failed to open script file: " << args[0] << "\n";
-        return 1;
+        std::cerr << "Failed to open script file: " << path << "\n";
+        return kFailed;
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    st::core::JobContext job;
-    auto res = app.run_xml_script(oss.str(), job);
+    auto res = app.run_xml_script(oss.str(), g_job);
     if (!res) {
         std::cerr << "Script execution failed: " << res.error().message << "\n";
-        return 1;
+        return res.error().code == st::core::ErrorCode::Cancelled ? kCancelled : kFailed;
     }
-    std::cout << "Procedures run: " << res->procedures_run
-              << ", Errors: " << res->errors << "\n";
-    for (const auto& line : res->log) {
-        std::cout << "  " << line << "\n";
+    if (!html_path.empty()) {
+        std::ofstream ofs(st::app::path_from_utf8(html_path), std::ios::binary);
+        ofs << app.export_session_html_string(res->outputs, app.session().name);
+        ofs.close();
+        if (!ofs) {
+            std::cerr << "Failed to write HTML report: " << html_path << "\n";
+            return kFailed;
+        }
     }
-    return res->errors == 0 ? 0 : 1;
+    if (as_json) {
+        json outputs = json::array();
+        for (const auto& o : res->outputs) outputs.push_back(o.to_json());
+        print_json({{"procedures_run", res->procedures_run},
+                    {"errors", res->errors},
+                    {"warnings", res->warnings},
+                    {"log", res->log},
+                    {"outputs", std::move(outputs)}});
+    } else {
+        std::cout << "Procedures run: " << res->procedures_run << ", Errors: " << res->errors
+                  << ", Warnings: " << res->warnings << "\n";
+        for (const auto& line : res->log) std::cout << "  " << line << "\n";
+        if (!html_path.empty()) std::cout << "HTML exported to: " << html_path << "\n";
+    }
+    return res->errors == 0 ? 0 : kFailed;
+}
+
+[[nodiscard]] int cmd_import_gwproj(st::app::AppService& app, const std::vector<std::string>& args) {
+    if (wants_help(args)) return print_help(kUsageGwproj);
+    std::string dir;
+    std::string save_path;
+    std::string error;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--save") {
+            if (!take_value(args, i, save_path, error)) return usage_error(error, kUsageGwproj);
+        } else if (dir.empty() && args[i].rfind("--", 0) != 0) dir = args[i];
+        else return usage_error("unknown argument for import-gwproj: " + args[i], kUsageGwproj);
+    }
+    if (dir.empty()) return usage_error("import-gwproj needs a .gwproj directory", kUsageGwproj);
+
+    std::vector<std::string> skipped;
+    auto res = app.import_gwproj(st::app::path_from_utf8(dir), &skipped);
+    if (!res) {
+        std::cerr << "Failed to import .gwproj: " << res.error().message << "\n";
+        return kFailed;
+    }
+    if (!save_path.empty()) {
+        auto saved = app.save_project(st::app::path_from_utf8(save_path));
+        if (!saved) {
+            std::cerr << "Failed to save project: " << saved.error().message << "\n";
+            return kFailed;
+        }
+    }
+    std::cout << "Imported " << *res << " of " << (*res + skipped.size()) << " dataset(s) from " << dir << "\n";
+    if (!skipped.empty()) {
+        std::cerr << "Not imported, all 26 sheets are in use:\n";
+        for (const auto& name : skipped) std::cerr << "  " << name << "\n";
+        return kFailed;
+    }
+    return 0;
 }
 
 [[nodiscard]] int cmd_self_test(st::app::AppService& app) {
@@ -439,6 +689,8 @@ void print_usage() {
                          const std::map<std::string, std::string>& inputs,
                          const std::string& select_expr = {}) {
         if (!app.registry().contains(proc_id)) {
+            std::cerr << "[FAIL] " << proc_id << " is not registered\n";
+            ++checks_failed;
             return;
         }
         auto lres = app.load_sample(sample);
@@ -481,7 +733,7 @@ void print_usage() {
     run_check("bodytemp", "ONEVAR", {{"Data", "Temperature"}}, "Temperature > 97.5");
 
     // XML script round-trip check
-    if (app.registry().contains("ONEVAR")) {
+    {
         const std::string xml =
             "<statgraphics>\n"
             "  <data Source=\"sample:bodytemp\" Sheet=\"A\"/>\n"
@@ -522,50 +774,82 @@ void print_usage() {
 
     std::cout << "Self-test summary: " << checks_passed << " passed, "
               << checks_failed << " failed\n";
-    return checks_failed == 0 ? 0 : 1;
+    return checks_failed == 0 ? 0 : kFailed;
+}
+
+[[nodiscard]] int dispatch(const std::vector<std::string>& argv) {
+    if (argv.empty()) {
+        print_usage(std::cerr);
+        return kUsage;
+    }
+    const std::string& cmd = argv[0];
+    const std::vector<std::string> args(argv.begin() + 1, argv.end());
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+        print_usage(std::cout);
+        return 0;
+    }
+
+    st::app::AppService app;
+    if (cmd == "list")          return cmd_list(app, args);
+    if (cmd == "describe")      return cmd_describe(app, args);
+    if (cmd == "run")           return cmd_run(app, args);
+    if (cmd == "script")        return cmd_script(app, args);
+    if (cmd == "import-gwproj") return cmd_import_gwproj(app, args);
+    if (cmd == "self-test") {
+        if (wants_help(args)) return print_help(kUsageSelfTest);
+        if (!args.empty()) return usage_error("self-test takes no arguments", kUsageSelfTest);
+        return cmd_self_test(app);
+    }
+    std::cerr << "Error: unknown command: " << cmd << "\n";
+    print_usage(std::cerr);
+    return kUsage;
+}
+
+// Command line as UTF-8. On Windows argv is in the ANSI code page, which cannot
+// hold every file or column name.
+[[nodiscard]] std::vector<std::string> utf8_args(int argc, char** argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    (void)argv;
+    (void)argc;
+    int n = 0;
+    if (LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &n)) {
+        for (int i = 1; i < n; ++i) {
+            out.push_back(st::app::path_to_utf8(std::filesystem::path(wide[i])));
+        }
+        LocalFree(wide);
+    }
+#else
+    for (int i = 1; i < argc; ++i) out.emplace_back(argv[i]);
+#endif
+    return out;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        print_usage();
-        return 1;
-    }
-
-    const std::string cmd = argv[1];
-    std::vector<std::string> args;
-    args.reserve(static_cast<std::size_t>(std::max(0, argc - 2)));
-    for (int i = 2; i < argc; ++i) {
-        args.emplace_back(argv[i]);
-    }
-
-    st::app::AppService app;
-
-    if (cmd == "list")      return cmd_list(app, args);
-    if (cmd == "describe")  return cmd_describe(app, args);
-    if (cmd == "run")       return cmd_run(app, args);
-    if (cmd == "script")    return cmd_script(app, args);
-    if (cmd == "import-gwproj") {
-        if (args.empty()) {
-            std::cerr << "Error: import-gwproj requires a .gwproj directory path\n";
-            return 1;
+#ifdef _WIN32
+    const UINT old_cp = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#else
+    std::signal(SIGINT, on_interrupt);
+#endif
+    int rc = kFailed;
+    try {
+        rc = dispatch(utf8_args(argc, argv));
+        std::cout.flush();
+        if (!std::cout && rc == 0) {
+            std::cerr << "Error: writing the output failed\n";
+            rc = kFailed;
         }
-        auto res = app.import_gwproj(args[0]);
-        if (!res) {
-            std::cerr << "Failed to import .gwproj: " << res.error().message << "\n";
-            return 1;
-        }
-        std::cout << "Imported " << *res << " dataset(s) from " << args[0] << "\n";
-        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+    } catch (...) {
+        std::cerr << "Error: unexpected failure\n";
     }
-    if (cmd == "self-test") return cmd_self_test(app);
-    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
-        print_usage();
-        return 0;
-    }
-
-    std::cerr << "Unknown command: " << cmd << "\n";
-    print_usage();
-    return 1;
+#ifdef _WIN32
+    if (old_cp != 0) SetConsoleOutputCP(old_cp);
+#endif
+    return rc;
 }

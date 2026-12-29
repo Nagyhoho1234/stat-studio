@@ -24,19 +24,6 @@ double eval_poly_horner(const double* coeffs, size_t count, double u) {
     return acc;
 }
 
-double log_hypergeom_pmf(int64_t x, int64_t r1, int64_t r2, int64_t c1, int64_t c2) {
-    const int64_t n = r1 + r2;
-    return std::lgamma(static_cast<double>(r1 + 1)) +
-           std::lgamma(static_cast<double>(r2 + 1)) +
-           std::lgamma(static_cast<double>(c1 + 1)) +
-           std::lgamma(static_cast<double>(c2 + 1)) -
-           std::lgamma(static_cast<double>(n + 1)) -
-           std::lgamma(static_cast<double>(x + 1)) -
-           std::lgamma(static_cast<double>(r1 - x + 1)) -
-           std::lgamma(static_cast<double>(c1 - x + 1)) -
-           std::lgamma(static_cast<double>(r2 - c1 + x + 1));
-}
-
 // Rorabacher (1991), Analytical Chemistry 63(2):139-146, Table 1
 // Two-sided critical values for Dixon Q (r10) for n = 3..30.
 // Columns correspond to alpha = {0.20, 0.10, 0.05, 0.02, 0.01}.
@@ -81,7 +68,8 @@ double dixon_q_pvalue_from_table(double q, size_t n) {
         return std::clamp(p_two, 0.0, 1.0);
     }
 
-    const size_t row_idx = std::clamp(n, size_t{3}, size_t{30}) - 3;
+    if (n > 30) return std::numeric_limits<double>::quiet_NaN();  // beyond the published table
+    const size_t row_idx = n - 3;
     const auto& row = kDixonCritTable[row_idx];
 
     if (q <= row[0]) {
@@ -120,18 +108,20 @@ TestResult shapiro_wilk_test(const std::vector<double>& x) {
     const double nd = static_cast<double>(n);
     const double mean = std::accumulate(sorted.begin(), sorted.end(), 0.0) / nd;
     double ssx = 0.0;
+    // Work in units of the range, so that the squares cannot over- or underflow.
+    const double spread = (sorted.back() > sorted.front()) ? sorted.back() - sorted.front() : 1.0;
     for (double v : sorted) {
-        const double d = v - mean;
+        const double d = (v - mean) / spread;
         ssx += d * d;
     }
-    if (ssx <= 1e-30) {
-        r.statistic = 1.0;
-        r.p_value = 1.0;
+    if (effectively_constant(sorted)) {
+        r.statistic = std::numeric_limits<double>::quiet_NaN();
+        r.p_value = std::numeric_limits<double>::quiet_NaN();
         return r;
     }
 
     if (n == 3) {
-        const double w = std::clamp(0.5 * (sorted[2] - sorted[0]) * (sorted[2] - sorted[0]) / ssx,
+        const double w = std::clamp(0.5 / ssx,
                                     0.75, 1.0);
         r.statistic = w;
         const double p = (6.0 / std::numbers::pi) *
@@ -178,7 +168,7 @@ TestResult shapiro_wilk_test(const std::vector<double>& x) {
 
     double num = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        num += a[i] * sorted[i];
+        num += a[i] * ((sorted[i] - mean) / spread);
     }
     const double w = std::clamp((num * num) / ssx, 0.0, 1.0);
     r.statistic = w;
@@ -196,14 +186,14 @@ TestResult shapiro_wilk_test(const std::vector<double>& x) {
         const double sigma = std::exp(1.3822 - 0.77857 * nd + 0.062767 * nd * nd -
                                       0.0020322 * nd * nd * nd);
         const double z = (y - mu) / std::max(sigma, 1e-12);
-        r.p_value = std::clamp(1.0 - normal_cdf(z), 0.0, 1.0);
+        r.p_value = normal_sf(z);
     } else {
         const double ln = std::log(nd);
         const double y = std::log(one_minus_w);
         const double mu = -1.5861 - 0.31082 * ln - 0.083751 * ln * ln + 0.0038915 * ln * ln * ln;
         const double sigma = std::exp(-0.4803 - 0.082676 * ln + 0.0030302 * ln * ln);
         const double z = (y - mu) / std::max(sigma, 1e-12);
-        r.p_value = std::clamp(1.0 - normal_cdf(z), 0.0, 1.0);
+        r.p_value = normal_sf(z);
     }
     return r;
 }
@@ -227,10 +217,10 @@ AndersonDarlingResult anderson_darling_normal(const std::vector<double>& x) {
         ss += d * d;
     }
     const double sd = std::sqrt(ss / (nd - 1.0));
-    if (sd <= 1e-30) {
-        res.a2 = std::numeric_limits<double>::infinity();
-        res.a2_star = std::numeric_limits<double>::infinity();
-        res.p_value = 0.0;
+    if (effectively_constant(sorted)) {
+        res.a2 = std::numeric_limits<double>::quiet_NaN();
+        res.a2_star = std::numeric_limits<double>::quiet_NaN();
+        res.p_value = std::numeric_limits<double>::quiet_NaN();
         return res;
     }
 
@@ -250,7 +240,9 @@ AndersonDarlingResult anderson_darling_normal(const std::vector<double>& x) {
 
     // D'Agostino & Stephens (1986), p. 127 piecewise p-value formula.
     double p = 1.0;
-    if (a >= 0.6) {
+    if (a >= 13.0) {
+        p = 0.0;  // the quadratic below turns upwards for large a; p < 1e-30 here
+    } else if (a >= 0.6) {
         p = std::exp(1.2937 - 5.709 * a + 0.0186 * a * a);
     } else if (a > 0.34) {
         p = std::exp(0.9177 - 4.279 * a - 1.38 * a * a);
@@ -270,6 +262,7 @@ RunsTestResult runs_test_above_below_median(const std::vector<double>& x) {
     for (double v : x) {
         if (st::core::is_finite_data(v)) clean.push_back(v);
     }
+    res.p_value = std::numeric_limits<double>::quiet_NaN();
     if (clean.size() < 2) return res;
 
     auto sorted = clean;
@@ -294,7 +287,6 @@ RunsTestResult runs_test_above_below_median(const std::vector<double>& x) {
     res.n_below = n2;
     if (n1 == 0 || n2 == 0) {
         res.runs = (n1 + n2 > 0) ? 1 : 0;
-        res.p_value = 1.0;
         return res;
     }
 
@@ -309,13 +301,9 @@ RunsTestResult runs_test_above_below_median(const std::vector<double>& x) {
     const double nd = n1d + n2d;
     res.expected_runs = 1.0 + (2.0 * n1d * n2d) / nd;
     const double var = (2.0 * n1d * n2d * (2.0 * n1d * n2d - nd)) / (nd * nd * (nd - 1.0));
-    if (var <= 1e-18) {
-        res.z_stat = 0.0;
-        res.p_value = 1.0;
-        return res;
-    }
+    if (!(var > 0.0)) return res;
     res.z_stat = (static_cast<double>(runs) - res.expected_runs) / std::sqrt(var);
-    res.p_value = std::clamp(2.0 * (1.0 - normal_cdf(std::abs(res.z_stat))), 0.0, 1.0);
+    res.p_value = 2.0 * normal_sf(std::abs(res.z_stat));
     return res;
 }
 
@@ -325,6 +313,7 @@ TestResult chi2_gof_test(const std::vector<double>& observed,
     TestResult r;
     r.name = "Chi-Squared Goodness-of-Fit Test";
     const size_t k = observed.size();
+    r.p_value = std::numeric_limits<double>::quiet_NaN();
     if (k < 2) return r;
 
     std::vector<double> exp_vals = expected;
@@ -353,7 +342,7 @@ TestResult chi2_gof_test(const std::vector<double>& observed,
     const int df = std::max(1, static_cast<int>(k) - 1 - std::max(0, ddof));
     r.statistic = chi2;
     r.df = static_cast<double>(df);
-    r.p_value = std::clamp(1.0 - chi2_cdf(chi2, r.df), 0.0, 1.0);
+    r.p_value = chi2_sf(chi2, r.df);
     return r;
 }
 
@@ -361,6 +350,7 @@ Chi2IndependenceResult chi2_independence(const Eigen::MatrixXd& contingency_matr
     Chi2IndependenceResult res;
     const Eigen::Index rows = contingency_matrix.rows();
     const Eigen::Index cols = contingency_matrix.cols();
+    res.p_value = std::numeric_limits<double>::quiet_NaN();
     if (rows < 2 || cols < 2) {
         return res;
     }
@@ -386,7 +376,7 @@ Chi2IndependenceResult chi2_independence(const Eigen::MatrixXd& contingency_matr
 
     res.chi2 = chi2;
     res.df = static_cast<double>((rows - 1) * (cols - 1));
-    res.p_value = std::clamp(1.0 - chi2_cdf(chi2, res.df), 0.0, 1.0);
+    res.p_value = chi2_sf(chi2, res.df);
     res.phi = std::sqrt(chi2 / total);
     const double min_dim = static_cast<double>(std::min(rows - 1, cols - 1));
     res.cramers_v = (min_dim > 0.0) ? std::sqrt(chi2 / (total * min_dim)) : 0.0;
@@ -415,26 +405,57 @@ FisherExactResult fisher_exact_2x2(int64_t a, int64_t b, int64_t c, int64_t d) {
     const int64_t r1 = a + b;
     const int64_t r2 = c + d;
     const int64_t c1 = a + c;
-    const int64_t c2 = b + d;
     const int64_t x_min = std::max<int64_t>(0, c1 - r2);
     const int64_t x_max = std::min<int64_t>(r1, c1);
 
-    const double p_obs = std::exp(log_hypergeom_pmf(a, r1, r2, c1, c2));
-    const double tol = p_obs * (1.0 + 1e-12);
+    // Weights relative to the mode, by the ratio of neighbouring hypergeometric terms. Unlike a
+    // difference of lgamma values this stays accurate for large counts.
+    const double dr1 = static_cast<double>(r1);
+    const double dc1 = static_cast<double>(c1);
+    const double shift = static_cast<double>(r2 - c1);
+    const auto up = [&](int64_t x) {  // w(x + 1) / w(x)
+        const double k = static_cast<double>(x);
+        return (dr1 - k) / (k + 1.0) * ((dc1 - k) / (shift + k + 1.0));
+    };
+    const auto mode = std::clamp(
+        static_cast<int64_t>((dr1 + 1.0) * ((dc1 + 1.0) / (static_cast<double>(r1 + r2) + 2.0))), x_min, x_max);
+    double w_obs = 1.0;
+    for (int64_t x = mode; x < a && w_obs > 0.0; ++x) w_obs *= up(x);
+    for (int64_t x = mode; x > a && w_obs > 0.0; --x) w_obs /= up(x - 1);
+    if (w_obs < std::numeric_limits<double>::min()) w_obs = 0.0;  // p-values below 1e-300 become 0
 
+    // Same relative tolerance for ties as R.
+    const double tie = w_obs * (1.0 + 1e-7);
+    double total = 0.0;
     double p_left = 0.0;
     double p_right = 0.0;
     double p_two = 0.0;
-    for (int64_t x = x_min; x <= x_max; ++x) {
-        const double px = std::exp(log_hypergeom_pmf(x, r1, r2, c1, c2));
-        if (x <= a) p_left += px;
-        if (x >= a) p_right += px;
-        if (px <= tol) p_two += px;
+    const auto add = [&](int64_t x, double w) {
+        total += w;
+        if (x <= a) p_left += w;
+        if (x >= a) p_right += w;
+        if (w <= tie) p_two += w;
+    };
+    // Terms fall off faster than geometrically away from the mode, so the rest is negligible for
+    // every sum once a term is tiny relative to the observed one.
+    const double negligible = std::max(1e-20 * std::min(w_obs, 1.0), std::numeric_limits<double>::min());
+    add(mode, 1.0);
+    double w = 1.0;
+    for (int64_t x = mode; x < x_max; ++x) {
+        w *= up(x);
+        if (w < negligible) break;
+        add(x + 1, w);
+    }
+    w = 1.0;
+    for (int64_t x = mode; x > x_min; --x) {
+        w /= up(x - 1);
+        if (w < negligible) break;
+        add(x - 1, w);
     }
 
-    res.p_left = std::clamp(p_left, 0.0, 1.0);
-    res.p_right = std::clamp(p_right, 0.0, 1.0);
-    res.p_value = std::clamp(p_two, 0.0, 1.0);
+    res.p_left = std::min(p_left / total, 1.0);
+    res.p_right = std::min(p_right / total, 1.0);
+    res.p_value = std::min(p_two / total, 1.0);
     return res;
 }
 
@@ -479,6 +500,7 @@ LeveneResult levene_test(const std::vector<std::vector<double>>& groups, bool us
     }
 
     const size_t k = z_groups.size();
+    res.p_value = std::numeric_limits<double>::quiet_NaN();
     if (k < 2 || total_n <= k) {
         return res;
     }
@@ -499,14 +521,21 @@ LeveneResult levene_test(const std::vector<std::vector<double>>& groups, bool us
     res.df2 = static_cast<double>(total_n - k);
     const double ms_between = ss_between / res.df1;
     const double ms_within = ss_within / res.df2;
-    if (ms_within <= 1e-30) {
-        res.f_stat = (ms_between > 0.0) ? std::numeric_limits<double>::infinity() : 0.0;
-        res.p_value = (ms_between > 0.0) ? 0.0 : 1.0;
+    // Deviations within rounding error of the data count as zero.
+    double magnitude = 0.0;
+    for (const auto& g : groups) {
+        for (double v : g) if (st::core::is_finite_data(v)) magnitude = std::max(magnitude, std::abs(v));
+    }
+    const double noise = 8.0 * std::numeric_limits<double>::epsilon() * magnitude;
+    if (std::sqrt(ms_within) <= noise) {
+        const bool differ = std::sqrt(ms_between) > noise;
+        res.f_stat = differ ? std::numeric_limits<double>::infinity() : std::numeric_limits<double>::quiet_NaN();
+        res.p_value = differ ? 0.0 : std::numeric_limits<double>::quiet_NaN();
         return res;
     }
 
     res.f_stat = ms_between / ms_within;
-    res.p_value = std::clamp(1.0 - f_cdf(res.f_stat, res.df1, res.df2), 0.0, 1.0);
+    res.p_value = f_sf(res.f_stat, res.df1, res.df2);
     return res;
 }
 
@@ -523,6 +552,11 @@ TestResult bartlett_test(const std::vector<std::vector<double>>& groups) {
             if (st::core::is_finite_data(v)) clean.push_back(v);
         }
         if (clean.size() < 2) continue;
+        if (effectively_constant(clean)) {
+            r.statistic = std::numeric_limits<double>::quiet_NaN();
+            r.p_value = std::numeric_limits<double>::quiet_NaN();
+            return r;
+        }
         const double nd = static_cast<double>(clean.size());
         const double mean = std::accumulate(clean.begin(), clean.end(), 0.0) / nd;
         double ss = 0.0;
@@ -531,17 +565,15 @@ TestResult bartlett_test(const std::vector<std::vector<double>>& groups) {
             ss += d * d;
         }
         const double var = ss / (nd - 1.0);
-        if (var <= 0.0) {
-            r.statistic = std::numeric_limits<double>::quiet_NaN();
-            r.p_value = std::numeric_limits<double>::quiet_NaN();
-            return r;
-        }
         dfs.push_back(nd - 1.0);
         vars.push_back(var);
     }
 
     const size_t k = dfs.size();
-    if (k < 2) return r;
+    if (k < 2) {
+        r.p_value = std::numeric_limits<double>::quiet_NaN();
+        return r;
+    }
 
     double sum_df = 0.0;
     double sum_df_var = 0.0;
@@ -561,7 +593,7 @@ TestResult bartlett_test(const std::vector<std::vector<double>>& groups) {
 
     r.statistic = std::max(0.0, num / c);
     r.df = kd - 1.0;
-    r.p_value = std::clamp(1.0 - chi2_cdf(r.statistic, r.df), 0.0, 1.0);
+    r.p_value = chi2_sf(r.statistic, r.df);
     return r;
 }
 
@@ -603,9 +635,9 @@ GrubbsResult grubbs_outlier_test(const std::vector<double>& x) {
     const double sd = std::sqrt(ss / (nd - 1.0));
     res.index = orig_idx[max_pos];
     res.value = vals[max_pos];
-    if (sd <= 1e-30) {
-        res.g_stat = 0.0;
-        res.p_value = 1.0;
+    if (effectively_constant(vals)) {
+        res.g_stat = std::numeric_limits<double>::quiet_NaN();
+        res.p_value = std::numeric_limits<double>::quiet_NaN();
         return res;
     }
 
@@ -620,7 +652,7 @@ GrubbsResult grubbs_outlier_test(const std::vector<double>& x) {
     }
 
     const double t_stat = std::sqrt((nd * (nd - 2.0) * g2) / denom);
-    const double p_two = 2.0 * nd * (1.0 - t_cdf(t_stat, nd - 2.0));
+    const double p_two = nd * t_two_sided_p(t_stat, nd - 2.0);
     res.p_value = std::clamp(p_two, 0.0, 1.0);
     return res;
 }
@@ -646,11 +678,11 @@ DixonQResult dixon_q_test(const std::vector<double>& x) {
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
     const double range = items[n - 1].first - items[0].first;
-    if (range <= 1e-30) {
-        res.q_stat = 0.0;
+    if (effectively_constant(x)) {
+        res.q_stat = std::numeric_limits<double>::quiet_NaN();
         res.index = items[0].second;
         res.value = items[0].first;
-        res.p_value = 1.0;
+        res.p_value = std::numeric_limits<double>::quiet_NaN();
         return res;
     }
 

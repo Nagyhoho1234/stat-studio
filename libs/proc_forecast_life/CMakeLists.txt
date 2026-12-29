@@ -1,5 +1,6 @@
 st_add_library(proc_forecast_life
     SOURCES
+        src/forecast_life_arima.cpp
         src/forecast_life_ts.cpp
         src/forecast_life_life.cpp
         src/forecast_life_rel.cpp

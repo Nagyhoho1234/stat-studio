@@ -2,12 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <initializer_list>
-#include <limits>
+#include <functional>
 #include <map>
 #include <numeric>
-#include <random>
 #include <sstream>
+#include <utility>
 
 namespace st::proc::doe {
 
@@ -175,17 +174,14 @@ Eigen::MatrixXd conference_matrix_10() {
     return C;
 }
 
-void generate_simplex_tuples(int q, int remaining, int pos, std::vector<int>& cur,
-                             std::vector<std::vector<int>>& out) {
-    if (pos == q - 1) {
-        cur[static_cast<size_t>(pos)] = remaining;
-        out.push_back(cur);
-        return;
-    }
-    for (int v = 0; v <= remaining; ++v) {
-        cur[static_cast<size_t>(pos)] = v;
-        generate_simplex_tuples(q, remaining - v, pos + 1, cur, out);
-    }
+// Skew conference matrix of order 16 by doubling the skew Paley matrix S of order 8:
+// [[S, S+I], [S-I, -S]] has a zero diagonal, +/-1 elsewhere, and C C' = 15 I.
+Eigen::MatrixXd conference_matrix_16() {
+    const Eigen::MatrixXd P = paley_conference_prime(7);
+    const Eigen::MatrixXd I = Eigen::MatrixXd::Identity(8, 8);
+    Eigen::MatrixXd C(16, 16);
+    C << P, P + I, P - I, -P;
+    return C;
 }
 
 void generate_mixed_product(const std::vector<int>& levels, size_t depth,
@@ -200,238 +196,288 @@ void generate_mixed_product(const std::vector<int>& levels, size_t depth,
     }
 }
 
-// Compute log det(X^T X) stably via LDLT / eigenvalue solver
-double compute_log_det_xtx(const Eigen::MatrixXd& X, bool& ok) {
-    const Eigen::MatrixXd XtX = X.transpose() * X;
-    Eigen::LDLT<Eigen::MatrixXd> ldlt(XtX);
-    if (ldlt.info() != Eigen::Success) {
-        ok = false;
-        return -std::numeric_limits<double>::infinity();
-    }
-    const Eigen::VectorXd D = ldlt.vectorD();
-    double logdet = 0.0;
-    for (Eigen::Index i = 0; i < D.size(); ++i) {
-        if (D(i) <= 1e-12) {
-            ok = false;
-            return -std::numeric_limits<double>::infinity();
-        }
-        logdet += std::log(D(i));
-    }
-    ok = true;
-    return logdet;
-}
-
-double compute_optimal_score(const Eigen::MatrixXd& X1,
-                             const Eigen::MatrixXd& X2,
-                             const std::string& criterion,
-                             double alias_weight,
-                             bool& ok) {
-    const int p = static_cast<int>(X1.cols());
-    const Eigen::MatrixXd XtX = X1.transpose() * X1;
-    Eigen::LDLT<Eigen::MatrixXd> ldlt(XtX);
-    if (ldlt.info() != Eigen::Success) {
-        ok = false;
-        return -std::numeric_limits<double>::infinity();
-    }
-    const Eigen::VectorXd D = ldlt.vectorD();
-    double logdet = 0.0;
-    for (Eigen::Index i = 0; i < D.size(); ++i) {
-        if (D(i) <= 1e-12) {
-            ok = false;
-            return -std::numeric_limits<double>::infinity();
-        }
-        logdet += std::log(D(i));
-    }
-    ok = true;
-    const std::string c = lower_copy(criterion);
-    if (c == "d") {
-        return logdet;
-    }
-    const Eigen::MatrixXd inv_XtX = ldlt.solve(Eigen::MatrixXd::Identity(p, p));
-    if (c == "a") {
-        return -inv_XtX.trace();
-    }
-    if (c == "i" || c == "g") {
-        double sum_h = 0.0;
-        double max_h = 0.0;
-        for (Eigen::Index i = 0; i < X1.rows(); ++i) {
-            const Eigen::VectorXd xi = X1.row(i).transpose();
-            const double h = xi.dot(inv_XtX * xi);
-            sum_h += h;
-            if (h > max_h) max_h = h;
-        }
-        return (c == "g") ? -max_h : -(sum_h / static_cast<double>(X1.rows()));
-    }
-    // Alias-optimal: balance D-efficiency (logdet / p) and negative alias trace
-    double alias_pen = 0.0;
-    if (X2.cols() > 0) {
-        const Eigen::MatrixXd A = inv_XtX * (X1.transpose() * X2);
-        alias_pen = A.squaredNorm() / static_cast<double>(p * X2.cols());
-    }
-    return (1.0 - alias_weight) * (logdet / static_cast<double>(p)) - alias_weight * alias_pen;
-}
-
-Eigen::MatrixXd build_candidate_set(int k, int levels, bool is_mixture, uint32_t seed) {
-    if (is_mixture) {
-        const int deg = (k <= 4) ? 4 : ((k <= 6) ? 3 : 2);
-        std::vector<int> cur(static_cast<size_t>(k), 0);
-        std::vector<std::vector<int>> tuples;
-        generate_simplex_tuples(k, deg, 0, cur, tuples);
-        // Add centroid and axial points
-        Eigen::MatrixXd cand(static_cast<Eigen::Index>(tuples.size() + 1 + k), k);
-        for (size_t i = 0; i < tuples.size(); ++i) {
-            for (int j = 0; j < k; ++j) {
-                cand(static_cast<Eigen::Index>(i), j) = static_cast<double>(tuples[i][static_cast<size_t>(j)]) / static_cast<double>(deg);
-            }
-        }
-        const Eigen::Index cen_row = static_cast<Eigen::Index>(tuples.size());
-        cand.row(cen_row).setConstant(1.0 / static_cast<double>(k));
-        for (int j = 0; j < k; ++j) {
-            const Eigen::Index r = cen_row + 1 + j;
-            cand.row(r).setConstant(0.5 / static_cast<double>(k));
-            cand(r, j) += 0.5;
-        }
-        return cand;
-    }
-
-    const int lvl = std::clamp(levels, 2, 3);
-    double total = std::pow(static_cast<double>(lvl), static_cast<double>(k));
-    if (total <= 1200.0) {
-        std::vector<int> lvls(static_cast<size_t>(k), lvl);
-        std::vector<int> cur(static_cast<size_t>(k), 0);
-        std::vector<std::vector<int>> grid;
-        generate_mixed_product(lvls, 0, cur, grid);
-        Eigen::MatrixXd cand(static_cast<Eigen::Index>(grid.size()), k);
-        for (size_t i = 0; i < grid.size(); ++i) {
-            for (int j = 0; j < k; ++j) {
-                if (lvl == 2) {
-                    cand(static_cast<Eigen::Index>(i), j) = (grid[i][static_cast<size_t>(j)] == 0) ? -1.0 : 1.0;
-                } else {
-                    cand(static_cast<Eigen::Index>(i), j) = static_cast<double>(grid[i][static_cast<size_t>(j)] - 1);
+// Shortest product of `cols` (each used at most once) that equals each base-factor word.
+// dist[w] = number of columns needed; words that cannot be reached keep a large value.
+std::vector<int> word_distances(int q, const std::vector<uint32_t>& cols) {
+    const size_t size = size_t{1} << q;
+    std::vector<int> dist(size, 1000);
+    dist[0] = 0;
+    std::vector<uint32_t> front = {0u};
+    for (int d = 1; !front.empty(); ++d) {
+        std::vector<uint32_t> next;
+        for (uint32_t w : front) {
+            for (uint32_t c : cols) {
+                const uint32_t v = w ^ c;
+                if (dist[v] > d) {
+                    dist[v] = d;
+                    next.push_back(v);
                 }
             }
         }
-        return cand;
+        front = std::move(next);
     }
+    return dist;
+}
 
-    // Large k: deterministic structured candidate set (random corners + axial + center + random interior)
-    const int n_cand = 400;
-    Eigen::MatrixXd cand(n_cand, k);
-    std::mt19937 rng(seed + 1337u);
-    std::uniform_int_distribution<int> dist(0, lvl - 1);
-    cand.row(0).setZero();
-    int r = 1;
-    for (int j = 0; j < k && r + 1 < n_cand; ++j) {
-        cand.row(r).setZero();
-        cand(r, j) = -1.0;
-        ++r;
-        cand.row(r).setZero();
-        cand(r, j) = 1.0;
-        ++r;
+// Column words of a 2^(k-p) design over its q = k-p base factors.
+std::vector<uint32_t> column_words(int q, const std::vector<uint32_t>& gens) {
+    std::vector<uint32_t> cols;
+    for (int j = 0; j < q; ++j) cols.push_back(1u << j);
+    cols.insert(cols.end(), gens.begin(), gens.end());
+    return cols;
+}
+
+// Length of the shortest word in the defining relation: the smallest set of columns whose
+// product is constant. For each column, drop it and find its shortest expression by the others.
+int shortest_word(int q, const std::vector<uint32_t>& gens) {
+    const std::vector<uint32_t> cols = column_words(q, gens);
+    int best = 1000;
+    // Every defining word contains a generated column, so only those need checking.
+    for (size_t g = static_cast<size_t>(q); g < cols.size(); ++g) {
+        std::vector<uint32_t> others = cols;
+        others.erase(others.begin() + static_cast<std::ptrdiff_t>(g));
+        best = std::min(best, 1 + word_distances(q, others)[cols[g]]);
     }
-    for (; r < n_cand; ++r) {
-        for (int j = 0; j < k; ++j) {
-            const int v = dist(rng);
-            cand(r, j) = (lvl == 2) ? (v == 0 ? -1.0 : 1.0) : static_cast<double>(v - 1);
+    return best;
+}
+
+// Searches p generators whose design has resolution >= target, adding words greedily.
+std::vector<uint32_t> greedy_generators(int q, int p, int target) {
+    std::vector<uint32_t> pool;
+    for (uint32_t m = 1; m < (1u << q); ++m) {
+        if (popcount32(m) + 1 >= target) pool.push_back(m);
+    }
+    std::stable_sort(pool.begin(), pool.end(), [](uint32_t x, uint32_t y) { return popcount32(x) < popcount32(y); });
+    std::vector<uint32_t> gens;
+    std::vector<int> dist = word_distances(q, column_words(q, gens));
+    for (uint32_t m : pool) {
+        if (static_cast<int>(gens.size()) == p) break;
+        if (dist[m] + 1 < target) continue;
+        gens.push_back(m);
+        dist = word_distances(q, column_words(q, gens));
+    }
+    if (static_cast<int>(gens.size()) < p) gens.clear();
+    return gens;
+}
+
+// Picks log2(n_blocks) block generators so that the effects lost to blocks are as long as
+// possible: no main effect, then as few two-factor interactions, then three-factor ones, ...
+std::vector<uint32_t> choose_block_generators(int q, const std::vector<uint32_t>& gens, int b,
+                                              int min_length) {
+    const std::vector<int> dist = word_distances(q, column_words(q, gens));
+    std::vector<uint32_t> pool;
+    for (uint32_t m = 1; m < (1u << q); ++m) {
+        if (dist[m] >= min_length) pool.push_back(m);
+    }
+    std::stable_sort(pool.begin(), pool.end(), [&](uint32_t x, uint32_t y) { return dist[x] > dist[y]; });
+
+    std::vector<uint32_t> best;
+    std::vector<int> best_counts;
+    std::vector<uint32_t> cur;
+    long long nodes = 0;
+    const std::function<void(size_t, const std::vector<uint32_t>&)> rec =
+        [&](size_t from, const std::vector<uint32_t>& span) {
+            if (static_cast<int>(cur.size()) == b) {
+                std::vector<int> counts(static_cast<size_t>(q) + 2, 0);
+                for (uint32_t w : span) {
+                    if (w != 0u) ++counts[static_cast<size_t>(std::min(dist[w], q + 1))];
+                }
+                if (best.empty() || counts < best_counts) {
+                    best = cur;
+                    best_counts = counts;
+                }
+                return;
+            }
+            for (size_t i = from; i < pool.size(); ++i) {
+                if (++nodes > 200000) return;
+                const uint32_t m = pool[i];
+                bool ok = true;
+                for (uint32_t w : span) {
+                    if (dist[w ^ m] < min_length) {  // also rejects m already in the span
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                std::vector<uint32_t> next = span;
+                for (uint32_t w : span) next.push_back(w ^ m);
+                cur.push_back(m);
+                rec(i + 1, next);
+                cur.pop_back();
+            }
+        };
+    rec(0, {0u});
+    return best;
+}
+
+// Whole number of times b divides into replicates or factor levels, see assign_level_blocks.
+int log2_exact(int v) {
+    int b = 0;
+    while ((1 << b) < v) ++b;
+    return ((1 << b) == v) ? b : -1;
+}
+
+void default_names(DesignMatrix& dm, const std::vector<std::string>& names, int k,
+                   const std::string& prefix = "") {
+    dm.factor_names = names;
+    for (int idx = static_cast<int>(names.size()); static_cast<int>(dm.factor_names.size()) < k; ++idx) {
+        const std::string nm = prefix.empty() ? make_default_factor_name(idx) : prefix + std::to_string(idx + 1);
+        if (std::find(dm.factor_names.begin(), dm.factor_names.end(), nm) == dm.factor_names.end()) {
+            dm.factor_names.push_back(nm);
         }
     }
-    return cand;
+    if (static_cast<int>(dm.factor_names.size()) != k) fail("Too many factor names for this design.");
+}
+
+void check_distinct_levels(const std::vector<std::string>& lvls) {
+    for (size_t i = 0; i < lvls.size(); ++i) {
+        if (std::find(lvls.begin() + static_cast<std::ptrdiff_t>(i) + 1, lvls.end(), lvls[i]) != lvls.end()) {
+            fail("Level '" + lvls[i] + "' is listed more than once.");
+        }
+    }
+}
+
+// Blocks for a crossed design with the given level counts that was written out as `reps` full
+// copies. Whole replicates form blocks when possible. Otherwise every copy is split by the sum
+// of the level numbers modulo b over the factors whose level count is a multiple of b; with two
+// or more such factors every block holds each level of every factor equally often.
+void assign_crossed_blocks(DesignMatrix& dm, const std::vector<int>& levels, int reps, int blocks) {
+    if (blocks <= 1) return;
+    const int n_base = dm.n_runs() / reps;
+    int split = blocks;
+    int rep_groups = 1;
+    if (reps % blocks == 0) {
+        split = 1;
+        rep_groups = blocks;
+    } else if (blocks % reps == 0) {
+        split = blocks / reps;
+        rep_groups = reps;
+    }
+    std::vector<size_t> carriers;
+    for (size_t j = 0; j < levels.size(); ++j) {
+        if (split > 1 && levels[j] % split == 0) carriers.push_back(j);
+    }
+    if (split > 1 && carriers.size() < 2) {
+        fail("This design cannot be run in " + std::to_string(blocks) +
+             " blocks without confounding a main effect with blocks. Use whole replicates as blocks "
+             "(replicates = a multiple of the block count), or a block count that divides the level "
+             "counts of at least two factors.");
+    }
+    for (int i = 0; i < dm.n_runs(); ++i) {
+        const int rep = i / n_base;
+        int rest = i % n_base;
+        int sum = 0;
+        for (size_t j = levels.size(); j-- > 0;) {
+            const int lvl = rest % levels[j];
+            rest /= levels[j];
+            if (std::find(carriers.begin(), carriers.end(), j) != carriers.end()) sum += lvl;
+        }
+        const int group = (rep_groups > 1) ? rep % rep_groups : 0;
+        dm.block[static_cast<size_t>(i)] = group * split + ((split > 1) ? sum % split : 0) + 1;
+    }
+    dm.has_blocks = true;
+    if (split > 1) {
+        std::string gen;
+        for (size_t j : carriers) gen += (gen.empty() ? "" : " + ") + dm.factor_names[j];
+        dm.block_generators.push_back("Block = (" + gen + ") mod " + std::to_string(split));
+    } else {
+        dm.block_generators.push_back("Each block holds " + std::to_string(reps / rep_groups) + " complete replicate(s)");
+    }
 }
 
 }  // namespace
 
-std::vector<uint32_t> classic_fractional_generators(int k, int p, int& out_resolution) {
-    out_resolution = k;
-    if (p <= 0) return {};
+int max_fraction_power(int k) {
+    int best = 0;
+    for (int p = 1; p <= k - 2; ++p) {
+        if ((1 << (k - p)) - 1 >= k) best = p;
+    }
+    return best;
+}
 
-    // Standard minimum-aberration / maximum-resolution Box-Hunter-Hunter generators
-    // Bit i represents base factor i (0='A', 1='B', ...).
-    auto b = [](std::initializer_list<int> idx) -> uint32_t {
-        uint32_t m = 0;
-        for (int i : idx) m |= (1u << i);
-        return m;
-    };
+int recommended_fraction_power(int k) {
+    if (k <= 4) return (k >= 3) ? 1 : 0;
+    for (int p = max_fraction_power(k); p >= 1; --p) {
+        int res = 0;
+        (void)classic_fractional_generators(k, p, res);
+        if (res >= 4) return p;
+    }
+    return 1;
+}
+
+std::vector<uint32_t> classic_fractional_generators(int k, int p, int& out_resolution) {
+    out_resolution = k + 1;
+    if (p <= 0) return {};
+    if (k > 24 || p > max_fraction_power(k)) {
+        fail("A 2^(" + std::to_string(k) + "-" + std::to_string(p) + ") fraction does not exist: " +
+             std::to_string(k) + " factors allow at most p = " + std::to_string(max_fraction_power(k)) + ".");
+    }
+
+    // Generators as words over the base factors A, B, C, ... Textbook (Box-Hunter-Hunter) choices
+    // for small designs; the k >= 9 rows were found by search and reach the maximum resolution.
+    static const std::map<std::pair<int, int>, const char*> kTable = {
+        {{3, 1}, "AB"}, {{4, 1}, "ABC"}, {{5, 1}, "ABCD"}, {{5, 2}, "AB,AC"},
+        {{6, 1}, "ABCDE"}, {{6, 2}, "ABC,BCD"}, {{6, 3}, "AB,AC,BC"},
+        {{7, 1}, "ABCDEF"}, {{7, 2}, "ABCD,ABDE"}, {{7, 3}, "ABC,BCD,ACD"}, {{7, 4}, "AB,AC,BC,ABC"},
+        {{8, 2}, "ABCD,ABEF"}, {{8, 3}, "ABC,ABD,BCDE"}, {{8, 4}, "BCD,ACD,ABC,ABD"},
+        {{9, 2}, "ABCDE,ABCFG"}, {{9, 3}, "ABCD,ABEF,ACDEF"}, {{9, 4}, "BCD,ACD,ABDE,ABCE"},
+        {{9, 5}, "AB,AC,BC,AD,BD"},
+        {{10, 2}, "ABCDE,ABCFG"}, {{10, 3}, "ABCD,ABEF,ACEG"}, {{10, 4}, "ABC,ABD,ACD,BCD"},
+        {{10, 5}, "ABCD,ABCE,ABDE,ACDE,BCDE"},
+        {{11, 3}, "ABCDE,ABCFG,ABDFH"}, {{11, 4}, "ABCD,ABEF,ACEG,BDFG"},
+        {{11, 5}, "ABC,ABD,ACD,BCD,ABE"}, {{11, 6}, "ABC,ABD,ACD,BCD,ABE,ACE"},
+        {{11, 7}, "AB,AC,BC,AD,BD,CD,ABC"},
+        {{12, 4}, "ABCDE,ABCFG,ABDFH,ACEGH"}, {{12, 5}, "ABC,ABD,ACD,BCD,ABE"},
+        {{12, 6}, "ABC,ABD,ACD,BCD,ABE,ACE"}, {{12, 7}, "ABC,ABD,ACD,BCD,ABE,ACE,BCE"},
+        {{13, 5}, "ABCD,ABEF,ACEG,BDFG,BCEH"}, {{13, 6}, "ABC,ABD,ACD,BCD,ABE,ACE"},
+        {{13, 7}, "ABC,ABD,ACD,BCD,ABE,ACE,BCE"},
+        {{14, 6}, "ABCD,ABEF,ACEG,BDFG,BCEH,CDFH"}, {{14, 7}, "ABC,ABD,ACD,BCD,ABE,ACE,BCE"}};
 
     const int q = k - p;  // number of base factors
     std::vector<uint32_t> gens;
-
-    if (k == 3 && p == 1)      gens = {b({0,1})};                          // III: C=AB
-    else if (k == 4 && p == 1) gens = {b({0,1,2})};                        // IV: D=ABC
-    else if (k == 5 && p == 1) gens = {b({0,1,2,3})};                      // V: E=ABCD
-    else if (k == 5 && p == 2) gens = {b({0,1}), b({0,2})};                // III: D=AB, E=AC
-    else if (k == 6 && p == 1) gens = {b({0,1,2,3,4})};                    // VI: F=ABCDE
-    else if (k == 6 && p == 2) gens = {b({0,1,2}), b({1,2,3})};            // IV: E=ABC, F=BCD
-    else if (k == 6 && p == 3) gens = {b({0,1}), b({0,2}), b({1,2})};      // III: D=AB, E=AC, F=BC
-    else if (k == 7 && p == 1) gens = {b({0,1,2,3,4,5})};                  // VII
-    else if (k == 7 && p == 2) gens = {b({0,1,2,3}), b({0,1,3,4})};        // IV
-    else if (k == 7 && p == 3) gens = {b({0,1,2}), b({1,2,3}), b({0,2,3})};// IV
-    else if (k == 7 && p == 4) gens = {b({0,1}), b({0,2}), b({1,2}), b({0,1,2})}; // III
-    else if (k == 8 && p == 2) gens = {b({0,1,2,3}), b({0,1,4,5})};        // V
-    else if (k == 8 && p == 3) gens = {b({0,1,2}), b({0,1,3}), b({1,2,3,4})}; // IV
-    else if (k == 8 && p == 4) gens = {b({1,2,3}), b({0,2,3}), b({0,1,2}), b({0,1,3})}; // IV
-    else if (k == 9 && p == 3) gens = {b({0,1,2,3}), b({0,1,4,5}), b({0,2,3,4,5})}; // IV
-    else if (k == 9 && p == 4) gens = {b({1,2,3}), b({0,2,3}), b({0,1,3,4}), b({0,1,2,4})}; // IV
-    else if (k == 9 && p == 5) gens = {b({0,1}), b({0,2}), b({1,2}), b({0,3}), b({1,3})}; // III
-    else if (k == 10 && p == 5) gens = {b({0,1,2,3}), b({0,1,2,4}), b({0,1,3,4}), b({0,2,3,4}), b({1,2,3,4})}; // IV
-    else if (k == 11 && p == 7) {
-        gens = {b({0,1}), b({0,2}), b({1,2}), b({0,3}), b({1,3}), b({2,3}), b({0,1,2})}; // III
-    } else {
-        // General fallback: enumerate subsets of base factors of size >= 2, longest first
-        std::vector<uint32_t> pool;
-        const uint32_t max_m = (q < 16) ? (1u << q) : (1u << 16);
-        for (uint32_t m = 1; m < max_m; ++m) {
-            if (popcount32(m) >= 2) pool.push_back(m);
-        }
-        std::sort(pool.begin(), pool.end(), [](uint32_t x, uint32_t y) {
-            return popcount32(x) > popcount32(y);
-        });
-        for (uint32_t m : pool) {
-            if (static_cast<int>(gens.size()) >= p) break;
-            gens.push_back(m);
-        }
-    }
-
-    // Compute exact design resolution = minimum word length in defining relation group
-    int min_word = k + 1;
-    const int ng = static_cast<int>(gens.size());
-    if (ng > 0 && ng <= 12) {
-        const uint32_t total_words = 1u << ng;
-        for (uint32_t s = 1; s < total_words; ++s) {
-            uint32_t base_mask = 0;
-            int gen_cnt = 0;
-            for (int g = 0; g < ng; ++g) {
-                if (s & (1u << g)) {
-                    base_mask ^= gens[static_cast<size_t>(g)];
-                    ++gen_cnt;
-                }
+    if (const auto it = kTable.find({k, p}); it != kTable.end()) {
+        uint32_t w = 0;
+        for (const char* c = it->second;; ++c) {
+            if (*c == ',' || *c == '\0') {
+                gens.push_back(w);
+                w = 0;
+                if (*c == '\0') break;
+            } else {
+                w |= 1u << (*c - 'A');
             }
-            const int word_len = popcount32(base_mask) + gen_cnt;
-            if (word_len < min_word) min_word = word_len;
+        }
+    } else {
+        for (int target = q + 1; target >= 3 && gens.empty(); --target) {
+            gens = greedy_generators(q, p, target);
         }
     }
-    out_resolution = (min_word <= k) ? min_word : k;
+    // The resolution is always computed from the generators, never taken from a table.
+    out_resolution = shortest_word(q, gens);
     return gens;
 }
 
 DesignMatrix generate_factorial_2level(const FactorialOptions& opt) {
-    const int k = std::clamp(opt.k, 1, 14);
-    int p = std::clamp(opt.p, 0, std::max(0, k - 2));
-    if (k == 1) p = 0;
+    const int k = opt.k;
+    const int p = opt.p;
+    if (k < 1 || k > 23) fail("Two-level factorials support 1 to 23 factors.");
+    if (p < 0) fail("The fraction power p cannot be negative.");
+    int res_num = 0;
+    const auto gens = classic_fractional_generators(k, p, res_num);  // refuses impossible p
     const int q = k - p;
+    if (q > 14) {
+        fail("2^" + std::to_string(q) + " runs are too many; use a fraction with p of at least " +
+             std::to_string(k - 14) + ".");
+    }
     const int n_base = 1 << q;
+    check_run_count(static_cast<double>(n_base) * opt.replicates, "This factorial");
 
     DesignMatrix dm;
-    dm.factor_names = opt.factor_names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, opt.factor_names, k);
     dm.low_vals = opt.low_vals;
     dm.high_vals = opt.high_vals;
     fill_default_bounds(dm);
+    const std::vector<uint32_t> cols = column_words(q, gens);
 
-    int res_num = 0;
-    const auto gens = classic_fractional_generators(k, p, res_num);
     if (p == 0) {
         dm.design_name = "Full Factorial 2^" + std::to_string(k);
         dm.design_type = "Full 2^k Factorial";
@@ -442,94 +488,95 @@ DesignMatrix generate_factorial_2level(const FactorialOptions& opt) {
         dm.design_type = "Fractional 2^(k-p) Factorial";
         dm.resolution = roman_resolution(res_num);
         dm.default_model_order = (res_num >= 5) ? 2 : 1;
+        std::vector<uint32_t> words;
         for (int g = 0; g < p; ++g) {
             dm.generators.push_back(dm.factor_names[static_cast<size_t>(q + g)] + " = " +
                                     mask_to_letters(gens[static_cast<size_t>(g)], dm.factor_names));
-            const uint32_t w = gens[static_cast<size_t>(g)] | (1u << (q + g));
-            dm.defining_relation.push_back("I = " + mask_to_letters(w, dm.factor_names));
+            words.push_back(gens[static_cast<size_t>(g)] | (1u << (q + g)));
         }
-        // Discover main-effect aliases with 2FI for fractional designs
-        if (k <= 11 && res_num <= 4) {
-            for (int f = 0; f < k; ++f) {
-                std::string rhs;
-                const uint32_t fm = 1u << f;
-                for (int a = 0; a < k; ++a) {
-                    if (a == f) continue;
-                    for (int b = a + 1; b < k; ++b) {
-                        if (b == f) continue;
-                        const uint32_t pair = (1u << a) | (1u << b);
-                        const uint32_t word = fm ^ pair;
-                        // Check if word belongs to defining relation subgroup
-                        for (uint32_t s = 1; s < (1u << p); ++s) {
-                            uint32_t gw = 0;
-                            for (int g = 0; g < p; ++g) {
-                                if (s & (1u << g)) gw ^= (gens[static_cast<size_t>(g)] | (1u << (q + g)));
-                            }
-                            if (gw == word) {
-                                if (!rhs.empty()) rhs += " + ";
-                                rhs += dm.factor_names[static_cast<size_t>(a)] + "*" + dm.factor_names[static_cast<size_t>(b)];
-                                break;
-                            }
-                        }
-                    }
+        // Complete defining relation while it is short, otherwise its generating words
+        if (p <= 5) {
+            for (uint32_t s = 1; s < (1u << p); ++s) {
+                uint32_t w = 0;
+                for (int g = 0; g < p; ++g) {
+                    if (s & (1u << g)) w ^= words[static_cast<size_t>(g)];
                 }
-                if (!rhs.empty()) {
-                    dm.alias_lines.push_back("[" + dm.factor_names[static_cast<size_t>(f)] + "] = " +
-                                             dm.factor_names[static_cast<size_t>(f)] + " + " + rhs);
-                }
+                dm.defining_relation.push_back("I = " + mask_to_letters(w, dm.factor_names));
             }
+        } else {
+            for (uint32_t w : words) dm.defining_relation.push_back("I = " + mask_to_letters(w, dm.factor_names));
+            dm.notes.push_back("The defining relation is generated by the " + std::to_string(p) + " words listed and all their products.");
+        }
+        // Main effects and two-factor interactions that share a contrast
+        std::map<uint32_t, std::vector<std::string>> contrasts;
+        std::vector<uint32_t> order;
+        const auto add = [&](uint32_t w, const std::string& nm) {
+            auto& v = contrasts[w];
+            if (v.empty()) order.push_back(w);
+            v.push_back(nm);
+        };
+        for (int f = 0; f < k; ++f) add(cols[static_cast<size_t>(f)], dm.factor_names[static_cast<size_t>(f)]);
+        for (int a = 0; a < k; ++a) {
+            for (int b = a + 1; b < k; ++b) {
+                add(cols[static_cast<size_t>(a)] ^ cols[static_cast<size_t>(b)],
+                    dm.factor_names[static_cast<size_t>(a)] + "*" + dm.factor_names[static_cast<size_t>(b)]);
+            }
+        }
+        for (uint32_t w : order) {
+            const auto& v = contrasts[w];
+            if (v.size() < 2) continue;
+            std::string line = "[" + v.front() + "] = " + v.front();
+            for (size_t i = 1; i < v.size(); ++i) line += " + " + v[i];
+            dm.alias_lines.push_back(line);
         }
     }
 
     dm.coded.resize(n_base, k);
     for (int i = 0; i < n_base; ++i) {
-        for (int j = 0; j < q; ++j) {
-            dm.coded(i, j) = ((i >> j) & 1) ? 1.0 : -1.0;
-        }
-        for (int g = 0; g < p; ++g) {
-            double prod = 1.0;
-            const uint32_t m = gens[static_cast<size_t>(g)];
-            for (int j = 0; j < q; ++j) {
-                if (m & (1u << j)) prod *= dm.coded(i, j);
-            }
-            dm.coded(i, q + g) = prod;
+        for (int j = 0; j < k; ++j) {
+            // Product of -1/+1 base settings; bit set in i means +1
+            const uint32_t w = cols[static_cast<size_t>(j)];
+            const int minus = popcount32(w & ~static_cast<uint32_t>(i));
+            dm.coded(i, j) = (minus % 2 == 0) ? 1.0 : -1.0;
         }
     }
     init_order_vectors(dm, "Factorial");
 
-    // Confound blocks with highest-order interaction when blocking requested
-    const int n_blocks = std::clamp(opt.blocks, 1, std::max(1, n_base / 2));
-    if (n_blocks == 2 && k >= 2) {
-        for (int i = 0; i < n_base; ++i) {
-            double prod = 1.0;
-            for (int j = 0; j < k; ++j) prod *= dm.coded(i, j);
-            dm.block[static_cast<size_t>(i)] = (prod > 0.0) ? 1 : 2;
+    if (opt.blocks > 1) {
+        const int b = log2_exact(opt.blocks);
+        if (b < 0) fail("Two-level designs can only be split into 2, 4, 8 or 16 blocks.");
+        const std::vector<uint32_t> bg = (b < q) ? choose_block_generators(q, gens, b, opt.min_block_word)
+                                                 : std::vector<uint32_t>{};
+        if (bg.empty()) {
+            fail("This " + std::to_string(n_base) + "-run design cannot be split into " + std::to_string(opt.blocks) +
+                 " blocks without confounding " +
+                 (opt.min_block_word > 2 ? "main effects or two-factor interactions" : "a main effect") + " with blocks.");
         }
-    } else if (n_blocks > 1) {
-        assign_balanced_blocks(dm, n_blocks);
+        for (int i = 0; i < n_base; ++i) {
+            int id = 0;
+            for (size_t g = 0; g < bg.size(); ++g) {
+                if (popcount32(bg[g] & ~static_cast<uint32_t>(i)) % 2 != 0) id |= 1 << g;
+            }
+            dm.block[static_cast<size_t>(i)] = id + 1;
+        }
+        for (uint32_t w : bg) dm.block_generators.push_back(mask_to_letters(w, dm.factor_names));
+        dm.has_blocks = true;
     }
 
-    replicate_design(dm, std::max(1, opt.replicates));
-    if (opt.center_points > 0) {
-        if (n_blocks > 1) {
-            for (int b = 1; b <= n_blocks; ++b) {
-                append_center_points(dm, opt.center_points, b);
-            }
-        } else {
-            append_center_points(dm, opt.center_points, 1);
-        }
+    replicate_design(dm, opt.replicates);
+    for (int b = 1; b <= opt.blocks; ++b) append_center_points(dm, opt.center_points, b);
+    if (opt.blocks > 1 && opt.center_points > 0) {
+        dm.notes.push_back("Center points: " + std::to_string(opt.center_points) + " in every block.");
     }
     sync_natural_from_coded(dm);
     if (opt.randomize) randomize_design(dm, opt.seed);
     return dm;
 }
 
-DesignMatrix generate_plackett_burman(int k,
-                                      int center_points,
-                                      bool randomize,
-                                      uint32_t seed,
-                                      const std::vector<std::string>& names) {
-    k = std::clamp(k, 2, 23);
+DesignMatrix generate_plackett_burman(const FactorialOptions& opt) {
+    const int k = opt.k;
+    if (k < 2 || k > 23) fail("Plackett-Burman designs support 2 to 23 factors.");
+    if (opt.blocks > 1) fail("Plackett-Burman designs are not available in blocks.");
     int N = 8;
     std::vector<int> gen;
     if (k <= 7) {
@@ -555,11 +602,9 @@ DesignMatrix generate_plackett_burman(int k,
     dm.design_type = "Plackett-Burman Screening";
     dm.resolution = "III";
     dm.default_model_order = 1;
-    dm.factor_names = names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, opt.factor_names, k);
+    dm.low_vals = opt.low_vals;
+    dm.high_vals = opt.high_vals;
     fill_default_bounds(dm);
 
     dm.coded.resize(N, k);
@@ -573,45 +618,42 @@ DesignMatrix generate_plackett_burman(int k,
         dm.coded(m, j) = -1.0;
     }
     init_order_vectors(dm, "Screening");
-    append_center_points(dm, center_points, 1);
-    dm.notes.push_back("Main effects are orthogonal to each other and partially aliased with 2-factor interactions.");
+    replicate_design(dm, opt.replicates);
+    append_center_points(dm, opt.center_points, 1);
+    dm.notes.push_back((N == 8 || N == 16)
+        ? "Main effects are orthogonal to each other; some are fully aliased with 2-factor interactions (this N is a regular fraction)."
+        : "Main effects are orthogonal to each other and partially aliased with 2-factor interactions.");
     sync_natural_from_coded(dm);
-    if (randomize) randomize_design(dm, seed);
+    if (opt.randomize) randomize_design(dm, opt.seed);
     return dm;
 }
 
 Eigen::MatrixXd build_conference_matrix(int min_k) {
-    const int k = std::clamp(min_k, 4, 24);
-    int m = (k % 2 == 0) ? k : (k + 1);
-    while (m <= 24) {
+    if (min_k < 3 || min_k > 24) fail("Definitive screening designs support 3 to 24 factors.");
+    for (int m = std::max(4, min_k + min_k % 2); m <= 24; m += 2) {
         if (m == 10) return conference_matrix_10();
-        const int q = m - 1;
-        if (is_prime(q)) return paley_conference_prime(q);
-        m += 2;
+        if (m == 16) return conference_matrix_16();
+        if (is_prime(m - 1)) return paley_conference_prime(m - 1);
     }
     return paley_conference_prime(23);
 }
 
-DesignMatrix generate_dsd(int k,
-                          int extra_center_points,
-                          bool randomize,
-                          uint32_t seed,
-                          const std::vector<std::string>& names) {
-    k = std::clamp(k, 4, 24);
+DesignMatrix generate_dsd(const FactorialOptions& opt) {
+    const int k = opt.k;
+    if (opt.blocks > 1) fail("Definitive screening designs are not available in blocks.");
     const Eigen::MatrixXd C = build_conference_matrix(k);
     const int m = static_cast<int>(C.rows());
     const int total_runs = 2 * m + 1;
 
     DesignMatrix dm;
-    dm.design_name = "Definitive Screening Design (k=" + std::to_string(k) + ", N=" + std::to_string(total_runs + extra_center_points) + ")";
+    dm.design_name = "Definitive Screening Design (k=" + std::to_string(k) + ", N=" +
+                     std::to_string(total_runs * opt.replicates + opt.center_points) + ")";
     dm.design_type = "Definitive Screening Design (DSD)";
     dm.resolution = "IV (Main perp 2FI & Quad)";
     dm.default_model_order = 1;
-    dm.factor_names = names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, opt.factor_names, k);
+    dm.low_vals = opt.low_vals;
+    dm.high_vals = opt.high_vals;
     fill_default_bounds(dm);
 
     dm.coded.resize(total_runs, k);
@@ -621,68 +663,85 @@ DesignMatrix generate_dsd(int k,
 
     init_order_vectors(dm, "Fold-Pair");
     dm.point_type[static_cast<size_t>(2 * m)] = "Center";
-    dm.n_center_points = 1;
-    append_center_points(dm, extra_center_points, 1);
+    replicate_design(dm, opt.replicates);
+    dm.n_center_points = opt.replicates;
+    append_center_points(dm, opt.center_points, 1);
 
     dm.notes.push_back("Jones-Nachtsheim (2011) DSD: main effects are completely orthogonal to all 2FI and quadratic terms.");
     sync_natural_from_coded(dm);
-    if (randomize) randomize_design(dm, seed);
+    if (opt.randomize) randomize_design(dm, opt.seed);
     return dm;
 }
 
+namespace {
+
+// Spreads the center points over the blocks, starting with the last block.
+void append_block_centers(DesignMatrix& dm, int n_center, int blocks) {
+    for (int b = 0; b < blocks; ++b) {
+        append_center_points(dm, n_center / blocks + (b < n_center % blocks ? 1 : 0), blocks - b);
+    }
+}
+
+}  // namespace
+
 DesignMatrix generate_ccd(const RsmOptions& opt) {
-    const int k = std::clamp(opt.k, 2, 10);
-    // Use fractional factorial core for k >= 6 to keep run count practical
-    const int p = (k >= 6) ? (k - 5) : 0;
+    const int k = opt.k;
+    if (k < 2 || k > 10) fail("Central composite designs support 2 to 10 factors.");
+    // Smallest factorial cores of resolution V or higher, so that every 2FI can be estimated
+    static const std::map<int, int> kCore = {{6, 1}, {7, 1}, {8, 2}, {9, 2}, {10, 3}};
     FactorialOptions fopt;
     fopt.k = k;
-    fopt.p = p;
+    fopt.p = kCore.contains(k) ? kCore.at(k) : 0;
+    fopt.replicates = opt.replicates;
     fopt.factor_names = opt.factor_names;
     fopt.low_vals = opt.low_vals;
     fopt.high_vals = opt.high_vals;
+    // blocks = 1, or one axial block plus 1, 2, 4, ... factorial blocks
+    if (opt.blocks > 1) {
+        if (log2_exact(opt.blocks - 1) < 0) {
+            fail("A central composite design can be run in 1, 2, 3, 5 or 9 blocks (one axial block plus 1, 2, 4 or 8 factorial blocks).");
+        }
+        fopt.blocks = opt.blocks - 1;
+        fopt.min_block_word = 3;  // the quadratic model contains every 2FI
+    }
 
     DesignMatrix dm = generate_factorial_2level(fopt);
     const int n_f = dm.n_runs();
-    const std::string at = lower_copy(opt.alpha_type);
-    double alpha = std::pow(static_cast<double>(n_f), 0.25);
-    std::string alpha_desc = "Rotatable";
-    if (at == "face" || at == "ccf" || at == "face-centered" || at == "face_centered") {
+    double alpha = 0.0;
+    std::string alpha_desc;
+    if (opt.alpha_type == "face") {
         alpha = 1.0;
         alpha_desc = "Face-Centered (CCF)";
-    } else if (at == "spherical" || at == "ccs") {
+    } else if (opt.alpha_type == "spherical") {
         alpha = std::sqrt(static_cast<double>(k));
         alpha_desc = "Spherical";
-    } else if (at == "custom") {
-        alpha = std::max(0.1, opt.custom_alpha);
+    } else if (opt.alpha_type == "custom") {
+        alpha = opt.custom_alpha;
         alpha_desc = "Custom";
+    } else if (opt.alpha_type == "rotatable") {
+        // Factorial and axial parts carry the same replication, so their ratio is unchanged
+        alpha = std::pow(static_cast<double>(n_f) / opt.replicates, 0.25);
+        alpha_desc = "Rotatable";
+    } else {
+        fail("Unknown axial distance type '" + opt.alpha_type + "'.");
     }
 
     // Axial / star points (2k)
-    Eigen::MatrixXd axial = Eigen::MatrixXd::Zero(2 * k, k);
-    for (int j = 0; j < k; ++j) {
-        axial(2 * j, j) = -alpha;
-        axial(2 * j + 1, j) = alpha;
-    }
-    const int axial_block = (opt.blocks >= 2) ? 2 : 1;
-    append_rows(dm, axial, "Axial", axial_block);
-
-    const int nc = std::max(1, opt.center_points);
-    if (opt.blocks >= 2) {
-        const int nc1 = std::max(1, nc / 2);
-        const int nc2 = std::max(1, nc - nc1);
-        append_center_points(dm, nc1, 1);
-        append_center_points(dm, nc2, 2);
-    } else {
-        append_center_points(dm, nc, 1);
-    }
+    const int n_a = 2 * k * opt.replicates;
+    Eigen::MatrixXd axial = Eigen::MatrixXd::Zero(n_a, k);
+    for (int i = 0; i < n_a; ++i) axial(i, (i / 2) % k) = (i % 2 == 0) ? -alpha : alpha;
+    append_rows(dm, axial, "Axial", opt.blocks);
+    append_block_centers(dm, opt.center_points, opt.blocks);
+    dm.has_blocks = opt.blocks > 1;
 
     dm.design_name = "Central Composite Design (" + alpha_desc + ", k=" + std::to_string(k) + ")";
     dm.design_type = "CCD Response Surface (" + alpha_desc + ")";
     dm.default_model_order = 3;
     dm.resolution = "Quadratic";
+    dm.alias_lines.clear();
     dm.notes.clear();
     dm.notes.push_back("Axial distance alpha = " + fmt_double(alpha, 5) + " (" + alpha_desc + ").");
-    dm.notes.push_back("Factorial runs: " + std::to_string(n_f) + ", Axial runs: " + std::to_string(2 * k) +
+    dm.notes.push_back("Factorial runs: " + std::to_string(n_f) + ", Axial runs: " + std::to_string(n_a) +
                        ", Center runs: " + std::to_string(dm.n_center_points) + ".");
     sync_natural_from_coded(dm);
     if (opt.randomize) randomize_design(dm, opt.seed);
@@ -690,7 +749,8 @@ DesignMatrix generate_ccd(const RsmOptions& opt) {
 }
 
 DesignMatrix generate_bbd(const RsmOptions& opt) {
-    const int k = std::clamp(opt.k, 3, 7);
+    const int k = opt.k;
+    if (k < 3 || k > 7) fail("Box-Behnken designs support 3 to 7 factors.");
     std::vector<std::vector<int>> blocks;
     // Standard Box-Behnken BIBD factor-pair blocks
     if (k == 3) {
@@ -725,11 +785,7 @@ DesignMatrix generate_bbd(const RsmOptions& opt) {
     dm.design_type = "Box-Behnken Response Surface";
     dm.default_model_order = 3;
     dm.resolution = "Quadratic";
-    dm.factor_names = opt.factor_names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, opt.factor_names, k);
     dm.low_vals = opt.low_vals;
     dm.high_vals = opt.high_vals;
     fill_default_bounds(dm);
@@ -739,8 +795,28 @@ DesignMatrix generate_bbd(const RsmOptions& opt) {
         dm.coded.row(static_cast<Eigen::Index>(i)) = rows[i].transpose();
     }
     init_order_vectors(dm, "Edge");
-    if (opt.blocks > 1) assign_balanced_blocks(dm, opt.blocks);
-    append_center_points(dm, std::max(1, opt.center_points), 1);
+    if (opt.blocks > 1) {
+        // Known orthogonal blockings: k=4 in 3 and k=5 in 2 groups of factor pairs; k=6, 7 in 2
+        // blocks by the sign of the three-factor product inside every group.
+        const int allowed = (k == 3) ? 1 : (k == 4 ? 3 : 2);
+        if (opt.blocks != allowed) {
+            fail("A " + std::to_string(k) + "-factor Box-Behnken design " +
+                 (allowed == 1 ? "cannot be blocked orthogonally." : "can only be run in 1 or " + std::to_string(allowed) + " blocks."));
+        }
+        const int per_block = static_cast<int>(rows.size()) / allowed;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (k <= 5) {
+                dm.block[i] = static_cast<int>(i) / per_block + 1;
+            } else {
+                double prod = 1.0;
+                for (int j = 0; j < k; ++j) prod *= (rows[i](j) != 0.0) ? rows[i](j) : 1.0;
+                dm.block[i] = (prod > 0.0) ? 1 : 2;
+            }
+        }
+        dm.has_blocks = true;
+    }
+    replicate_design(dm, opt.replicates);
+    append_block_centers(dm, opt.center_points, opt.blocks);
     dm.notes.push_back("No extreme corner runs where all factors are simultaneously at +/-1.");
     sync_natural_from_coded(dm);
     if (opt.randomize) randomize_design(dm, opt.seed);
@@ -748,18 +824,16 @@ DesignMatrix generate_bbd(const RsmOptions& opt) {
 }
 
 DesignMatrix generate_mixture(const MixtureOptions& opt) {
-    const int q = std::clamp(opt.q, 2, 10);
-    const int m = std::clamp(opt.degree, 1, 4);
+    const int q = opt.q;
+    const int m = opt.degree;
+    if (q < 2 || q > 10) fail("Mixture designs support 2 to 10 components.");
+    if (m < 1 || m > 4) fail("The lattice degree must be between 1 and 4.");
     const std::string kind = lower_copy(opt.kind);
 
     DesignMatrix dm;
     dm.is_mixture = true;
     dm.default_model_order = std::min(m, 3);
-    dm.factor_names = opt.factor_names;
-    while (static_cast<int>(dm.factor_names.size()) < q) {
-        dm.factor_names.push_back("C" + std::to_string(dm.factor_names.size() + 1));
-    }
-    dm.factor_names.resize(static_cast<size_t>(q));
+    default_names(dm, opt.factor_names, q, "C");
     dm.low_vals.assign(static_cast<size_t>(q), 0.0);
     dm.high_vals.assign(static_cast<size_t>(q), 1.0);
     fill_default_bounds(dm);
@@ -787,10 +861,7 @@ DesignMatrix generate_mixture(const MixtureOptions& opt) {
     } else {
         dm.design_name = "Simplex-Lattice Mixture {" + std::to_string(q) + "," + std::to_string(m) + "}";
         dm.design_type = "Simplex-Lattice Mixture";
-        std::vector<int> cur(static_cast<size_t>(q), 0);
-        std::vector<std::vector<int>> tuples;
-        generate_simplex_tuples(q, m, 0, cur, tuples);
-        for (const auto& t : tuples) {
+        for (const auto& t : simplex_tuples(q, m)) {
             Eigen::VectorXd v(q);
             int nonzero = 0;
             for (int j = 0; j < q; ++j) {
@@ -800,6 +871,7 @@ DesignMatrix generate_mixture(const MixtureOptions& opt) {
             pts.push_back(std::move(v));
             ptypes.push_back(nonzero == 1 ? "Vertex" : (nonzero == q ? "Center" : "Edge"));
         }
+        if (m % q == 0) dm.n_center_points = 1;  // the lattice already contains the centroid
         if (opt.include_centroid && (m % q != 0)) {
             Eigen::VectorXd cen = Eigen::VectorXd::Constant(q, 1.0 / static_cast<double>(q));
             pts.push_back(cen);
@@ -818,16 +890,24 @@ DesignMatrix generate_mixture(const MixtureOptions& opt) {
         }
     }
 
-    // Apply lower-bound L-pseudocomponent transform if provided
+    // Lower-bound L-pseudocomponent transform
+    if (static_cast<int>(opt.lower_bounds.size()) > q) fail("More lower bounds than mixture components.");
     double sum_lo = 0.0;
     std::vector<double> lo(static_cast<size_t>(q), 0.0);
-    for (int j = 0; j < q && static_cast<size_t>(j) < opt.lower_bounds.size(); ++j) {
-        lo[static_cast<size_t>(j)] = std::clamp(opt.lower_bounds[static_cast<size_t>(j)], 0.0, 0.99);
-        sum_lo += lo[static_cast<size_t>(j)];
+    for (size_t j = 0; j < opt.lower_bounds.size(); ++j) {
+        if (opt.lower_bounds[j] < 0.0) fail("Mixture lower bounds cannot be negative.");
+        lo[j] = opt.lower_bounds[j];
+        sum_lo += lo[j];
     }
-    const bool use_lb = (sum_lo > 0.0 && sum_lo < 0.99);
-    if (use_lb) {
+    if (sum_lo >= 1.0) {
+        fail("The mixture lower bounds add up to " + fmt_double(sum_lo, 6) + "; they must add up to less than 1.");
+    }
+    if (sum_lo > 0.0) {
         dm.low_vals = lo;
+        dm.mix_lower = lo;
+        for (int j = 0; j < q; ++j) {
+            dm.high_vals[static_cast<size_t>(j)] = lo[static_cast<size_t>(j)] + 1.0 - sum_lo;
+        }
         for (auto& v : pts) {
             for (int j = 0; j < q; ++j) {
                 v(j) = lo[static_cast<size_t>(j)] + (1.0 - sum_lo) * v(j);
@@ -842,7 +922,15 @@ DesignMatrix generate_mixture(const MixtureOptions& opt) {
     }
     init_order_vectors(dm, "Vertex");
     dm.point_type = std::move(ptypes);
-    replicate_design(dm, std::max(1, opt.replicates));
+    if (opt.center_points > 0) {
+        Eigen::RowVectorXd cen(q);
+        for (int j = 0; j < q; ++j) cen(j) = lo[static_cast<size_t>(j)] + (1.0 - sum_lo) / static_cast<double>(q);
+        append_rows(dm, cen.replicate(opt.center_points, 1), "Center", 1);
+        dm.n_center_points += opt.center_points;
+    }
+    check_run_count(static_cast<double>(dm.n_runs()) * opt.replicates, "This mixture design");
+    dm.n_center_points *= opt.replicates;
+    replicate_design(dm, opt.replicates);
     dm.notes.push_back("All component proportions sum to 1.0 per run.");
     dm.natural = dm.coded;
     if (opt.randomize) randomize_design(dm, opt.seed);
@@ -853,18 +941,18 @@ DesignMatrix generate_multilevel_factorial(
     const std::vector<int>& levels,
     int replicates,
     int blocks,
+    int center_points,
     bool randomize,
     uint32_t seed,
     const std::vector<std::string>& names) {
-    std::vector<int> lvls = levels.empty() ? std::vector<int>{3, 3} : levels;
-    for (auto& l : lvls) l = std::clamp(l, 2, 10);
-    // Cap total grid size
-    size_t prod = 1;
-    for (int l : lvls) prod *= static_cast<size_t>(l);
-    while (prod > 512 && lvls.size() > 2) {
-        prod /= static_cast<size_t>(lvls.back());
-        lvls.pop_back();
+    const std::vector<int>& lvls = levels;
+    if (lvls.empty() || lvls.size() > 12) fail("Multilevel factorials support 1 to 12 factors.");
+    double prod = replicates;
+    for (int l : lvls) {
+        if (l < 2) fail("Every factor needs at least 2 levels.");
+        prod *= l;
     }
+    check_run_count(prod, "This multilevel factorial");
 
     const int k = static_cast<int>(lvls.size());
     std::vector<int> cur(static_cast<size_t>(k), 0);
@@ -883,11 +971,7 @@ DesignMatrix generate_multilevel_factorial(
     dm.design_type = "Multilevel Factorial";
     dm.resolution = "Full";
     dm.default_model_order = 2;
-    dm.factor_names = names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, names, k);
     fill_default_bounds(dm);
 
     dm.coded.resize(static_cast<Eigen::Index>(grid.size()), k);
@@ -898,8 +982,9 @@ DesignMatrix generate_multilevel_factorial(
         }
     }
     init_order_vectors(dm, "Factorial");
-    if (blocks > 1) assign_balanced_blocks(dm, blocks);
-    replicate_design(dm, std::max(1, replicates));
+    replicate_design(dm, replicates);
+    assign_crossed_blocks(dm, lvls, replicates, blocks);
+    append_block_centers(dm, center_points, blocks);
     sync_natural_from_coded(dm);
     if (randomize) randomize_design(dm, seed);
     return dm;
@@ -912,12 +997,13 @@ DesignMatrix generate_single_categorical(
     int blocks,
     bool randomize,
     uint32_t seed) {
-    std::vector<std::string> lvls = level_names;
-    if (lvls.size() < 2) {
-        lvls = {"Level_1", "Level_2", "Level_3"};
-    }
+    const std::vector<std::string>& lvls = level_names;
+    if (lvls.size() < 2) fail("A categorical factor needs at least 2 levels.");
+    check_distinct_levels(lvls);
+    // With blocks, every block holds `replicates` runs of each treatment (complete blocks)
     const int L = static_cast<int>(lvls.size());
-    const int reps = std::max(1, replicates);
+    const int reps = replicates * blocks;
+    check_run_count(static_cast<double>(L) * reps, "This design");
     const int n = L * reps;
 
     DesignMatrix dm;
@@ -943,8 +1029,9 @@ DesignMatrix generate_single_categorical(
     init_order_vectors(dm, "Treatment");
     if (blocks > 1) {
         for (int i = 0; i < n; ++i) {
-            dm.block[static_cast<size_t>(i)] = (i / L) % blocks + 1;
+            dm.block[static_cast<size_t>(i)] = (i / L) / replicates + 1;
         }
+        dm.has_blocks = true;
     }
     dm.natural = dm.coded;
     if (randomize) randomize_design(dm, seed);
@@ -958,13 +1045,18 @@ DesignMatrix generate_multi_categorical(
     int blocks,
     bool randomize,
     uint32_t seed) {
-    const int k = std::max(2, static_cast<int>(factor_names.size()));
-    std::vector<std::vector<std::string>> lvls = levels_per_factor;
-    while (static_cast<int>(lvls.size()) < k) {
-        lvls.push_back({"L1", "L2"});
-    }
+    const std::vector<std::vector<std::string>>& lvls = levels_per_factor;
+    const int k = static_cast<int>(lvls.size());
+    if (k < 1 || k > 12) fail("Categorical factorials support 1 to 12 factors.");
     std::vector<int> counts;
-    for (int j = 0; j < k; ++j) counts.push_back(std::max(2, static_cast<int>(lvls[static_cast<size_t>(j)].size())));
+    double prod = replicates;
+    for (const auto& l : lvls) {
+        if (l.size() < 2) fail("Every factor needs at least 2 levels.");
+        check_distinct_levels(l);
+        counts.push_back(static_cast<int>(l.size()));
+        prod *= static_cast<double>(l.size());
+    }
+    check_run_count(prod, "This categorical factorial");
 
     std::vector<int> cur(static_cast<size_t>(k), 0);
     std::vector<std::vector<int>> grid;
@@ -974,10 +1066,7 @@ DesignMatrix generate_multi_categorical(
     dm.design_name = "Multi-Factor Categorical (" + std::to_string(k) + " factors)";
     dm.design_type = "Multi-Factor Categorical Factorial";
     dm.default_model_order = 2;
-    dm.factor_names = factor_names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
+    default_names(dm, factor_names, k);
     dm.is_categorical.assign(static_cast<size_t>(k), true);
     dm.cat_levels = lvls;
     dm.text_values.resize(static_cast<size_t>(k));
@@ -992,8 +1081,8 @@ DesignMatrix generate_multi_categorical(
     }
     fill_default_bounds(dm);
     init_order_vectors(dm, "Cell");
-    if (blocks > 1) assign_balanced_blocks(dm, blocks);
-    replicate_design(dm, std::max(1, replicates));
+    replicate_design(dm, replicates);
+    assign_crossed_blocks(dm, counts, replicates, blocks);
     dm.natural = dm.coded;
     if (randomize) randomize_design(dm, seed);
     return dm;
@@ -1045,7 +1134,8 @@ Eigen::MatrixXd taguchi_array(const std::string& array_name) {
         M.row(11).setConstant(-1.0);
         return M;
     }
-    // Default L18 (2^1 x 3^7) coded to [-1, 1] and [-1, 0, 1]
+    if (a != "L18") fail("Unknown orthogonal array '" + array_name + "'. Available: L4, L8, L9, L12, L18.");
+    // L18 (2^1 x 3^7) coded to [-1, 1] and [-1, 0, 1]
     static constexpr int kL18[18][8] = {
         {1,1,1,1,1,1,1,1}, {1,1,2,2,2,2,2,2}, {1,1,3,3,3,3,3,3},
         {1,2,1,1,2,2,3,3}, {1,2,2,2,3,3,1,1}, {1,2,3,3,1,1,2,2},
@@ -1075,8 +1165,16 @@ DesignMatrix generate_inner_outer(
     const std::vector<std::string>& noise_names) {
     const Eigen::MatrixXd inner_full = taguchi_array(inner_array);
     const Eigen::MatrixXd outer_full = taguchi_array(outer_array);
-    const int kc = std::clamp(n_control, 1, static_cast<int>(inner_full.cols()));
-    const int kn = std::clamp(n_noise, 1, static_cast<int>(outer_full.cols()));
+    const int kc = n_control;
+    const int kn = n_noise;
+    const auto check_cols = [](const std::string& arr, int k, Eigen::Index max_k, const std::string& kind) {
+        if (k < 1 || k > max_k) {
+            fail(upper_copy(arr) + " holds at most " + std::to_string(max_k) + " " + kind + " factors, " +
+                 std::to_string(k) + " requested.");
+        }
+    };
+    check_cols(inner_array, kc, inner_full.cols(), "control");
+    check_cols(outer_array, kn, outer_full.cols(), "noise");
     const int ni = static_cast<int>(inner_full.rows());
     const int no = static_cast<int>(outer_full.rows());
 
@@ -1085,14 +1183,11 @@ DesignMatrix generate_inner_outer(
     dm.design_type = "Robust Parameter (Inner-Outer Array)";
     dm.default_model_order = 1;
 
-    for (int j = 0; j < kc; ++j) {
-        dm.factor_names.push_back(static_cast<size_t>(j) < control_names.size()
-            ? control_names[static_cast<size_t>(j)] : ("C" + std::to_string(j + 1)));
-    }
-    for (int j = 0; j < kn; ++j) {
-        dm.factor_names.push_back(static_cast<size_t>(j) < noise_names.size()
-            ? noise_names[static_cast<size_t>(j)] : ("N" + std::to_string(j + 1)));
-    }
+    default_names(dm, control_names, kc, "C");
+    DesignMatrix noise;
+    default_names(noise, noise_names, kn, "N");
+    dm.factor_names.insert(dm.factor_names.end(), noise.factor_names.begin(), noise.factor_names.end());
+    check_distinct_levels(dm.factor_names);
     fill_default_bounds(dm);
 
     dm.coded.resize(ni * no, kc + kn);
@@ -1125,17 +1220,26 @@ DesignMatrix generate_variance_component(
     uint32_t seed,
     const std::vector<std::string>& names) {
     const std::string struct_mode = lower_copy(structure);
-    std::vector<int> lvls = levels.empty() ? std::vector<int>{4, 3, 2} : levels;
-    for (auto& l : lvls) l = std::clamp(l, 2, 12);
+    const std::vector<int>& lvls = levels;
     const int k = static_cast<int>(lvls.size());
-    const int reps = std::max(1, replicates);
+    const int reps = replicates;
+    if (k < 1 || k > 8) fail("Variance component designs support 1 to 8 factors.");
+    double prod = reps;
+    for (int l : lvls) {
+        if (l < 2) fail("Every factor needs at least 2 levels.");
+        prod *= l;
+    }
+    if (struct_mode != "nested" && struct_mode != "crossed" && struct_mode != "staggered") {
+        fail("Unknown variance component structure '" + structure + "'.");
+    }
+    if (struct_mode == "staggered") {
+        if (k < 2) fail("A staggered nested design needs at least 2 stages.");
+        prod = static_cast<double>(lvls[0]) * k * reps;
+    }
+    check_run_count(prod, "This variance component design");
 
     DesignMatrix dm;
-    dm.factor_names = names;
-    while (static_cast<int>(dm.factor_names.size()) < k) {
-        dm.factor_names.push_back(make_default_factor_name(static_cast<int>(dm.factor_names.size())));
-    }
-    dm.factor_names.resize(static_cast<size_t>(k));
+    default_names(dm, names, k);
     dm.is_categorical.assign(static_cast<size_t>(k), true);
     dm.cat_levels.resize(static_cast<size_t>(k));
     dm.text_values.resize(static_cast<size_t>(k));
@@ -1153,31 +1257,25 @@ DesignMatrix generate_variance_component(
                 rows.insert(rows.end(), base.begin(), base.end());
             }
         }
-    } else if (struct_mode == "staggered" && k >= 2) {
+    } else if (struct_mode == "staggered") {
         dm.design_name = "Variance Component — Staggered Nested (" + std::to_string(k) + " stages)";
         dm.design_type = "Staggered Nested";
-        // For each top-level group: branch 0 goes full depth, remaining branches stop at level 2
-        const int top = lvls[0];
-        for (int a = 0; a < top; ++a) {
-            // Full nested branch
-            std::vector<int> r_full(static_cast<size_t>(k), 0);
-            r_full[0] = a;
-            for (int j = 1; j < k; ++j) r_full[static_cast<size_t>(j)] = 0;
-            rows.push_back(r_full);
-            if (k >= 3) {
-                std::vector<int> r_leaf = r_full;
-                r_leaf[static_cast<size_t>(k - 1)] = 1;
-                rows.push_back(r_leaf);
+        dm.nested = true;
+        // k runs per top-level group: run 0 follows the first branch at every stage, and run s
+        // (1 <= s < k) leaves it at stage k-s, so every stage has one degree of freedom per group.
+        for (int a = 0; a < lvls[0]; ++a) {
+            for (int s = 0; s < k; ++s) {
+                std::vector<int> run(static_cast<size_t>(k), 0);
+                run[0] = a;
+                if (s > 0) run[static_cast<size_t>(k - s)] = 1;
+                for (int r = 0; r < reps; ++r) rows.push_back(run);
             }
-            // Short branch
-            std::vector<int> r_short(static_cast<size_t>(k), 0);
-            r_short[0] = a;
-            r_short[1] = 1;
-            rows.push_back(r_short);
         }
+        dm.notes.push_back("Only the first entry of the level list is used: every lower stage has 2 branches in one group and 1 elsewhere.");
     } else {
         dm.design_name = "Variance Component — Balanced Nested (" + std::to_string(k) + " stages)";
         dm.design_type = "Balanced Nested";
+        dm.nested = true;
         std::vector<int> cur(static_cast<size_t>(k), 0);
         std::vector<std::vector<int>> grid;
         generate_mixed_product(lvls, 0, cur, grid);
@@ -1188,10 +1286,10 @@ DesignMatrix generate_variance_component(
 
     const int n = static_cast<int>(rows.size());
     dm.coded.resize(n, k);
+    std::vector<std::map<std::string, int>> index(static_cast<size_t>(k));
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < k; ++j) {
             const int v = rows[static_cast<size_t>(i)][static_cast<size_t>(j)];
-            dm.coded(i, j) = static_cast<double>(v);
             std::string lbl;
             if (struct_mode == "crossed") {
                 lbl = dm.factor_names[static_cast<size_t>(j)] + "_" + std::to_string(v + 1);
@@ -1204,8 +1302,11 @@ DesignMatrix generate_variance_component(
                 }
             }
             dm.text_values[static_cast<size_t>(j)].push_back(lbl);
+            // The coded value is the position of the label in cat_levels
             auto& cl = dm.cat_levels[static_cast<size_t>(j)];
-            if (std::find(cl.begin(), cl.end(), lbl) == cl.end()) cl.push_back(lbl);
+            const auto [it, is_new] = index[static_cast<size_t>(j)].emplace(lbl, static_cast<int>(cl.size()));
+            if (is_new) cl.push_back(lbl);
+            dm.coded(i, j) = static_cast<double>(it->second);
         }
     }
     fill_default_bounds(dm);
@@ -1224,14 +1325,15 @@ DesignMatrix generate_process_mixture(
     const std::vector<std::string>& mix_names,
     const std::vector<std::string>& proc_names) {
     MixtureOptions mopt;
-    mopt.q = std::clamp(q_mixture, 2, 6);
-    mopt.degree = std::clamp(mix_degree, 1, 3);
+    if (k_process < 1 || k_process > 4) fail("Combined designs support 1 to 4 process factors.");
+    mopt.q = q_mixture;
+    mopt.degree = mix_degree;
     mopt.kind = "simplex_lattice";
     mopt.factor_names = mix_names;
     const DesignMatrix mix = generate_mixture(mopt);
 
     FactorialOptions fopt;
-    fopt.k = std::clamp(k_process, 1, 4);
+    fopt.k = k_process;
     fopt.p = (fopt.k >= 4) ? 1 : 0;
     fopt.factor_names = proc_names;
     for (int j = 0; static_cast<int>(fopt.factor_names.size()) < fopt.k; ++j) {
@@ -1248,7 +1350,8 @@ DesignMatrix generate_process_mixture(
     dm.design_name = "Process + Mixture Combined Design (" + std::to_string(km) + " mix, " + std::to_string(kp) + " process)";
     dm.design_type = "Process & Mixture Combined";
     dm.is_mixture = true;
-    dm.default_model_order = 2;
+    dm.n_mixture = km;
+    dm.default_model_order = std::min(mix_degree, 3);
     dm.factor_names = mix.factor_names;
     for (const auto& pn : proc.factor_names) dm.factor_names.push_back(pn);
     for (int j = 0; j < km; ++j) {
@@ -1271,6 +1374,7 @@ DesignMatrix generate_process_mixture(
         }
     }
     init_order_vectors(dm, "Combined");
+    if (kp >= 4) dm.notes.push_back("The process factors use a half fraction, so their interactions are aliased and are left out of the evaluated model.");
     dm.notes.push_back("Mixture components (first " + std::to_string(km) + " columns) sum to 1.0; process variables coded +/-1.");
     dm.natural = dm.coded;
     if (randomize) randomize_design(dm, seed);
@@ -1286,21 +1390,16 @@ DesignMatrix generate_quant_cat(
     bool randomize,
     uint32_t seed,
     const std::vector<std::string>& quant_names) {
-    const int kq = std::clamp(k_quant, 1, 5);
-    const int ql = std::clamp(quant_levels, 2, 3);
+    const int kq = k_quant;
+    const int ql = quant_levels;
     std::vector<int> qlevels(static_cast<size_t>(kq), ql);
-    const DesignMatrix qdm = generate_multilevel_factorial(qlevels, 1, 1, false, seed, quant_names);
+    const DesignMatrix qdm = generate_multilevel_factorial(qlevels, 1, 1, 0, false, seed, quant_names);
 
-    const std::vector<std::string> cnames = cat_names.empty() ? std::vector<std::string>{"Cat1"} : cat_names;
-    const std::vector<std::vector<std::string>> clvls = cat_levels.empty()
-        ? std::vector<std::vector<std::string>>{{"TypeA", "TypeB"}} : cat_levels;
-    const DesignMatrix cdm = (cnames.size() == 1)
-        ? generate_single_categorical(cnames[0], clvls[0], 1, 1, false, seed)
-        : generate_multi_categorical(cnames, clvls, 1, 1, false, seed);
-
+    const DesignMatrix cdm = generate_multi_categorical(cat_names, cat_levels, 1, 1, false, seed);
     const int nq = qdm.n_runs();
     const int nc = cdm.n_runs();
     const int kc = cdm.n_factors();
+    check_run_count(static_cast<double>(nq) * nc * replicates, "This combined design");
 
     DesignMatrix dm;
     dm.design_name = "Quantitative + Categorical Design (" + std::to_string(kq) + " quant, " + std::to_string(kc) + " cat)";
@@ -1329,185 +1428,10 @@ DesignMatrix generate_quant_cat(
     }
     fill_default_bounds(dm);
     init_order_vectors(dm, "Combined");
-    replicate_design(dm, std::max(1, replicates));
+    replicate_design(dm, replicates);
     sync_natural_from_coded(dm);
     if (randomize) randomize_design(dm, seed);
     return dm;
-}
-
-DesignMatrix generate_optimal_design(const OptimalOptions& opt) {
-    const int k = std::clamp(opt.k, 2, 12);
-    int order = std::clamp(opt.model_order, 1, 3);
-    const std::string crit = upper_copy(opt.criterion.empty() ? "D" : opt.criterion);
-
-    std::vector<std::string> names = opt.factor_names;
-    while (static_cast<int>(names.size()) < k) {
-        names.push_back(make_default_factor_name(static_cast<int>(names.size())));
-    }
-    names.resize(static_cast<size_t>(k));
-
-    const int lvl = (order >= 3 && !opt.is_mixture) ? std::max(3, opt.levels_per_factor) : opt.levels_per_factor;
-    const Eigen::MatrixXd cand = build_candidate_set(k, lvl, opt.is_mixture, opt.seed);
-    const ModelMatrixInfo cand_mm1 = build_model_matrix(cand, names, order, opt.is_mixture);
-    const int p = static_cast<int>(cand_mm1.X.cols());
-    const int n_cand = static_cast<int>(cand.rows());
-    const int n_runs = std::max(p + 1, std::min(opt.n_runs, std::max(p + 1, 120)));
-
-    // Extra 2FI / quadratic terms for alias-optimal criterion
-    Eigen::MatrixXd cand_X2(n_cand, 0);
-    if (order < 2 && k >= 2 && k <= 12) {
-        const ModelMatrixInfo cand_mm2 = build_model_matrix(cand, names, 2, opt.is_mixture);
-        const int extra = static_cast<int>(cand_mm2.X.cols()) - p;
-        if (extra > 0) cand_X2 = cand_mm2.X.rightCols(extra);
-    }
-
-    const int n_tries = std::clamp(opt.n_tries, 1, 30);
-    std::mt19937 rng(opt.seed);
-    std::uniform_int_distribution<int> cdist(0, n_cand - 1);
-
-    std::vector<int> best_idx;
-    double best_score = -std::numeric_limits<double>::infinity();
-
-    for (int t = 0; t < n_tries; ++t) {
-        std::vector<int> cur_idx(static_cast<size_t>(n_runs));
-        for (int i = 0; i < n_runs; ++i) {
-            cur_idx[static_cast<size_t>(i)] = cdist(rng);
-        }
-
-        Eigen::MatrixXd X1(n_runs, p);
-        Eigen::MatrixXd X2(n_runs, cand_X2.cols());
-        for (int i = 0; i < n_runs; ++i) {
-            X1.row(i) = cand_mm1.X.row(cur_idx[static_cast<size_t>(i)]);
-            if (cand_X2.cols() > 0) X2.row(i) = cand_X2.row(cur_idx[static_cast<size_t>(i)]);
-        }
-
-        bool ok = false;
-        double cur_score = compute_optimal_score(X1, X2, crit, opt.alias_weight, ok);
-        // If initial random set is singular, do greedy repairs
-        if (!ok) {
-            for (int i = 0; i < n_runs; ++i) {
-                cur_idx[static_cast<size_t>(i)] = (i * 7 + t * 13) % n_cand;
-                X1.row(i) = cand_mm1.X.row(cur_idx[static_cast<size_t>(i)]);
-                if (cand_X2.cols() > 0) X2.row(i) = cand_X2.row(cur_idx[static_cast<size_t>(i)]);
-            }
-            cur_score = compute_optimal_score(X1, X2, crit, opt.alias_weight, ok);
-        }
-
-        // Fedorov row-exchange passes
-        const int max_passes = 8;
-        const int step = std::max(1, n_cand / 80);  // keep fast on large candidate grids
-        for (int pass = 0; pass < max_passes; ++pass) {
-            bool improved = false;
-            for (int i = 0; i < n_runs; ++i) {
-                const int old_row = cur_idx[static_cast<size_t>(i)];
-                const Eigen::RowVectorXd old_x1 = X1.row(i);
-                Eigen::RowVectorXd old_x2;
-                if (cand_X2.cols() > 0) old_x2 = X2.row(i);
-
-                int best_c = old_row;
-                double local_best = cur_score;
-                for (int c = 0; c < n_cand; c += step) {
-                    if (c == old_row) continue;
-                    X1.row(i) = cand_mm1.X.row(c);
-                    if (cand_X2.cols() > 0) X2.row(i) = cand_X2.row(c);
-                    bool cand_ok = false;
-                    const double sc = compute_optimal_score(X1, X2, crit, opt.alias_weight, cand_ok);
-                    if (cand_ok && sc > local_best + 1e-10) {
-                        local_best = sc;
-                        best_c = c;
-                    }
-                }
-                if (best_c != old_row) {
-                    cur_idx[static_cast<size_t>(i)] = best_c;
-                    X1.row(i) = cand_mm1.X.row(best_c);
-                    if (cand_X2.cols() > 0) X2.row(i) = cand_X2.row(best_c);
-                    cur_score = local_best;
-                    improved = true;
-                } else {
-                    X1.row(i) = old_x1;
-                    if (cand_X2.cols() > 0) X2.row(i) = old_x2;
-                }
-            }
-            if (!improved) break;
-        }
-
-        if (cur_score > best_score) {
-            best_score = cur_score;
-            best_idx = std::move(cur_idx);
-        }
-    }
-
-    DesignMatrix dm;
-    dm.design_name = crit + "-Optimal Computer-Generated Design (k=" + std::to_string(k) + ", N=" + std::to_string(n_runs) + ")";
-    dm.design_type = crit + "-Optimal Coordinate/Fedorov Exchange";
-    dm.is_mixture = opt.is_mixture;
-    dm.default_model_order = order;
-    dm.factor_names = names;
-    dm.low_vals = opt.low_vals;
-    dm.high_vals = opt.high_vals;
-    fill_default_bounds(dm);
-
-    dm.coded.resize(n_runs, k);
-    for (int i = 0; i < n_runs; ++i) {
-        const int src = best_idx.empty() ? (i % n_cand) : best_idx[static_cast<size_t>(i)];
-        dm.coded.row(i) = cand.row(src);
-    }
-    init_order_vectors(dm, "Optimal");
-    dm.notes.push_back("Generated via Fedorov exchange with " + std::to_string(n_tries) +
-                       " random restarts over " + std::to_string(n_cand) + " candidate points.");
-    sync_natural_from_coded(dm);
-    return dm;
-}
-
-Eigen::MatrixXd select_optimal_augmentation(
-    const Eigen::MatrixXd& existing_coded,
-    const std::vector<std::string>& factor_names,
-    int n_add,
-    int model_order,
-    int levels_per_factor,
-    uint32_t seed) {
-    const int n0 = static_cast<int>(existing_coded.rows());
-    const int k = static_cast<int>(existing_coded.cols());
-    if (n_add <= 0 || k <= 0) return Eigen::MatrixXd(0, k);
-
-    const Eigen::MatrixXd cand = build_candidate_set(k, levels_per_factor, false, seed);
-    const ModelMatrixInfo mm_exist = build_model_matrix(existing_coded, factor_names, model_order, false);
-    const ModelMatrixInfo mm_cand = build_model_matrix(cand, factor_names, model_order, false);
-    const int p = static_cast<int>(mm_exist.X.cols());
-    const int n_cand = static_cast<int>(cand.rows());
-
-    Eigen::MatrixXd X_aug(n0 + n_add, p);
-    X_aug.topRows(n0) = mm_exist.X;
-    Eigen::MatrixXd added(n_add, k);
-
-    // Greedy sequential D-optimal augmentation
-    for (int a = 0; a < n_add; ++a) {
-        int best_c = 0;
-        double best_ld = -std::numeric_limits<double>::infinity();
-        const Eigen::Index cur_rows = n0 + a + 1;
-        for (int c = 0; c < n_cand; ++c) {
-            X_aug.row(n0 + a) = mm_cand.X.row(c);
-            bool ok = false;
-            // Small ridge stabilization only when cur_rows < p
-            double ld = 0.0;
-            if (cur_rows >= p) {
-                ld = compute_log_det_xtx(X_aug.topRows(cur_rows), ok);
-            } else {
-                const Eigen::MatrixXd M = X_aug.topRows(cur_rows).transpose() * X_aug.topRows(cur_rows) +
-                                          1e-4 * Eigen::MatrixXd::Identity(p, p);
-                Eigen::LDLT<Eigen::MatrixXd> ldlt(M);
-                ok = (ldlt.info() == Eigen::Success);
-                if (ok) ld = ldlt.vectorD().array().max(1e-12).log().sum();
-            }
-            if (ok && ld > best_ld) {
-                best_ld = ld;
-                best_c = c;
-            }
-        }
-        X_aug.row(n0 + a) = mm_cand.X.row(best_c);
-        added.row(a) = cand.row(best_c);
-    }
-    return added;
 }
 
 }  // namespace st::proc::doe

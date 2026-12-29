@@ -17,6 +17,7 @@ struct FactorialOptions {
     int center_points{0};
     int replicates{1};
     int blocks{1};
+    int min_block_word{2};  // shortest effect that may be confounded with blocks
     bool randomize{false};
     uint32_t seed{42};
     std::vector<std::string> factor_names;
@@ -30,6 +31,7 @@ struct RsmOptions {
     std::string alpha_type{"rotatable"};  // "rotatable", "face", "spherical", "custom"
     double custom_alpha{1.0};
     int center_points{4};
+    int replicates{1};
     int blocks{1};
     bool randomize{false};
     uint32_t seed{42};
@@ -44,6 +46,7 @@ struct MixtureOptions {
     int degree{2};
     bool augment_axial{false};
     bool include_centroid{true};
+    int center_points{0};
     int replicates{1};
     bool randomize{false};
     uint32_t seed{42};
@@ -52,7 +55,7 @@ struct MixtureOptions {
 };
 
 struct OptimalOptions {
-    std::string criterion{"D"};  // "D", "alias", "A", "I"
+    std::string criterion{"D"};  // "D", "alias", "A", "I", "G"
     int k{3};
     int n_runs{12};
     int model_order{2};        // 1=main, 2=2FI, 3=quadratic
@@ -66,22 +69,16 @@ struct OptimalOptions {
     std::vector<double> high_vals;
 };
 
+// All generators throw DoeError when a request cannot be honoured exactly.
+
 // 1. Full 2^k and Fractional 2^(k-p) factorials
 [[nodiscard]] DesignMatrix generate_factorial_2level(const FactorialOptions& opt);
 
 // 2. Plackett-Burman screening designs (N = 8, 12, 16, 20, 24)
-[[nodiscard]] DesignMatrix generate_plackett_burman(int k,
-                                                    int center_points = 0,
-                                                    bool randomize = false,
-                                                    uint32_t seed = 42,
-                                                    const std::vector<std::string>& names = {});
+[[nodiscard]] DesignMatrix generate_plackett_burman(const FactorialOptions& opt);
 
-// 3. Definitive Screening Design (Jones-Nachtsheim Paley conference matrix)
-[[nodiscard]] DesignMatrix generate_dsd(int k,
-                                        int extra_center_points = 0,
-                                        bool randomize = false,
-                                        uint32_t seed = 42,
-                                        const std::vector<std::string>& names = {});
+// 3. Definitive Screening Design (Jones-Nachtsheim conference matrix)
+[[nodiscard]] DesignMatrix generate_dsd(const FactorialOptions& opt);
 
 // 4. Response Surface Designs (CCD / Box-Behnken)
 [[nodiscard]] DesignMatrix generate_ccd(const RsmOptions& opt);
@@ -95,11 +92,12 @@ struct OptimalOptions {
     const std::vector<int>& levels,
     int replicates = 1,
     int blocks = 1,
+    int center_points = 0,
     bool randomize = false,
     uint32_t seed = 42,
     const std::vector<std::string>& names = {});
 
-// 7. Single-Factor Categorical (CRD / RCBD)
+// 7. Single-Factor Categorical (CRD / RCBD); with blocks, `replicates` runs per treatment and block
 [[nodiscard]] DesignMatrix generate_single_categorical(
     const std::string& factor_name,
     const std::vector<std::string>& level_names,
@@ -160,7 +158,8 @@ struct OptimalOptions {
     const std::vector<std::string>& quant_names = {});
 
 // 13. Computer-Generated Optimal Design via Coordinate Exchange
-[[nodiscard]] DesignMatrix generate_optimal_design(const OptimalOptions& opt);
+[[nodiscard]] DesignMatrix generate_optimal_design(const OptimalOptions& opt,
+                                                   const st::core::JobContext* job = nullptr);
 
 // Augment an existing coded matrix with D-optimal runs selected from candidate grid
 [[nodiscard]] Eigen::MatrixXd select_optimal_augmentation(
@@ -169,12 +168,20 @@ struct OptimalOptions {
     int n_add,
     int model_order,
     int levels_per_factor,
-    uint32_t seed);
+    uint32_t seed,
+    const st::core::JobContext* job = nullptr);
 
 // Helper: conference matrix of order m (even) for DSD
 [[nodiscard]] Eigen::MatrixXd build_conference_matrix(int min_k);
 
-// Helper: build classic 2^(k-p) generator bitmasks
+// Helper: 2^(k-p) generators as bitmasks over the k-p base factors, with the resolution computed
+// from them (k+1 for p = 0). Throws when the fraction does not exist.
 [[nodiscard]] std::vector<uint32_t> classic_fractional_generators(int k, int p, int& out_resolution);
+
+// Largest p for which 2^(k-p) runs still separate k main effects.
+[[nodiscard]] int max_fraction_power(int k);
+
+// Smallest fraction of resolution IV or higher (the half fraction for 3 and 4 factors).
+[[nodiscard]] int recommended_fraction_power(int k);
 
 }  // namespace st::proc::doe

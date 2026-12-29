@@ -4,6 +4,9 @@
 
 st_add_library(st_ui
     HEADERS
+        include/st/ui/prompts.hpp
+        include/st/ui/job_runner.hpp
+        include/st/ui/image_pane.hpp
         include/st/ui/plot_canvas_widget.hpp
         include/st/ui/databook_widget.hpp
         include/st/ui/procedure_dialogs.hpp
@@ -11,6 +14,9 @@ st_add_library(st_ui
         include/st/ui/tool_widgets.hpp
         include/st/ui/main_window.hpp
     SOURCES
+        src/prompts.cpp
+        src/job_runner.cpp
+        src/image_pane.cpp
         src/plot_canvas_widget.cpp
         src/databook_widget.cpp
         src/procedure_dialogs.cpp

@@ -10,6 +10,9 @@ StatStudio Verification & Numerical Oracle Suite.
 
 Usage:
     python tools/oracle_verify.py [--statcli PATH] [--skip-smoke] [--skip-oracle] [--report PATH]
+
+Exits 1 if any smoke, HTML or oracle check fails. A run with --skip-* writes a report
+only when --report is given, so that docs/ORACLE_REPORT.md always describes a full run.
 """
 
 from __future__ import annotations
@@ -51,8 +54,14 @@ except ImportError as exc:
     HAS_SKLEARN = False
     SKLEARN_ERR = str(exc)
 
-DEFAULT_STATCLI = r"C:\statistics\build\msvc-local\bin\statcli.exe"
-DEFAULT_REPORT = r"C:\statistics\stat-studio\docs\ORACLE_REPORT.md"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+# ST_STATCLI, else the msvc-local preset under ST_BUILD_ROOT, which defaults to
+# the build folder next to the repository.
+DEFAULT_STATCLI = os.environ.get("ST_STATCLI") or str(
+    Path(os.environ.get("ST_BUILD_ROOT") or REPO_ROOT.parent / "build")
+    / "msvc-local" / "bin" / ("statcli.exe" if os.name == "nt" else "statcli")
+)
+DEFAULT_REPORT = REPO_ROOT / "docs" / "ORACLE_REPORT.md"
 
 HTML_SUBSET = [
     "ONEVAR", "TWOSAM", "SREG", "LOGISTIC", "PCA",
@@ -266,6 +275,22 @@ def build_smoke_csv(path: Path) -> None:
     text_col = [text_pool[i % len(text_pool)] for i in range(n)]
     dates = [(dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat() for i in range(n)]
 
+    # Attribute gage study: Part x Operator with 4 trials each. Parts at or below 1 are
+    # accepted by everyone, those above 2 by nobody, the one between by some.
+    part_ref = [float(((i // 3) % 5) + 1) - 0.5 for i in range(n)]
+    appraisal = [1 if r < 1.0 else (i % 2 if r < 2.0 else 0) for i, r in enumerate(part_ref)]
+    # Analytic method: 20 trials for each of eight reference values, other rows blank
+    counts_of_20 = [0, 2, 5, 9, 13, 16, 19, 20]
+    ref_value = [0.05 * i if i < 8 else "" for i in range(n)]
+    # The first 15 rows measure every part once by every operator.
+    one_pass = [v if i < 15 else "" for i, v in enumerate(obs.tolist())]
+    accepts = [counts_of_20[i] if i < 8 else "" for i in range(n)]
+
+    # Crossover study: 30 subjects, one row for each of the two periods
+    cross_subject = [f"C{i // 2 + 1}" for i in range(n)]
+    cross_period = [i % 2 + 1 for i in range(n)]
+    cross_seq = ["AB" if (i // 2) % 2 == 0 else "BA" for i in range(n)]
+
     columns: Dict[str, List[Any]] = {
         "X": x.tolist(),
         "Y": y.tolist(),
@@ -317,6 +342,14 @@ def build_smoke_csv(path: Path) -> None:
         "Text": text_col,
         "Batch": batch,
         "Treat": treat,
+        "PartRef": part_ref,
+        "Appraisal": appraisal,
+        "RefValue": ref_value,
+        "Accepts": accepts,
+        "OnePass": one_pass,
+        "CrossSubject": cross_subject,
+        "CrossPeriod": cross_period,
+        "CrossSeq": cross_seq,
     }
     columns["Set1"] = x1.tolist()
     columns["Set2"] = x2.tolist()
@@ -346,7 +379,8 @@ def _pick_input_value(proc_id: str, spec: Dict[str, Any], used_idx: int) -> Opti
     # Special semantic matches by key name
     semantic_map: List[Tuple[Tuple[str, ...], str]] = [
         (("text", "doc", "document", "corpus"), "Text"),
-        (("censor", "event", "status", "failed"), "Event"),
+        (("censor",), "Cens"),  # 0 = failure, 1 = censored
+        (("event", "status", "failed"), "Event"),
         (("subgroup", "sampleid"), "Subgroup"),
         (("freq", "weight", "count_freq"), "Freq"),
         (("defect", "nonconform", "count", "failure"), "Defects"),
@@ -458,6 +492,21 @@ def _pick_options(proc_id: str, opt_specs: List[Dict[str, Any]]) -> Dict[str, An
         opts["LSL"] = "40"
         opts["USL"] = "60"
         opts["Target"] = "50"
+    elif proc_id in ("ACCEPTCHART", "CAPCHARTV"):
+        opts["LSL"] = "30"
+        opts["USL"] = "70"
+    elif proc_id in ("SNAPCAPABILITY", "STATLETCAPABILITY"):
+        opts["lsl"] = "30"
+        opts["usl"] = "70"
+    elif proc_id == "EQUIVCROSSED":
+        opts["LowerLimit"] = "-5"
+        opts["UpperLimit"] = "5"
+    elif proc_id in ("PYTHON_EXEC", "R_EXEC"):
+        # Without --allow-scripts the report says that nothing was run.
+        opts["script"] = "print(1)"
+    elif proc_id == "CAPABILITYMVNEW":
+        opts["LSLList"] = "30,30,30"
+        opts["USLList"] = "70,70,70"
     elif proc_id == "CAPABILITY2":
         opts["LSL"] = "40"
         opts["USL"] = "60"
@@ -517,14 +566,38 @@ def smoke_one(statcli: str, meta: Dict[str, Any], csv_path: Path) -> SmokeResult
         inputs = {"Sample1": "A", "Sample2": "B"}
     elif pid == "PAIRED":
         inputs = {"Sample1": "Before", "Sample2": "After"}
+    elif pid == "EQUIVPAIRED":
+        inputs = {"Sample1": "Before", "Sample2": "After"}
+    elif pid == "EQUIVCROSSED":
+        inputs = {"Y": "A", "Subject": "CrossSubject", "Period": "CrossPeriod", "Sequence": "CrossSeq"}
+    elif pid == "RM_FACTORIAL":
+        inputs = {"Y": "A", "Subject": "CrossSubject", "WithinFactor": "CrossPeriod"}
+    elif pid == "TOLERANCELIMS":
+        inputs = {"Data": "A"}
+    elif pid == "TERNARYPLOT":
+        inputs = {"A": "A", "B": "B", "C": "C"}
+    elif pid == "TORNADOPLOT":
+        inputs = {"Left": "Defects", "Right": "Total"}
+    elif pid in ("GAGE_ANOVA", "GAGE_AVGRANGE", "GAGE_GLM"):
+        inputs = {"Measurement": "Obs", "Part": "Part", "Operator": "Operator"}
     elif pid == "WEIBULL":
-        inputs = {"Time": "Time", "Censoring": "Event"}
+        inputs = {"Time": "Time", "Censoring": "Cens"}
     elif pid == "COXPH":
-        inputs = {"Time": "Time", "Censoring": "Event", "Predictors": "X1,X2"}
+        inputs = {"Time": "Time", "Censoring": "Cens", "Predictors": "X1,X2"}
     elif pid == "CANONICAL":
         inputs = {"Set1": "X1,X2", "Set2": "X3,Y"}
     elif pid == "GLM":
         inputs = {"Y": "Y", "Factors": "FactorA,FactorB", "Covariates": "X1"}
+    elif pid == "GAGE_RANGE":
+        inputs = {"Measurement": "OnePass", "Part": "Part", "Operator": "Operator"}
+    elif pid == "TOOLWEARCHART":
+        inputs = {"Data": "Y", "Time": "Time"}
+    elif pid == "GAGE_RISK":
+        inputs = {"Measurement": "Appraisal", "Part": "Part", "Operator": "Operator"}
+    elif pid == "GAGE_SIGNAL":
+        inputs = {"Measurement": "Appraisal", "Part": "Part", "Operator": "Operator", "Reference": "PartRef"}
+    elif pid == "GAGE_ANALYTIC":
+        inputs = {"Reference": "RefValue", "AcceptCount": "Accepts"}
     elif pid in ("MEDIANPOLISH", "RM_ONEWAY"):
         inputs = {"Data": "A,B,C"}
     elif pid in ("STATLETUSMAP", "STATLETVISUALIZEUS", "STATLETVISUALIZEUS2", "USMAP"):
@@ -571,7 +644,7 @@ def run_smoke_suite(statcli: str, tmpdir: Path) -> Tuple[List[SmokeResult], List
         "XBARRCHART": ({"Data": "A", "Subgroup": "Subgroup"}, {}),
         "CAPABILITY1": ({"Data": "A"}, {"LSL": "40", "USL": "60", "Target": "50"}),
         "TSDESCRIBE": ({"Data": "Close"}, {}),
-        "WEIBULL": ({"Time": "Time", "Censoring": "Event"}, {}),
+        "WEIBULL": ({"Time": "Time", "Censoring": "Cens"}, {}),
         "DOEFIT": ({"Y": "Y", "Factors": "X1,X2"}, {}),
     }
     for pid in HTML_SUBSET:
@@ -821,17 +894,16 @@ def run_oracle_suite(statcli: str, tmpdir: Path) -> List[OracleMetric]:
     if not HAS_SKLEARN:
         metrics.append(OracleMetric("RIDGEREG", "sklearn", None, None, None, 0, "SKIP", SKLEARN_ERR))
     elif d:
-        # Compare standardized ridge with ddof=1 (common in stats packages)
+        # Lambda acts on the correlation matrix and R2 = b'X'y / y'y. This reproduces the
+        # VIF and R-squared table of the "Ridge Regression" page.
         Xr = np.column_stack([x1r, x2r])
         mu_x = Xr.mean(axis=0)
         sd_x = Xr.std(axis=0, ddof=1)
         Z = (Xr - mu_x) / sd_x
         yc = yr_r - yr_r.mean()
-        b_z = np.linalg.solve(Z.T @ Z + 1.0 * np.eye(2), Z.T @ yc)
+        b_z = np.linalg.solve(Z.T @ Z + (len(yr_r) - 1) * 1.0 * np.eye(2), Z.T @ yc)
         b_orig = b_z / sd_x
-        b0 = yr_r.mean() - float(np.dot(b_orig, mu_x))
-        yhat_r = b0 + Xr @ b_orig
-        r2_r = 1.0 - float(np.sum((yr_r - yhat_r) ** 2) / np.sum((yr_r - yr_r.mean()) ** 2))
+        r2_r = float(b_z @ Z.T @ yc / (yc @ yc))
         metrics.append(check_metric("RIDGEREG", "r_squared", d.get("scalars", {}).get("r_squared"), r2_r, 1e-3))
         ct = table_by_key(d, "coefficients")
         if ct and len(ct.get("rows", [])) >= 3:
@@ -929,12 +1001,12 @@ def run_oracle_suite(statcli: str, tmpdir: Path) -> List[OracleMetric]:
     if d:
         mu_ref, sd_mle_ref = stats.norm.fit(xd)
         sd_samp_ref = float(np.std(xd, ddof=1))
-        ll_samp_ref = float(np.sum(stats.norm.logpdf(xd, loc=mu_ref, scale=sd_samp_ref)))
+        ll_ref = float(np.sum(stats.norm.logpdf(xd, loc=mu_ref, scale=sd_mle_ref)))
         sc = d.get("scalars", {})
         ss_ll = sc.get("best_ll")
         if ss_ll is None:
             ss_ll = find_table_cell(table_by_key(d, "comparison"), "Normal", "Log-Likelihood")
-        metrics.append(check_metric("DISTFIT", "normal_ll", ss_ll, ll_samp_ref, 1e-3, "StatStudio uses ddof=1"))
+        metrics.append(check_metric("DISTFIT", "normal_ll", ss_ll, ll_ref, 1e-5))
         ss_mu = find_kv_in_any_table(d, "mean")
         ss_sd = find_kv_in_any_table(d, "std_dev")
         metrics.append(check_metric("DISTFIT", "normal_mu", ss_mu, float(mu_ref), 1e-5))
@@ -1046,8 +1118,8 @@ def run_oracle_suite(statcli: str, tmpdir: Path) -> List[OracleMetric]:
     ct_e = np.array([1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0], dtype=float)
     ct_x = np.array([1.8, 0.4, 1.5, 0.2, -0.3, 1.2, 0.8, 1.0, -0.5, 0.6, -0.8, -0.2, 0.3, -1.1, -0.9, -1.4])
     p_cx = tmpdir / "o_coxph.csv"
-    write_csv(p_cx, {"Time": ct_t.tolist(), "Event": ct_e.astype(int).tolist(), "X": ct_x.tolist()})
-    d, err = run_proc_json(statcli, "COXPH", p_cx, {"Time": "Time", "Censoring": "Event", "Predictors": "X"})
+    write_csv(p_cx, {"Time": ct_t.tolist(), "Cens": (1 - ct_e).astype(int).tolist(), "X": ct_x.tolist()})
+    d, err = run_proc_json(statcli, "COXPH", p_cx, {"Time": "Time", "Censoring": "Cens", "Predictors": "X"})
     if d:
         beta_ref = float(_coxph_breslow_fit(ct_t, ct_e, ct_x[:, None])[0])
         sc = d.get("scalars", {})
@@ -1204,8 +1276,11 @@ def main() -> int:
     parser.add_argument("--statcli", default=DEFAULT_STATCLI, help="Path to statcli.exe")
     parser.add_argument("--skip-smoke", action="store_true", help="Skip 261-procedure smoke check")
     parser.add_argument("--skip-oracle", action="store_true", help="Skip 22-procedure numerical oracle")
-    parser.add_argument("--report", default=DEFAULT_REPORT, help="Output Markdown report path")
+    parser.add_argument("--report", default=None,
+                        help=f"Output Markdown report path (default for a full run: {DEFAULT_REPORT})")
     args = parser.parse_args()
+    if args.skip_smoke and args.skip_oracle:
+        parser.error("nothing left to check")
 
     if not Path(args.statcli).exists():
         print(f"ERROR: statcli binary not found: {args.statcli}", file=sys.stderr)
@@ -1230,17 +1305,42 @@ def main() -> int:
             o_skip = sum(1 for m in oracle_metrics if m.status == "SKIP")
             print(f"      Oracle: {o_pass} PASS, {o_fail} FAIL, {o_skip} SKIP")
 
-    report_path = Path(args.report)
-    write_report(report_path, args.statcli, smoke_results, html_checks, oracle_metrics)
-    print(f"Report written to {report_path}")
+    report = args.report
+    if report is None and not (args.skip_smoke or args.skip_oracle):
+        report = DEFAULT_REPORT
+    if report is not None:
+        write_report(Path(report), args.statcli, smoke_results, html_checks, oracle_metrics)
+        print(f"Report written to {report}")
 
+    return exit_code(smoke_results, html_checks, oracle_metrics)
+
+
+def exit_code(
+    smoke_results: Optional[List[SmokeResult]],
+    html_checks: Optional[List[Tuple[str, bool, str]]],
+    oracle_metrics: Optional[List[OracleMetric]],
+) -> int:
+    """List the failures on stderr; 1 if there are any, or if a suite checked nothing."""
+    failed = False
+    for name, results in (("smoke", smoke_results), ("HTML", html_checks), ("oracle", oracle_metrics)):
+        if results is not None and not results:
+            print(f"FAILED: the {name} suite ran no checks", file=sys.stderr)
+            failed = True
+    for r in smoke_results or []:
+        if r.status != "PASS":
+            print(f"FAILED smoke: {r.proc_id}: {r.message}", file=sys.stderr)
+            failed = True
+    for pid, ok, msg in html_checks or []:
+        if not ok:
+            print(f"FAILED HTML: {pid}: {msg}", file=sys.stderr)
+            failed = True
     if oracle_metrics is not None and any(m.status == "FAIL" for m in oracle_metrics):
+        failed = True
         print("FAILED oracle checks:", file=sys.stderr)
         for m in oracle_metrics:
             if m.status == "FAIL":
                 print(f"  - {m.proc_id}.{m.metric}: ss={m.statstudio} ref={m.python_ref} diff={m.diff} tol={m.tol} {m.note}", file=sys.stderr)
-        return 1
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -35,6 +36,7 @@ struct AnalysisInstance {
     std::vector<size_t> excluded_rows;
     bool stale{false};
     Revision rev{1};
+    bool outputs_explicit{false};  // see st::engine::ProcedureRequest::outputs_explicit
 };
 
 struct RunRecord {
@@ -92,9 +94,13 @@ public:
     AnalysisInstance* find_analysis(ObjectId id) noexcept;
     const AnalysisInstance* find_analysis(ObjectId id) const noexcept;
     bool remove_analysis(ObjectId id);
+    // Gives the sheet a revision it never had before (also after an undo restored older
+    // contents) and marks dependent analyses stale.
     void mark_sheet_changed(size_t sheet_index);
 
-    // Undo / Redo command stack
+    // Undo / Redo command stack. A command that throws or fails yields an Error and leaves both
+    // stacks as they were. Only the latest kMaxUndo commands are kept.
+    static constexpr std::size_t kMaxUndo = 200;
     st::core::Result<void> execute(std::unique_ptr<st::core::ICommand> cmd);
     st::core::Result<void> undo();
     st::core::Result<void> redo();
@@ -107,7 +113,8 @@ public:
     // Run log (append-only, outside undo stack)
     ObjectId append_run(std::string procedure_id, bool success, std::string message, double elapsed_ms);
 
-    // Serialization (.stproj JSON)
+    // Serialization (.stproj JSON). from_json never throws: malformed content, another "format"
+    // or an object that is not a project gives ParseError.
     [[nodiscard]] nlohmann::json to_json() const;
     static st::core::Result<Session> from_json(const nlohmann::json& j);
 
@@ -115,6 +122,7 @@ public:
 
 private:
     ObjectId next_id_{1};
+    std::array<Revision, DataBook::kMaxSheets> highest_rev_{};
     std::vector<std::unique_ptr<st::core::ICommand>> undo_stack_;
     std::vector<std::unique_ptr<st::core::ICommand>> redo_stack_;
 };

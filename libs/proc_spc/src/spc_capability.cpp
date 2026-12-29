@@ -4,6 +4,8 @@
 #include "st/math/linalg.hpp"
 
 #include <cmath>
+#include <numeric>
+#include <random>
 
 namespace st::proc::spc {
 
@@ -15,7 +17,7 @@ using st::core::JobContext;
 using st::core::Result;
 using st::model::DataBook;
 
-ProcedureOutput build_capability_output(
+Result<ProcedureOutput> build_capability_output(
     const std::string& proc_id,
     const std::string& title,
     const std::vector<double>& all_x,
@@ -28,8 +30,16 @@ ProcedureOutput build_capability_output(
     bool check_normality) {
     const auto ss = st::math::compute_summary_stats(all_x);
     const double mu = ss.mean;
-    const double sw = std::max(1e-12, sigma_within);
-    const double so = std::max(1e-12, sigma_overall);
+    const double sw = sigma_within;
+    const double so = sigma_overall;
+    if (!std::isfinite(mu) || !std::isfinite(sw) || !std::isfinite(so)) {
+        return st::core::make_error(ErrorCode::InvalidArgument, "The data values are too large to compute a standard deviation.");
+    }
+    if (!(so > 0.0)) {
+        return st::core::make_error(ErrorCode::InsufficientData,
+            "All values are equal, so capability indices cannot be computed.");
+    }
+    const bool has_within = sw > 0.0;
 
     const bool has_lsl = lsl.has_value();
     const bool has_usl = usl.has_value();
@@ -47,15 +57,15 @@ ProcedureOutput build_capability_output(
     double cpm = std::numeric_limits<double>::quiet_NaN();
 
     if (has_usl) {
-        cpu = (*usl - mu) / (3.0 * sw);
+        if (has_within) cpu = (*usl - mu) / (3.0 * sw);
         ppu = (*usl - mu) / (3.0 * so);
     }
     if (has_lsl) {
-        cpl = (mu - *lsl) / (3.0 * sw);
+        if (has_within) cpl = (mu - *lsl) / (3.0 * sw);
         ppl = (mu - *lsl) / (3.0 * so);
     }
     if (has_lsl && has_usl) {
-        cp = (*usl - *lsl) / (6.0 * sw);
+        if (has_within) cp = (*usl - *lsl) / (6.0 * sw);
         cpk = std::min(cpu, cpl);
         pp = (*usl - *lsl) / (6.0 * so);
         ppk = std::min(ppu, ppl);
@@ -77,13 +87,12 @@ ProcedureOutput build_capability_output(
     }
     const double obs_pct = 100.0 * static_cast<double>(obs_below + obs_above) / static_cast<double>(all_x.size());
 
-    double exp_p_below = has_lsl ? st::math::normal_cdf(*lsl, mu, so) : 0.0;
-    double exp_p_above = has_usl ? (1.0 - st::math::normal_cdf(*usl, mu, so)) : 0.0;
-    double exp_p_total = std::clamp(exp_p_below + exp_p_above, 0.0, 1.0);
-    double dpmo = exp_p_total * 1e6;
-    double z_bench = (exp_p_total > 1e-12 && exp_p_total < 1.0 - 1e-12)
-                         ? st::math::normal_quantile(1.0 - exp_p_total)
-                         : (exp_p_total <= 1e-12 ? 6.0 : -6.0);
+    // Upper tails are computed directly: 1 - cdf loses every digit for a capable process.
+    const double exp_p_below = has_lsl ? st::math::normal_cdf((*lsl - mu) / so) : 0.0;
+    const double exp_p_above = has_usl ? st::math::normal_cdf((mu - *usl) / so) : 0.0;
+    const double exp_p_total = std::min(1.0, exp_p_below + exp_p_above);
+    const double dpmo = exp_p_total * 1e6;
+    const auto z_bench = z_from_tail(exp_p_total);
 
     std::vector<std::pair<std::string, CellValue>> kv = {
         {"Sample Size (n)", static_cast<int64_t>(all_x.size())},
@@ -102,8 +111,10 @@ ProcedureOutput build_capability_output(
     if (std::isfinite(pp)) kv.push_back({"Pp", pp});
     if (std::isfinite(ppk)) kv.push_back({"Ppk", ppk});
     if (std::isfinite(cpm)) kv.push_back({"Cpm (Taguchi)", cpm});
-    kv.push_back({"Z-Bench (overall)", z_bench});
-    kv.push_back({"Sigma Level (Z + 1.5)", z_bench + 1.5});
+    if (z_bench) {
+        kv.push_back({"Z-Bench (overall)", *z_bench});
+        kv.push_back({"Sigma Level (Z + 1.5)", *z_bench + 1.5});
+    }
     kv.push_back({"Expected % Out of Spec", exp_p_total * 100.0});
     kv.push_back({"Expected DPMO / PPM", dpmo});
     kv.push_back({"Observed % Out of Spec", obs_pct});
@@ -153,11 +164,13 @@ ProcedureOutput build_capability_output(
         const double xv = lo_x + (hi_x - lo_x) * static_cast<double>(i) / static_cast<double>(kGrid - 1);
         norm_overall.x.push_back(xv);
         norm_overall.y.push_back(st::math::normal_pdf(xv, mu, so));
-        norm_within.x.push_back(xv);
-        norm_within.y.push_back(st::math::normal_pdf(xv, mu, sw));
+        if (has_within) {
+            norm_within.x.push_back(xv);
+            norm_within.y.push_back(st::math::normal_pdf(xv, mu, sw));
+        }
     }
     plot.series.push_back(std::move(norm_overall));
-    plot.series.push_back(std::move(norm_within));
+    if (has_within) plot.series.push_back(std::move(norm_within));
 
     if (has_lsl) plot.ref_lines.push_back({false, *lsl, "LSL = " + fmt_num(*lsl), "#DC2626", "dash"});
     if (has_usl) plot.ref_lines.push_back({false, *usl, "USL = " + fmt_num(*usl), "#DC2626", "dash"});
@@ -171,13 +184,16 @@ ProcedureOutput build_capability_output(
     if (std::isfinite(pp)) out.scalars["pp"] = pp;
     if (std::isfinite(ppk)) out.scalars["ppk"] = ppk;
     if (std::isfinite(cpm)) out.scalars["cpm"] = cpm;
-    out.scalars["z_bench"] = z_bench;
+    if (z_bench) out.scalars["z_bench"] = *z_bench;
     out.scalars["dpmo"] = dpmo;
     out.scalars["pct_oos_obs"] = obs_pct;
     out.scalars["sigma_within"] = sw;
     out.scalars["sigma_overall"] = so;
-    out.alert_status = (std::isfinite(cpk) && cpk < 1.0) ? "alert"
-                     : ((std::isfinite(cpk) && cpk < 1.33) ? "warning" : "ok");
+    const double judged = has_within ? cpk : ppk;
+    out.alert_status = (judged < 1.0) ? "alert" : (judged < 1.33 ? "warning" : "ok");
+    if (!has_within) {
+        out.warnings.push_back("There is no short-term variation, so Cp and Cpk cannot be computed.");
+    }
 
     out.analysis_summary = title + ": mean=" + fmt_num(mu) + ", sigma_within=" + fmt_num(sw) +
                            ", sigma_overall=" + fmt_num(so) +
@@ -229,11 +245,14 @@ public:
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
         auto col_res = require_column(db, req, "Data");
         if (!col_res) return col_res.error();
-        const auto x = extract_numeric_column(**col_res, req);
+        const auto series = extract_series(**col_res, req);
+        const auto& x = series.values;
         if (x.size() < 3) return st::core::make_error(ErrorCode::InsufficientData, "Need at least 3 observations.");
-        auto lsl = opt_double_if_present(req, "LSL");
-        auto usl = opt_double_if_present(req, "USL");
-        auto tgt = opt_double_if_present(req, "Target");
+        OptionReader opt(req);
+        const auto lsl = opt.optional("LSL");
+        const auto usl = opt.optional("USL");
+        const auto tgt = opt.optional("Target");
+        if (opt.failed()) return opt.error();
         if (!lsl && !usl) {
             return st::core::make_error(ErrorCode::InvalidArgument, "Specify at least one of LSL or USL.");
         }
@@ -242,11 +261,9 @@ public:
         }
 
         const auto ss = st::math::compute_summary_stats(x);
-        double mr_sum = 0.0;
-        for (size_t i = 1; i < x.size(); ++i) mr_sum += std::abs(x[i] - x[i - 1]);
-        const double sigma_w = (mr_sum / static_cast<double>(x.size() - 1)) / const_d2(2);
+        const double sigma_w = series.moving_ranges().mean() / const_d2(2);
         return build_capability_output("CAPABILITY1", "Capability Analysis (Individuals)",
-                                       x, sigma_w > 0.0 ? sigma_w : ss.stddev, ss.stddev,
+                                       x, sigma_w, ss.stddev,
                                        lsl, usl, tgt, static_cast<int>(x.size()), true);
     }
 };
@@ -293,12 +310,15 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto sg_res = extract_subgroups(db, req, "Data", "Subgroup", 5, false);
+        auto sg_res = extract_subgroups(db, req, "Data", "Subgroup", 5);
         if (!sg_res) return sg_res.error();
-        const auto sgs = std::move(*sg_res);
-        auto lsl = opt_double_if_present(req, "LSL");
-        auto usl = opt_double_if_present(req, "USL");
-        auto tgt = opt_double_if_present(req, "Target");
+        const auto& sgs = sg_res->groups;
+        OptionReader opt(req);
+        const auto lsl = opt.optional("LSL");
+        const auto usl = opt.optional("USL");
+        const auto tgt = opt.optional("Target");
+        const std::string meth = opt.choice("WithinMethod", "Rbar", {"Rbar", "Sbar", "PooledSD"});
+        if (opt.failed()) return opt.error();
         if (!lsl && !usl) return st::core::make_error(ErrorCode::InvalidArgument, "Specify at least one of LSL or USL.");
         if (lsl && usl && *usl <= *lsl) return st::core::make_error(ErrorCode::InvalidArgument, "USL must exceed LSL.");
 
@@ -314,30 +334,118 @@ public:
             den_p += static_cast<double>(ni - 1);
         }
         const double k = static_cast<double>(sgs.size());
-        const std::string meth = req.option_str("WithinMethod", "Rbar");
         double sigma_w = sum_sig_r / k;
         if (meth == "Sbar") sigma_w = sum_sig_s / k;
         else if (meth == "PooledSD" && den_p > 0.0) sigma_w = std::sqrt(num_p / den_p) / const_c4(static_cast<int>(den_p + 1.0));
 
         const double sigma_o = st::math::compute_summary_stats(all_x).stddev;
-        return build_capability_output("CAPABILITY2", "Capability Analysis (Subgrouped)",
-                                       all_x, sigma_w > 0.0 ? sigma_w : sigma_o, sigma_o,
+        auto out = build_capability_output("CAPABILITY2", "Capability Analysis (Subgrouped)",
+                                       all_x, sigma_w, sigma_o,
                                        lsl, usl, tgt, static_cast<int>(sgs.size()), true);
+        if (out) out->warnings.insert(out->warnings.end(), sg_res->notes.begin(), sg_res->notes.end());
+        return out;
     }
 };
 
 // =============================================================================
-// 3. CAPABILITYMVNEW — Multivariate Capability Analysis (MCp / MCpk)
+// 3. CAPABILITYMVNEW — Multivariate Capability Analysis (MCpk from the joint yield)
 // =============================================================================
+struct BoxProbability {
+    double outside{0.0};         // probability of falling outside the box
+    double standard_error{0.0};  // of `outside`
+};
+
+// Probability that a multivariate normal vector with this correlation matrix falls outside
+// the box [lo, hi] (standardized limits, infinite where there is none). Genz's sequential
+// conditioning on a randomly shifted Richtmyer lattice; the seed is fixed, so a given
+// analysis always reports the same number.
+Result<BoxProbability> mvn_outside_box(const Eigen::MatrixXd& corr, const std::vector<double>& lo,
+                                       const std::vector<double>& hi, const JobContext& job) {
+    const Eigen::Index p = corr.rows();
+    const Eigen::LLT<Eigen::MatrixXd> llt(corr);
+    if (llt.info() != Eigen::Success) {
+        return st::core::make_error(ErrorCode::SingularMatrix, "Correlation matrix is singular.");
+    }
+    const Eigen::MatrixXd L = llt.matrixL();
+    std::vector<double> generator;
+    for (int candidate = 2; static_cast<Eigen::Index>(generator.size()) < p; ++candidate) {
+        bool prime = true;
+        for (int q = 2; q * q <= candidate; ++q) prime = prime && candidate % q != 0;
+        if (prime) generator.push_back(std::sqrt(static_cast<double>(candidate)));
+    }
+    constexpr int kShifts = 12;
+    constexpr int kPoints = 8192;
+    std::mt19937_64 rng(20240601);
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    std::vector<double> y(static_cast<size_t>(p)), shift(static_cast<size_t>(p));
+    double sum = 0.0, sum_sq = 0.0;
+    for (int s = 0; s < kShifts; ++s) {
+        if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
+        for (double& v : shift) v = unit(rng);
+        double total = 0.0;
+        for (int i = 1; i <= kPoints; ++i) {
+            double inside = 1.0, outside = 0.0;
+            for (Eigen::Index j = 0; j < p; ++j) {
+                const size_t sj = static_cast<size_t>(j);
+                double center = 0.0;
+                for (Eigen::Index l = 0; l < j; ++l) center += L(j, l) * y[static_cast<size_t>(l)];
+                const double below = st::math::normal_cdf((lo[sj] - center) / L(j, j));
+                const double above = st::math::normal_cdf((center - hi[sj]) / L(j, j));
+                // Accumulate the outside probability itself, so that a tiny one keeps its digits.
+                outside += inside * std::min(1.0, below + above);
+                const double width = std::max(0.0, 1.0 - below - above);
+                inside *= width;
+                double u = i * generator[sj] + shift[sj];
+                u = std::abs(2.0 * (u - std::floor(u)) - 1.0);  // tent transform
+                y[sj] = st::math::normal_quantile(std::clamp(below + u * width, 1e-300, 1.0 - 1e-16));
+            }
+            total += outside;
+        }
+        const double mean = total / kPoints;
+        sum += mean;
+        sum_sq += mean * mean;
+    }
+    BoxProbability r;
+    r.outside = sum / kShifts;
+    r.standard_error = std::sqrt(std::max(0.0, sum_sq / kShifts - r.outside * r.outside) / (kShifts - 1));
+    return r;
+}
+
+// "3, , 7.5" -> {3, none, 7.5}. A wholly blank text means no limits at all.
+std::vector<std::optional<double>> parse_limit_list(const std::string& key, const std::string& text, size_t p,
+                                                    OptionReader& opt) {
+    std::vector<std::optional<double>> out;
+    if (text.find_first_not_of(" \t,;") == std::string::npos) return std::vector<std::optional<double>>(p);
+    size_t pos = 0;
+    while (true) {
+        const size_t end = std::min(text.find_first_of(",;", pos), text.size());
+        const std::string item = text.substr(pos, end - pos);
+        if (item.find_first_not_of(" \t") == std::string::npos) {
+            out.push_back(std::nullopt);
+        } else {
+            out.push_back(parse_finite_number(item));
+            if (!out.back()) opt.fail(key + ": '" + item + "' is not a number.");
+        }
+        if (end == text.size()) break;
+        pos = end + 1;
+    }
+    if (out.size() != p) {
+        opt.fail(key + " has " + std::to_string(out.size()) + " entries for " + std::to_string(p) +
+                 " variables; leave an entry blank when a variable has no such limit.");
+        out.resize(p);
+    }
+    return out;
+}
+
 class CapabilityMvProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return {
             "CAPABILITYMVNEW", "Multivariate Capability Analysis",
             "SPC/Capability Analysis/Multivariate Capability", "SPC",
-            "Computes Shahriari/Taam multivariate capability indices MCp and MCpk via hyper-ellipsoid volume ratio.",
+            "Joint probability of meeting all specification limits under a multivariate normal distribution, with DPM, Z, MCpk and MCr.",
             "Multivariate Capability Analysis.md",
-            {"spc", "capability", "multivariate", "mcp", "mcpk"},
+            {"spc", "capability", "multivariate", "mcr", "mcpk"},
             {"CAPABILITYMV"}
         };
     }
@@ -348,16 +456,17 @@ public:
 
     std::vector<OptionSpec> options() const override {
         return {
-            {"LSLList", "LSL List (comma-separated)", OptionKind::String, "", 0.0, 0.0, false, {}, "Lower spec limits for each variable."},
-            {"USLList", "USL List (comma-separated)", OptionKind::String, "", 0.0, 0.0, false, {}, "Upper spec limits for each variable."},
-            {"Alpha", "Tail Probability (alpha)", OptionKind::Double, 0.0027, 0.0001, 0.1, true, {}, "Coverage level 1 - alpha (default 99.73%)."}
+            {"LSLList", "LSL List (comma-separated)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Lower spec limit of each variable in order; leave an entry blank for none, for example: 3,,7.5"},
+            {"USLList", "USL List (comma-separated)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Upper spec limit of each variable in order; leave an entry blank for none."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Multivariate Capability", OutputKind::Table, true, {}},
-            {"var_table", "Univariate Summary", OutputKind::Table, true, {}}
+            {"var_table", "Fraction Beyond Specifications", OutputKind::Table, true, {}}
         };
     }
 
@@ -366,92 +475,94 @@ public:
         auto mat_res = extract_numeric_matrix(db, req, "Variables", 2, 5);
         if (!mat_res) return mat_res.error();
         const auto& M = mat_res->matrix;
+        const auto& names = mat_res->col_names;
         const Eigen::Index m = M.rows();
-        const Eigen::Index p = M.cols();
-        const double dp = static_cast<double>(p);
+        const size_t p = names.size();
 
-        const auto lsl_strs = split_column_list(req.option_str("LSLList"));
-        const auto usl_strs = split_column_list(req.option_str("USLList"));
-        std::vector<double> lsl(static_cast<size_t>(p)), usl(static_cast<size_t>(p)), tgt(static_cast<size_t>(p));
+        OptionReader opt(req);
+        const auto lsl = parse_limit_list("LSLList", option_text(req, "LSLList"), p, opt);
+        const auto usl = parse_limit_list("USLList", option_text(req, "USLList"), p, opt);
+        bool any = false;
+        for (size_t j = 0; j < p; ++j) {
+            any = any || lsl[j] || usl[j];
+            if (lsl[j] && usl[j] && *usl[j] <= *lsl[j]) opt.fail("USL must be greater than LSL for variable " + names[j] + ".");
+        }
+        if (!any) opt.fail("Enter specification limits (LSLList and/or USLList).");
+        if (opt.failed()) return opt.error();
+
         const Eigen::RowVectorXd mean = M.colwise().mean();
         const Eigen::MatrixXd S = st::math::covariance_matrix(M);
-        const double det_s = S.determinant();
-        if (det_s <= 0.0) return st::core::make_error(ErrorCode::SingularMatrix, "Covariance matrix is singular/degenerate.");
+        if (const auto inv = invert_covariance(S, names); !inv) return inv.error();
+        const Eigen::VectorXd scale = S.diagonal().cwiseSqrt().cwiseInverse();
+        const Eigen::MatrixXd corr = scale.asDiagonal() * S * scale.asDiagonal();
 
-        for (Eigen::Index j = 0; j < p; ++j) {
-            const size_t sj = static_cast<size_t>(j);
-            const double sd_j = std::sqrt(S(j, j));
-            lsl[sj] = (sj < lsl_strs.size()) ? std::stod(lsl_strs[sj]) : (mean(j) - 4.0 * sd_j);
-            usl[sj] = (sj < usl_strs.size()) ? std::stod(usl_strs[sj]) : (mean(j) + 4.0 * sd_j);
-            tgt[sj] = 0.5 * (lsl[sj] + usl[sj]);
-        }
-
-        const double alpha = std::clamp(req.option_double("Alpha", 0.0027), 1e-6, 0.2);
-        const double chi2_crit = st::math::chi2_quantile(1.0 - alpha, dp);
-        const Eigen::MatrixXd S_inv = S.inverse();
-
-        // Mahalanobis bias D = sqrt((mu - T)^T S^-1 (mu - T))
-        Eigen::VectorXd diff(p);
-        for (Eigen::Index j = 0; j < p; ++j) diff(j) = mean(j) - tgt[static_cast<size_t>(j)];
-        const double D = std::sqrt(std::max(0.0, diff.dot(S_inv * diff)));
-
-        // Taam et al. (1993) MCpm = Vol(R1) / Vol(R2) adjusted by sqrt(1 + D^2)
-        // Vol(spec box) = prod(USL - LSL); Vol(99.73% ellipsoid) = pi^(p/2)/Gamma(p/2+1) * chi2^(p/2) * sqrt(det(S))
-        double box_vol = 1.0;
-        for (size_t j = 0; j < static_cast<size_t>(p); ++j) box_vol *= std::max(1e-12, usl[j] - lsl[j]);
-        constexpr double kPi = 3.14159265358979323846;
-        const double unit_ball = std::pow(kPi, dp * 0.5) / std::exp(std::lgamma(dp * 0.5 + 1.0));
-        const double ellip_vol = unit_ball * std::pow(chi2_crit, dp * 0.5) * std::sqrt(det_s);
-        // Taam MCp compares inscribed ellipsoid inside spec box; use geometric mean root for familiar scale
-        const double mcp_vol = box_vol / ellip_vol;
-        const double mcp = std::pow(mcp_vol, 1.0 / dp);
-        const double mcpm = mcp / std::sqrt(1.0 + (D * D) / static_cast<double>(m));
-
-        // Fraction of observations inside the specification box
-        int in_spec = 0;
-        for (Eigen::Index i = 0; i < m; ++i) {
-            bool ok = true;
-            for (Eigen::Index j = 0; j < p; ++j) {
-                const double v = M(i, j);
-                if (v < lsl[static_cast<size_t>(j)] || v > usl[static_cast<size_t>(j)]) { ok = false; break; }
-            }
-            if (ok) ++in_spec;
-        }
-        const double pct_in_spec = 100.0 * static_cast<double>(in_spec) / static_cast<double>(m);
-
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+        std::vector<double> lo(p, -kInf), hi(p, kInf);
         TableOutput vt;
         vt.key = "var_table";
-        vt.title = "Univariate Variable Summary";
-        vt.headers = {"Variable", "Mean", "Std Dev", "LSL", "USL", "Cp", "Cpk"};
-        for (Eigen::Index j = 0; j < p; ++j) {
-            const size_t sj = static_cast<size_t>(j);
-            const double sd_j = std::sqrt(S(j, j));
-            const double cp_j = (usl[sj] - lsl[sj]) / (6.0 * sd_j);
-            const double cpk_j = std::min((usl[sj] - mean(j)) / (3.0 * sd_j), (mean(j) - lsl[sj]) / (3.0 * sd_j));
-            vt.rows.push_back({mat_res->col_names[sj], mean(j), sd_j, lsl[sj], usl[sj], cp_j, cpk_j});
+        vt.title = "Fraction Beyond Specifications";
+        vt.headers = {"Variable", "Mean", "Std Dev", "LSL", "USL", "Observed Beyond (%)", "Estimated Beyond (%)", "Estimated DPM"};
+        const auto cell = [](const std::optional<double>& v) { return v ? CellValue{*v} : CellValue{std::monostate{}}; };
+        std::vector<bool> beyond(static_cast<size_t>(m), false);
+        for (size_t j = 0; j < p; ++j) {
+            const auto ej = static_cast<Eigen::Index>(j);
+            if (lsl[j]) lo[j] = (*lsl[j] - mean(ej)) * scale(ej);
+            if (usl[j]) hi[j] = (*usl[j] - mean(ej)) * scale(ej);
+            int count = 0;
+            for (Eigen::Index i = 0; i < m; ++i) {
+                if ((lsl[j] && M(i, ej) < *lsl[j]) || (usl[j] && M(i, ej) > *usl[j])) {
+                    ++count;
+                    beyond[static_cast<size_t>(i)] = true;
+                }
+            }
+            const double q = st::math::normal_cdf(lo[j]) + st::math::normal_cdf(-hi[j]);
+            vt.rows.push_back({names[j], mean(ej), 1.0 / scale(ej), cell(lsl[j]), cell(usl[j]),
+                               100.0 * count / static_cast<double>(m), 100.0 * q, 1e6 * q});
         }
+        auto joint = mvn_outside_box(corr, lo, hi, job);
+        if (!joint) return joint.error();
+        const double q = joint->outside;
+        const double pct_out = 100.0 * static_cast<double>(std::count(beyond.begin(), beyond.end(), true)) /
+                               static_cast<double>(m);
+        vt.rows.push_back({std::string("Joint"), std::monostate{}, std::monostate{}, std::monostate{}, std::monostate{},
+                           pct_out, 100.0 * q, 1e6 * q});
 
         ProcedureOutput out;
         out.procedure_id = "CAPABILITYMVNEW";
         out.title = "Multivariate Capability Analysis";
-        out.scalars["mcp"] = mcp;
-        out.scalars["mcpm"] = mcpm;
-        out.scalars["pct_in_spec"] = pct_in_spec;
-        out.scalars["mahalanobis_bias"] = D;
-        out.alert_status = (mcpm < 1.0) ? "alert" : (mcpm < 1.33 ? "warning" : "ok");
-        out.analysis_summary = "Multivariate capability (" + std::to_string(p) + " vars): MCp=" +
-                               fmt_num(mcp) + ", MCpm=" + fmt_num(mcpm) +
-                               ", % in spec=" + fmt_num(pct_in_spec) + "%.";
-
-        out.tables.push_back(make_kv_table("summary", "Multivariate Capability Summary", {
+        out.scalars["dpm"] = 1e6 * q;
+        out.scalars["pct_in_spec"] = 100.0 - pct_out;
+        std::vector<std::pair<std::string, CellValue>> kv = {
             {"Variables (p)", static_cast<int64_t>(p)},
             {"Observations (m)", static_cast<int64_t>(m)},
-            {"MCp (scaled root ratio)", mcp},
-            {"MCpm (bias-adjusted)", mcpm},
-            {"Volume Ratio (Box / Ellipsoid)", mcp_vol},
-            {"Mahalanobis Mean Offset (D)", D},
-            {"Observed % In-Spec", pct_in_spec}
-        }, out.analysis_summary));
+            {"Observed Beyond Spec (%)", pct_out},
+            {"Estimated Beyond Spec (%)", 100.0 * q},
+            {"Estimated DPM", 1e6 * q},
+            {"Standard Error of DPM (integration)", 1e6 * joint->standard_error}
+        };
+        out.alert_status = "ok";
+        std::string indices = "Z not computable";
+        if (const auto z = z_from_tail(q)) {
+            // Indices based on 6-sigma limits: MCpk = Z / (k/2), MCr = 100 (k/2) / Z with k = 6.
+            const double mcpk = *z / 3.0;
+            out.scalars["z"] = *z;
+            out.scalars["sql"] = *z + 1.5;
+            out.scalars["mcpk"] = mcpk;
+            kv.push_back({"Z", *z});
+            kv.push_back({"Sigma Quality Level (Z + 1.5)", *z + 1.5});
+            kv.push_back({"MCpk", mcpk});
+            if (*z > 0.0) {
+                out.scalars["mcr"] = 100.0 / mcpk;
+                kv.push_back({"MCr", 100.0 / mcpk});
+            }
+            out.alert_status = (mcpk < 1.0) ? "alert" : (mcpk < 1.33 ? "warning" : "ok");
+            indices = "Z=" + fmt_num(*z) + ", MCpk=" + fmt_num(mcpk);
+        } else if (q >= 1.0) {
+            out.alert_status = "alert";
+        }
+        out.analysis_summary = "Multivariate capability (" + std::to_string(p) + " variables): estimated DPM=" +
+                               fmt_num(1e6 * q, 6) + ", " + indices + ".";
+        out.tables.push_back(make_kv_table("summary", "Multivariate Capability Summary", kv, out.analysis_summary));
         out.tables.push_back(std::move(vt));
         return out;
     }
@@ -483,7 +594,7 @@ public:
     std::vector<OptionSpec> options() const override {
         return {
             {"SampleSize", "Fixed Sample Size", OptionKind::Double, 100.0, 1.0, 1e9, true, {}, "Fixed sample size."},
-            {"Confidence", "Confidence Level", OptionKind::Double, 0.95, 0.5, 0.999, true, {}, "Confidence level for CI."}
+            {"Confidence", "Confidence Level", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Confidence level for CI."}
         };
     }
 
@@ -493,31 +604,18 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto c_res = require_column(db, req, "Data");
-        if (!c_res) return c_res.error();
-        const auto sz_name = req.input_str("SampleSize");
-        const auto* s_col = sz_name.empty() ? nullptr : db.resolve_column(sz_name);
-        const double fixed_n = req.option_double("SampleSize", 100.0);
-
-        double total_x = 0.0, total_n = 0.0;
-        const size_t rows = s_col ? std::min((*c_res)->size(), s_col->size()) : (*c_res)->size();
-        for (size_t r = 0; r < rows; ++r) {
-            if (req.is_row_excluded(r)) continue;
-            const double xv = (*c_res)->as_double(r);
-            const double nv = s_col ? s_col->as_double(r) : fixed_n;
-            if (st::core::is_finite_data(xv) && st::core::is_finite_data(nv) && nv > 0.0) {
-                total_x += xv;
-                total_n += nv;
-            }
-        }
-        if (total_n <= 0.0) return st::core::make_error(ErrorCode::InsufficientData, "No valid samples.");
+        OptionReader opt(req);
+        const double conf = opt.number("Confidence", 0.95, 0.5, 0.9999);
+        if (opt.failed()) return opt.error();
+        auto d = extract_count_and_size(db, req, CountKind::Defectives, 100.0);
+        if (!d) return d.error();
+        const double total_x = std::accumulate(d->count.begin(), d->count.end(), 0.0);
+        const double total_n = std::accumulate(d->size.begin(), d->size.end(), 0.0);
+        const double alpha = 1.0 - conf;
 
         const double p = total_x / total_n;
         const double dpmo = p * 1e6;
-        const double p_cl = std::clamp(p, 1e-12, 1.0 - 1e-12);
-        const double z_bench = st::math::normal_quantile(1.0 - p_cl);
-        const double conf = std::clamp(req.option_double("Confidence", 0.95), 0.5, 0.999);
-        const double alpha = 1.0 - conf;
+        const auto z_bench = z_from_tail(p);  // undefined when none or all items are defective
         // Clopper-Pearson exact binomial CI via Beta quantiles
         const double ci_lo = (total_x > 0.0) ? st::math::beta_quantile(alpha * 0.5, total_x, total_n - total_x + 1.0) : 0.0;
         const double ci_hi = (total_x < total_n) ? st::math::beta_quantile(1.0 - alpha * 0.5, total_x + 1.0, total_n - total_x) : 1.0;
@@ -529,23 +627,33 @@ public:
         out.scalars["pct_defective"] = p * 100.0;
         out.scalars["yield"] = (1.0 - p) * 100.0;
         out.scalars["dpmo"] = dpmo;
-        out.scalars["z_bench"] = z_bench;
-        out.scalars["sigma_level"] = z_bench + 1.5;
-        out.alert_status = (z_bench < 1.5) ? "alert" : (z_bench < 3.0 ? "warning" : "ok");
+        out.scalars["ci_lower_pct"] = ci_lo * 100.0;
+        out.scalars["ci_upper_pct"] = ci_hi * 100.0;
+        if (z_bench) {
+            out.scalars["z_bench"] = *z_bench;
+            out.scalars["sigma_level"] = *z_bench + 1.5;
+            out.alert_status = (*z_bench < 1.5) ? "alert" : (*z_bench < 3.0 ? "warning" : "ok");
+        } else {
+            out.alert_status = (p > 0.0) ? "alert" : "ok";
+        }
         out.analysis_summary = "Percent defective = " + fmt_num(p * 100.0) + "%, DPMO = " +
-                               fmt_num(dpmo, 6) + ", Z-bench = " + fmt_num(z_bench) + ".";
+                               fmt_num(dpmo, 6) + ", Z-bench " +
+                               (z_bench ? "= " + fmt_num(*z_bench) : std::string("not computable")) + ".";
 
-        out.tables.push_back(make_kv_table("summary", "Percent Defective Capability", {
+        std::vector<std::pair<std::string, CellValue>> kv = {
             {"Total Defectives", total_x},
             {"Total Inspected", total_n},
             {"% Defective", p * 100.0},
             {"% Defective CI Lower", ci_lo * 100.0},
             {"% Defective CI Upper", ci_hi * 100.0},
             {"First-Pass Yield (%)", (1.0 - p) * 100.0},
-            {"DPMO (PPM)", dpmo},
-            {"Z-Bench", z_bench},
-            {"Sigma Level (Z + 1.5)", z_bench + 1.5}
-        }, out.analysis_summary));
+            {"DPMO (PPM)", dpmo}
+        };
+        if (z_bench) {
+            kv.push_back({"Z-Bench", *z_bench});
+            kv.push_back({"Sigma Level (Z + 1.5)", *z_bench + 1.5});
+        }
+        out.tables.push_back(make_kv_table("summary", "Percent Defective Capability", kv, out.analysis_summary));
         return out;
     }
 };
@@ -576,7 +684,8 @@ public:
     std::vector<OptionSpec> options() const override {
         return {
             {"SampleSize", "Fixed Units per Sample", OptionKind::Double, 1.0, 0.001, 1e9, true, {}, "Fixed units."},
-            {"OpportunitiesPerUnit", "Opportunities per Unit", OptionKind::Double, 1.0, 1.0, 1e6, true, {}, "Defect opportunities per unit."}
+            {"OpportunitiesPerUnit", "Opportunities per Unit", OptionKind::Double, 1.0, 1e-6, 1e12, true, {}, "Defect opportunities per unit."},
+            {"Confidence", "Confidence Level", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Confidence level for the interval of the defect rate."}
         };
     }
 
@@ -586,56 +695,65 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto c_res = require_column(db, req, "Data");
-        if (!c_res) return c_res.error();
-        const auto sz_name = req.input_str("SampleSize");
-        const auto* s_col = sz_name.empty() ? nullptr : db.resolve_column(sz_name);
-        const double fixed_n = req.option_double("SampleSize", 1.0);
-        const double opp = std::max(1.0, req.option_double("OpportunitiesPerUnit", 1.0));
-
-        double total_c = 0.0, total_u = 0.0;
-        const size_t rows = s_col ? std::min((*c_res)->size(), s_col->size()) : (*c_res)->size();
-        for (size_t r = 0; r < rows; ++r) {
-            if (req.is_row_excluded(r)) continue;
-            const double cv = (*c_res)->as_double(r);
-            const double uv = s_col ? s_col->as_double(r) : fixed_n;
-            if (st::core::is_finite_data(cv) && st::core::is_finite_data(uv) && uv > 0.0) {
-                total_c += cv;
-                total_u += uv;
-            }
-        }
-        if (total_u <= 0.0) return st::core::make_error(ErrorCode::InsufficientData, "No valid samples.");
+        OptionReader opt(req);
+        const double conf = opt.number("Confidence", 0.95, 0.5, 0.9999);
+        const double opp = opt.number("OpportunitiesPerUnit", 1.0, 1e-6, 1e12);
+        if (opt.failed()) return opt.error();
+        auto d = extract_count_and_size(db, req, CountKind::Defects, 1.0);
+        if (!d) return d.error();
+        const double total_c = std::accumulate(d->count.begin(), d->count.end(), 0.0);
+        const double total_u = std::accumulate(d->size.begin(), d->size.end(), 0.0);
+        const double alpha = 1.0 - conf;
 
         const double dpu = total_c / total_u;
         const double dpo = dpu / opp;
-        const double dpmo = dpo * 1e6;
         const double fty = std::exp(-dpu);  // Poisson P(0 defects)
-        const double p_cl = std::clamp(dpo, 1e-12, 1.0 - 1e-12);
-        const double z_bench = st::math::normal_quantile(1.0 - p_cl);
+        // Exact Poisson interval for the defect rate.
+        const double ci_lo = (total_c > 0.0) ? 0.5 * st::math::chi2_quantile(alpha * 0.5, 2.0 * total_c) / total_u : 0.0;
+        const double ci_hi = 0.5 * st::math::chi2_quantile(1.0 - alpha * 0.5, 2.0 * total_c + 2.0) / total_u;
+        // More than one defect per opportunity contradicts the opportunity count, so DPMO is not a proportion.
+        const bool dpo_valid = dpo <= 1.0;
+        const auto z_bench = dpo_valid ? z_from_tail(dpo) : std::nullopt;
 
         ProcedureOutput out;
         out.procedure_id = "ATTCAPABILITY2";
         out.title = "Capability Analysis (Defects Per Unit)";
         out.scalars["dpu"] = dpu;
         out.scalars["dpo"] = dpo;
-        out.scalars["dpmo"] = dpmo;
+        out.scalars["dpu_ci_lower"] = ci_lo;
+        out.scalars["dpu_ci_upper"] = ci_hi;
         out.scalars["fty_pct"] = fty * 100.0;
-        out.scalars["z_bench"] = z_bench;
-        out.alert_status = (z_bench < 1.5) ? "alert" : (z_bench < 3.0 ? "warning" : "ok");
-        out.analysis_summary = "DPU=" + fmt_num(dpu) + ", DPMO=" + fmt_num(dpmo, 6) +
+        if (dpo_valid) out.scalars["dpmo"] = dpo * 1e6;
+        if (z_bench) {
+            out.scalars["z_bench"] = *z_bench;
+            out.alert_status = (*z_bench < 1.5) ? "alert" : (*z_bench < 3.0 ? "warning" : "ok");
+        } else {
+            out.alert_status = (dpu > 0.0) ? "alert" : "ok";
+        }
+        if (!dpo_valid) {
+            out.warnings.push_back("There is more than one defect per opportunity, so DPMO and Z are not computed. "
+                                   "Check OpportunitiesPerUnit.");
+        }
+        out.analysis_summary = "DPU=" + fmt_num(dpu) + ", DPMO " +
+                               (dpo_valid ? "= " + fmt_num(dpo * 1e6, 6) : std::string("not computable")) +
                                ", First-Time Yield=" + fmt_num(fty * 100.0) + "%.";
 
-        out.tables.push_back(make_kv_table("summary", "DPU Capability Summary", {
+        std::vector<std::pair<std::string, CellValue>> kv = {
             {"Total Defects", total_c},
             {"Total Units", total_u},
             {"Opportunities / Unit", opp},
             {"DPU (Defects / Unit)", dpu},
+            {"DPU CI Lower", ci_lo},
+            {"DPU CI Upper", ci_hi},
             {"DPO (Defects / Opportunity)", dpo},
-            {"DPMO", dpmo},
-            {"Poisson First-Time Yield (%)", fty * 100.0},
-            {"Z-Bench", z_bench},
-            {"Sigma Level (Z + 1.5)", z_bench + 1.5}
-        }, out.analysis_summary));
+            {"Poisson First-Time Yield (%)", fty * 100.0}
+        };
+        if (dpo_valid) kv.push_back({"DPMO", dpo * 1e6});
+        if (z_bench) {
+            kv.push_back({"Z-Bench", *z_bench});
+            kv.push_back({"Sigma Level (Z + 1.5)", *z_bench + 1.5});
+        }
+        out.tables.push_back(make_kv_table("summary", "DPU Capability Summary", kv, out.analysis_summary));
         return out;
     }
 };
@@ -649,7 +767,7 @@ public:
         return {
             "MVTOLERANCE", "Multivariate Tolerance Limits",
             "SPC/Capability Analysis/Multivariate Tolerance Region", "SPC",
-            "Computes Hotelling/Krishnamoorthy-Mathew multivariate normal tolerance ellipsoid covering P% of the population at confidence 1-alpha.",
+            "Multivariate normal tolerance ellipsoid (Krishnamoorthy-Mathew simulation) and simultaneous Bonferroni tolerance limits.",
             "Multivariate Tolerance Limits.md",
             {"spc", "tolerance", "multivariate", "ellipsoid"},
             {"MVTOL"}
@@ -662,15 +780,16 @@ public:
 
     std::vector<OptionSpec> options() const override {
         return {
-            {"Coverage", "Population Coverage (P)", OptionKind::Double, 0.95, 0.5, 0.999, true, {}, "Proportion of population to enclose."},
-            {"Confidence", "Confidence Level (1 - alpha)", OptionKind::Double, 0.95, 0.5, 0.999, true, {}, "Confidence level."}
+            {"Coverage", "Population Coverage (P)", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Proportion of population to enclose."},
+            {"Confidence", "Confidence Level (1 - alpha)", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Confidence level."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Tolerance Region Summary", OutputKind::Table, true, {}},
-            {"axes", "Principal Semi-Axes & Bounds", OutputKind::Table, true, {}}
+            {"limits", "Simultaneous Tolerance Limits", OutputKind::Table, true, {}},
+            {"axes", "Ellipsoid Principal Axes", OutputKind::Table, true, {}}
         };
     }
 
@@ -683,48 +802,55 @@ public:
         const Eigen::Index p = M.cols();
         if (n <= p + 1) return st::core::make_error(ErrorCode::InsufficientData, "Need more rows than variables + 1.");
 
-        const double P = std::clamp(req.option_double("Coverage", 0.95), 0.5, 0.9999);
-        const double conf = std::clamp(req.option_double("Confidence", 0.95), 0.5, 0.9999);
+        OptionReader opt(req);
+        const double P = opt.number("Coverage", 0.95, 0.5, 0.9999);
+        const double conf = opt.number("Confidence", 0.95, 0.5, 0.9999);
+        if (opt.failed()) return opt.error();
         const double dn = static_cast<double>(n);
         const double dp = static_cast<double>(p);
 
         const Eigen::RowVectorXd mean = M.colwise().mean();
         const Eigen::MatrixXd S = st::math::covariance_matrix(M);
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(S);
+        const auto S_inv = invert_covariance(S, mat_res->col_names);
+        if (!S_inv) return S_inv.error();
+        const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(S);
         if (es.info() != Eigen::Success) return st::core::make_error(ErrorCode::SingularMatrix, "Eigendecomposition failed.");
 
-        // Krishnamoorthy & Mathew (1999) / Chew approximation for tolerance factor c^2
-        const double chi2_p = st::math::chi2_quantile(P, dp);
-        const double chi2_conf = st::math::chi2_quantile(1.0 - conf, dn - dp);
-        const double c2 = ((dn - 1.0) * dp * (1.0 + 1.0 / dn) * chi2_p) / std::max(1e-9, chi2_conf * dp);
+        const auto c2_res = tolerance_factor(n, p, P, conf, job);
+        if (!c2_res) return c2_res.error();
+        const double c2 = *c2_res;
         const double c = std::sqrt(c2);
+        // Two-sided normal tolerance factor (Howe) at the Bonferroni confidence level.
+        const double z = -st::math::normal_quantile(0.5 * (1.0 - P));
+        const double k_bonf = z * std::sqrt((dn - 1.0) * (1.0 + 1.0 / dn) /
+                                            st::math::chi2_quantile((1.0 - conf) / dp, dn - 1.0));
 
-        // Count observations inside ellipsoid
-        Eigen::FullPivLU<Eigen::MatrixXd> lu(S);
-        int inside = 0;
-        if (lu.isInvertible()) {
-            const Eigen::MatrixXd S_inv = lu.inverse();
-            for (Eigen::Index i = 0; i < n; ++i) {
-                const Eigen::VectorXd diff = (M.row(i) - mean).transpose();
-                if (diff.dot(S_inv * diff) <= c2) ++inside;
-            }
+        TableOutput limits;
+        limits.key = "limits";
+        limits.title = "Simultaneous Bonferroni Tolerance Limits";
+        limits.headers = {"Variable", "Mean", "Std Dev", "Lower Limit", "Upper Limit"};
+        for (Eigen::Index j = 0; j < p; ++j) {
+            const double sd = std::sqrt(S(j, j));
+            limits.rows.push_back({mat_res->col_names[static_cast<size_t>(j)], mean(j), sd,
+                                   mean(j) - k_bonf * sd, mean(j) + k_bonf * sd});
+        }
+        int inside = 0, beyond_limits = 0;
+        for (Eigen::Index i = 0; i < n; ++i) {
+            const Eigen::VectorXd diff = (M.row(i) - mean).transpose();
+            if (diff.dot(*S_inv * diff) <= c2) ++inside;
+            if ((diff.array().abs() > k_bonf * S.diagonal().array().sqrt()).any()) ++beyond_limits;
         }
 
         TableOutput ax;
         ax.key = "axes";
-        ax.title = "Ellipsoid Principal Semi-Axes & Marginal Bounds";
-        ax.headers = {"Variable / Axis", "Mean", "Std Dev", "Lower Bound", "Upper Bound", "Eigenvalue", "Semi-Axis Length"};
-        for (Eigen::Index j = 0; j < p; ++j) {
-            const double sd_j = std::sqrt(std::max(0.0, S(j, j)));
-            const double eig = std::max(0.0, es.eigenvalues()(p - 1 - j));
-            ax.rows.push_back({
-                mat_res->col_names[static_cast<size_t>(j)],
-                mean(j), sd_j,
-                mean(j) - c * sd_j,
-                mean(j) + c * sd_j,
-                eig,
-                c * std::sqrt(eig)
-            });
+        ax.title = "Ellipsoid Principal Axes";
+        ax.headers = {"Axis", "Eigenvalue", "Semi-Axis Length"};
+        for (const auto& name : mat_res->col_names) ax.headers.push_back("Direction: " + name);
+        for (Eigen::Index j = p - 1; j >= 0; --j) {
+            const double eig = std::max(0.0, es.eigenvalues()(j));
+            std::vector<CellValue> row = {static_cast<int64_t>(p - j), eig, c * std::sqrt(eig)};
+            for (Eigen::Index l = 0; l < p; ++l) row.push_back(es.eigenvectors()(l, j));
+            ax.rows.push_back(std::move(row));
         }
 
         ProcedureOutput out;
@@ -732,6 +858,8 @@ public:
         out.title = "Multivariate Tolerance Limits";
         out.scalars["tolerance_c2"] = c2;
         out.scalars["tolerance_c"] = c;
+        out.scalars["bonferroni_k"] = k_bonf;
+        out.scalars["beyond_bonferroni"] = static_cast<double>(beyond_limits);
         out.scalars["coverage"] = P;
         out.scalars["confidence"] = conf;
         out.scalars["pct_inside"] = 100.0 * static_cast<double>(inside) / dn;
@@ -747,10 +875,55 @@ public:
             {"Confidence Level", conf},
             {"Tolerance Factor (c^2)", c2},
             {"Semi-Axis Multiplier (c)", c},
-            {"Observed % Inside Ellipsoid", out.scalars["pct_inside"]}
+            {"Observed % Inside Ellipsoid", out.scalars["pct_inside"]},
+            {"Bonferroni Factor (K)", k_bonf},
+            {"Observations Beyond Bonferroni Limits", static_cast<int64_t>(beyond_limits)}
         }, out.analysis_summary));
+        out.tables.push_back(std::move(limits));
         out.tables.push_back(std::move(ax));
         return out;
+    }
+
+private:
+    // Krishnamoorthy and Mathew (2009), Algorithm 9.2: simulate the eigenvalues of the sample
+    // covariance and the distance of the sample mean; approximate the content quantile of each
+    // resulting ellipsoid from its first three cumulants; take the confidence quantile.
+    static Result<double> tolerance_factor(Eigen::Index n, Eigen::Index p, double coverage, double confidence,
+                                           const JobContext& job) {
+        constexpr size_t kReps = 100000;
+        const double df = static_cast<double>(n - 1);
+        std::mt19937_64 rng(20240601);  // fixed seed: the same data always give the same factor
+        std::normal_distribution<double> normal;
+        std::vector<std::chi_squared_distribution<double>> chi;
+        for (Eigen::Index i = 0; i < p; ++i) chi.emplace_back(df - static_cast<double>(i));
+        std::vector<double> c(kReps);
+        Eigen::MatrixXd A = Eigen::MatrixXd::Zero(p, p);
+        Eigen::MatrixXd W(p, p);
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(p);
+        for (size_t r = 0; r < kReps; ++r) {
+            if (r % 1000 == 0 && job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
+            for (Eigen::Index i = 0; i < p; ++i) {
+                A(i, i) = std::sqrt(chi[static_cast<size_t>(i)](rng));
+                for (Eigen::Index j = 0; j < i; ++j) A(i, j) = normal(rng);
+            }
+            W.noalias() = A * A.transpose();
+            es.compute(W, Eigen::EigenvaluesOnly);
+            double c1 = 0.0, c2 = 0.0, c3 = 0.0;
+            for (Eigen::Index i = 0; i < p; ++i) {
+                const double l = es.eigenvalues()(i) / df;
+                const double g = normal(rng);
+                const double q = g * g / static_cast<double>(n);
+                c1 += (1.0 + q) / l;
+                c2 += (1.0 + 2.0 * q) / (l * l);
+                c3 += (1.0 + 3.0 * q) / (l * l * l);
+            }
+            const double a = c2 * c2 * c2 / (c3 * c3);
+            c[r] = c1 + std::sqrt(c2 / a) * (st::math::chi2_quantile(coverage, a) - a);
+        }
+        const auto pos = c.begin() + static_cast<std::ptrdiff_t>(
+            std::min(kReps - 1, static_cast<size_t>(confidence * static_cast<double>(kReps))));
+        std::nth_element(c.begin(), pos, c.end());
+        return *pos;
     }
 };
 

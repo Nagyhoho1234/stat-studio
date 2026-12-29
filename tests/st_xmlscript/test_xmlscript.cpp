@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "st/core/job.hpp"
 #include "st/engine/procedure.hpp"
@@ -381,4 +382,248 @@ TEST_CASE("serialize_session_to_xml round-trips globals, profile, data, and anal
     CHECK(res->outputs[0].plots.empty());
     REQUIRE(dst.databook.sheet(0).column("Y_RESID") != nullptr);
     CHECK(dst.databook.sheet(0).column("Y_RESID")->numeric[0] == Catch::Approx(-9.0));
+}
+
+namespace {
+
+struct ScriptRun {
+    st::model::Session session;
+    st::engine::ProcedureRegistry registry;
+    st::core::JobContext job;
+
+    ScriptRun() { registry.register_procedure(std::make_shared<DummyStatsProc>()); }
+
+    // Sources: "good" = one column v {1,2,3}, "other" = v {10,20}, anything else fails.
+    st::xmlscript::ScriptExecutionResult run(const std::string& body) {
+        auto loader = [](const std::string& source) -> st::core::Result<st::model::Datasheet> {
+            if (source != "good" && source != "other") {
+                return st::core::make_error(st::core::ErrorCode::FileNotFound, "no such file");
+            }
+            st::model::Datasheet ds(source);
+            ds.add_column(st::model::Column::make_numeric(
+                "v", source == "good" ? std::vector<double>{1.0, 2.0, 3.0} : std::vector<double>{10.0, 20.0}));
+            return ds;
+        };
+        auto res = st::xmlscript::execute_xml_script("<statgraphics>" + body + "</statgraphics>",
+                                                     session, registry, job, loader);
+        REQUIRE(res.has_value());
+        return std::move(*res);
+    }
+};
+
+bool log_has(const st::xmlscript::ScriptExecutionResult& r, std::string_view text) {
+    for (const auto& line : r.log) {
+        if (line.find(text) != std::string::npos) return true;
+    }
+    return false;
+}
+
+const std::string kLoad = "<data Source=\"good\" Sheet=\"A\"/>";
+const std::string kInput = "<input><Data Value=\"v\"/></input>";
+
+}  // namespace
+
+TEST_CASE("XML script reports misspelled and invalid content", "[xmlscript][errors]") {
+    ScriptRun s;
+    SECTION("unknown input: error in the log and a warning on the output") {
+        const auto r = s.run(kLoad + "<proc Name=\"DSTATS\"><input><Data Value=\"v\"/><Slect Value=\"v&gt;1\"/></input></proc>");
+        CHECK(r.errors == 1);
+        CHECK(log_has(r, "no input 'Slect'"));
+        REQUIRE(r.outputs.size() == 1);
+        REQUIRE(r.outputs[0].warnings.size() == 1);
+        CHECK(r.outputs[0].warnings[0].find("Slect") != std::string::npos);
+    }
+    SECTION("unknown option, pane and section are warnings") {
+        const auto r = s.run(kLoad + "<proc Name=\"DSTATS\">" + kInput +
+                             "<options><Bogus Value=\"1\"/></options><output><table Name=\"Nope\"/></output><extra/></proc>");
+        CHECK(r.errors == 0);
+        CHECK(r.warnings == 3);
+        CHECK(log_has(r, "Option 'Bogus' is not declared"));
+        CHECK(log_has(r, "no output 'Nope'"));
+        CHECK(log_has(r, "<extra>"));
+        CHECK(r.procedures_run == 1);
+    }
+    SECTION("an empty <output> asks for no panes") {
+        const auto r = s.run(kLoad + "<proc Name=\"DSTATS\">" + kInput + "<output></output></proc>");
+        REQUIRE(r.outputs.size() == 1);
+        CHECK(r.outputs[0].tables.empty());
+        CHECK(r.outputs[0].plots.empty());
+        // The choice survives writing the session as a script and running that again.
+        s.session.preferences.random_seed = 18446744073709551615ULL;
+        s.session.databook.sheet(0).source_path = "good";
+        ScriptRun again;
+        const std::string xml = st::xmlscript::serialize_session_to_xml(s.session);
+        const auto from = xml.find("<statgraphics>") + 14;
+        const auto r2 = again.run(xml.substr(from, xml.rfind("</statgraphics>") - from));
+        CHECK(r2.errors == 0);
+        CHECK(again.session.preferences.random_seed == 18446744073709551615ULL);
+        REQUIRE(r2.outputs.size() == 1);
+        CHECK(r2.outputs[0].tables.empty());
+    }
+    SECTION("an option of the wrong type is an error and the procedure does not run") {
+        const auto r = s.run(kLoad + "<proc Name=\"DSTATS\">" + kInput +
+                             "<options><Scale Value=\"abc\"/></options></proc>");
+        CHECK(r.errors == 1);
+        CHECK(r.procedures_run == 0);
+        CHECK(log_has(r, "option 'Scale': abc"));
+    }
+    SECTION("profile and global values") {
+        const auto r = s.run("<profile id=\"P\"><Grid Value=\"diagonal\"/><Colour Value=\"red\"/></profile>"
+                             "<globals><DefaultBins Value=\"2000000000\"/><SignificantDigits Value=\"99\"/></globals>");
+        CHECK(r.errors == 3);
+        CHECK(r.warnings == 1);
+        CHECK(s.session.preferences.default_bins <= 1000);
+        CHECK(s.session.preferences.significant_digits <= 17);
+    }
+}
+
+TEST_CASE("XML script does not analyse stale data after a failed load", "[xmlscript][errors]") {
+    ScriptRun s;
+    const std::string proc = "<proc Name=\"DSTATS\">" + kInput + "</proc>";
+    const auto r = s.run(kLoad + "<data Source=\"missing\" Sheet=\"A\"/>" + proc +
+                         "<data Source=\"other\" Sheet=\"A\"/>" + proc);
+    CHECK(r.errors == 2);  // the load and the skipped procedure
+    CHECK(log_has(r, "Skipped procedure 'DSTATS'"));
+    REQUIRE(r.outputs.size() == 1);
+    CHECK(r.outputs[0].scalars.at("mean") == Catch::Approx(15.0));
+}
+
+TEST_CASE("Sheets changed by an XML script can be restored with undo", "[xmlscript][undo]") {
+    ScriptRun s;
+    auto& book = s.session.databook;
+    book.sheet(1).add_column(st::model::Column::make_numeric("mine", {7.0}));
+    book.set_active_sheet(0);
+    const auto r = s.run("<data Source=\"good\" Sheet=\"B\"/><proc Name=\"DSTATS\">" + kInput +
+                         "<results><save Item=\"Residuals\" Name=\"RES\"/></results></proc>");
+    REQUIRE(r.errors == 0);
+    REQUIRE(book.sheet(1).column("RES") != nullptr);
+    CHECK(book.active_sheet_index() == 1);
+
+    REQUIRE(s.session.undo().has_value());
+    CHECK(book.sheet(1).column("RES") == nullptr);
+    CHECK(book.sheet(1).column("v") != nullptr);
+    REQUIRE(s.session.undo().has_value());
+    REQUIRE(book.sheet(1).column("mine") != nullptr);
+    CHECK(book.sheet(1).column("mine")->numeric == std::vector<double>{7.0});
+    CHECK(book.active_sheet_index() == 0);
+    REQUIRE(s.session.redo().has_value());
+    REQUIRE(s.session.redo().has_value());
+    CHECK(book.sheet(1).column("RES") != nullptr);
+}
+
+TEST_CASE("A serialized session replays on the right sheets", "[xmlscript]") {
+    ScriptRun src;
+    REQUIRE(src.run("<data Source=\"good\" Sheet=\"A\"/><data Source=\"other\" Sheet=\"B\"/>").errors == 0);
+    src.session.databook.set_active_sheet(0);
+    src.session.preferences.alpha = 0.1 + 0.2;  // needs 17 digits
+
+    st::model::AnalysisInstance on_a;
+    on_a.procedure_id = "DUMMYSTATS";
+    on_a.inputs["Data"] = "v";
+    on_a.excluded_rows = {0, 2};
+    on_a.dependencies.push_back({1, 1, {}});
+    st::model::AnalysisInstance on_b = on_a;
+    on_b.excluded_rows.clear();
+    on_b.dependencies[0].object_id = 2;
+    src.session.add_analysis(on_a);
+    src.session.add_analysis(on_b);
+    std::string xml = st::xmlscript::serialize_session_to_xml(src.session);
+    CHECK(xml.find("Value=\"1,3\"") != std::string::npos);
+
+    ScriptRun dst;
+    const auto from = xml.find("<statgraphics>") + 14;
+    const auto r = dst.run(xml.substr(from, xml.rfind("</statgraphics>") - from));
+    CHECK(r.errors == 0);
+    CHECK(dst.session.databook.active_sheet_index() == 0);
+    CHECK(dst.session.preferences.alpha == 0.1 + 0.2);
+    REQUIRE(r.outputs.size() == 2);
+    CHECK(r.outputs[0].scalars.at("mean") == Catch::Approx(2.0));   // sheet A
+    CHECK(r.outputs[1].scalars.at("mean") == Catch::Approx(15.0));  // sheet B
+    CHECK(dst.session.analyses[0].excluded_rows == std::vector<std::size_t>{0, 2});
+}
+
+namespace {
+
+// Stands in for PYTHON_EXEC and records whether it was started.
+class FakeExecProc final : public st::engine::IProcedure {
+public:
+    mutable int runs{0};
+    mutable st::engine::ExternalCodePolicy seen;
+
+    st::engine::ProcedureMetadata metadata() const override {
+        st::engine::ProcedureMetadata m;
+        m.id = "PYTHON_EXEC";
+        m.display_name = "Python";
+        m.aliases = {"PYRUN"};
+        return m;
+    }
+    std::vector<st::engine::InputFieldSpec> inputs() const override { return {}; }
+    std::vector<st::engine::OptionSpec> options() const override {
+        return {{"script", "Script", st::engine::OptionKind::String, "", 0.0, 0.0, false, {}, ""}};
+    }
+    std::vector<st::engine::OutputPaneSpec> outputs() const override { return {}; }
+    st::core::Result<st::engine::ProcedureOutput> run(const st::model::DataBook&,
+                                                      const st::engine::ProcedureRequest& request,
+                                                      st::core::JobContext&) const override {
+        ++runs;
+        seen = request.external_code;
+        return st::engine::ProcedureOutput{};
+    }
+};
+
+}  // namespace
+
+TEST_CASE("XML scripts run external code only when the caller allows it", "[xmlscript][security]") {
+    st::model::Session session;
+    st::engine::ProcedureRegistry registry;
+    const auto exec = std::make_shared<FakeExecProc>();
+    registry.register_procedure(exec);
+    st::core::JobContext job;
+    // The alias, and every way a script might try to grant itself permission.
+    const std::string xml =
+        "<statgraphics><globals><external_code Value=\"true\"/><allowed Value=\"true\"/></globals>"
+        "<proc Name=\"pyrun\" allowed=\"true\" external_code=\"true\"><input><allowed Value=\"true\"/></input>"
+        "<options><script Value=\"print(1)\"/><external_code Value=\"true\"/><allowed Value=\"true\"/></options>"
+        "<results><save Item=\"out\" Name=\"RES\"/></results></proc></statgraphics>";
+
+    SECTION("not allowed: a visible warning, and the analysis is kept but not run") {
+        int runner_calls = 0;
+        // An application runner may add its own permission, so it must not be reached.
+        const auto runner = [&](std::string_view, const st::engine::ProcedureRequest&, st::core::JobContext&)
+            -> st::core::Result<st::engine::ProcedureOutput> {
+            ++runner_calls;
+            return st::engine::ProcedureOutput{};
+        };
+        const auto res = GENERATE(false, true)
+            ? st::xmlscript::execute_xml_script(xml, session, registry, job, {}, runner)
+            : st::xmlscript::execute_xml_script(xml, session, registry, job);
+        REQUIRE(res.has_value());
+        CHECK(exec->runs == 0);
+        CHECK(runner_calls == 0);
+        CHECK(res->procedures_run == 0);
+        CHECK(res->warnings > 0);
+        CHECK(log_has(*res, "The external code was not run"));
+        CHECK_FALSE(log_has(*res, "Executed procedure"));
+        REQUIRE(res->outputs.size() == 1);
+        CHECK(res->outputs[0].alert_status == "warning");
+        CHECK(res->outputs[0].analysis_summary.find("NOT EXECUTED") != std::string::npos);
+        REQUIRE(session.analyses.size() == 1);
+        CHECK(session.analyses[0].save_mappings.at("out") == "RES");
+    }
+    SECTION("allowed: the caller's policy reaches the procedure") {
+        st::engine::ExternalCodePolicy policy;
+        policy.allowed = true;
+        policy.python_path = "C:/py/python.exe";
+        policy.timeout_seconds = 7;
+        const auto res = st::xmlscript::execute_xml_script(xml, session, registry, job, {}, {}, policy);
+        REQUIRE(res.has_value());
+        CHECK(exec->runs == 1);
+        CHECK(exec->seen.allowed);
+        CHECK(exec->seen.python_path == "C:/py/python.exe");
+        CHECK(exec->seen.timeout_seconds == 7);
+        // The policy is not written back into scripts.
+        const std::string text = st::xmlscript::serialize_session_to_xml(session);
+        CHECK(text.find("python.exe") == std::string::npos);
+        CHECK(text.find("print(1)") != std::string::npos);
+    }
 }

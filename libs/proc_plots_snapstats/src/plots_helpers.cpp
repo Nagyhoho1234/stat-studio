@@ -4,18 +4,21 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <utility>
 
 namespace st::proc::ps {
 
 std::string fmt_num(double v, int sig) {
-    if (!std::isfinite(v)) return "NaN";
-    if (std::abs(v) < 1e-15) return "0";
+    if (std::isnan(v)) return "n/a";
+    if (std::isinf(v)) return v > 0.0 ? "inf" : "-inf";
+    if (v == 0.0) return "0";
     std::ostringstream oss;
     oss << std::setprecision(sig) << v;
     return oss.str();
@@ -39,11 +42,89 @@ std::string to_upper_ascii(std::string_view s) {
     return out;
 }
 
-double normalize_conf_level(double raw, double fallback) {
-    if (!std::isfinite(raw) || raw <= 0.0) return fallback;
-    if (raw > 1.0 && raw < 100.0) return raw / 100.0;
-    if (raw >= 1.0) return fallback;
-    return raw;
+st::core::Result<double> confidence_level(const st::engine::ProcedureRequest& req) {
+    const double raw = req.option_double("confidence", 95.0);
+    const double level = raw >= 1.0 ? raw / 100.0 : raw;
+    if (!(level > 0.0 && level < 1.0)) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Confidence level must be between 0 and 100 percent.");
+    }
+    return level;
+}
+
+st::core::Result<int> bounded_int(const st::engine::ProcedureRequest& req, const char* key,
+                                  int fallback, int lo, int hi) {
+    const int v = req.option_int(key, fallback);
+    if (v < lo || v > hi) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    std::string("Option '") + key + "' must be between " + std::to_string(lo) +
+                                        " and " + std::to_string(hi) + " (got " + std::to_string(v) + ").");
+    }
+    return v;
+}
+
+bool negligible_spread(double spread, double magnitude) noexcept {
+    return !(spread > 1e-14 * std::abs(magnitude));
+}
+
+double t_ratio(double diff, double se, double magnitude) noexcept {
+    if (!negligible_spread(se, magnitude)) return diff / se;
+    if (negligible_spread(std::abs(diff), magnitude)) return kNaN;
+    return diff > 0.0 ? std::numeric_limits<double>::infinity() : -std::numeric_limits<double>::infinity();
+}
+
+double max_abs(const std::vector<double>& v) noexcept {
+    double m = 0.0;
+    for (double x : v) m = std::max(m, std::abs(x));
+    return m;
+}
+
+bool is_constant(const std::vector<double>& v) {
+    return st::math::effectively_constant(v);
+}
+
+std::string conclude(double p, double alpha, const char* reject, const char* accept) {
+    if (std::isnan(p)) return "Not computable";
+    return p < alpha ? reject : accept;
+}
+
+double pearson_or_nan(const std::vector<double>& x, const std::vector<double>& y) {
+    if (x.size() < 2 || is_constant(x) || is_constant(y)) return kNaN;
+    return st::math::correlation_pearson(x, y);
+}
+
+double spearman_or_nan(const std::vector<double>& x, const std::vector<double>& y) {
+    if (x.size() < 2 || is_constant(x) || is_constant(y)) return kNaN;
+    return st::math::spearman_rho(x, y);
+}
+
+NormalityTests normality_tests(const std::vector<double>& x) {
+    NormalityTests t;
+    if (x.size() < 3) {
+        t.note = "Normality tests need at least 3 observations.";
+        return t;
+    }
+    if (is_constant(x)) {
+        t.note = "Normality tests are not computable: the data have no variation.";
+        return t;
+    }
+    if (x.size() > 5000) {
+        t.note = "Shapiro-Wilk is not computed for more than 5000 observations; use Anderson-Darling.";
+    } else {
+        const auto sw = st::math::shapiro_wilk_test(x);
+        t.w = sw.statistic;
+        t.w_p = sw.p_value;
+    }
+    const auto ad = st::math::anderson_darling_normal(x);
+    t.a2_star = ad.a2_star;
+    t.a2_p = ad.p_value;
+    return t;
+}
+
+void note_dropped(st::engine::ProcedureOutput& out, std::size_t n, const std::string& where) {
+    if (n == 0) return;
+    out.warnings.push_back(std::to_string(n) + (n == 1 ? " row" : " rows") + " with missing values ignored" +
+                           (where.empty() ? "." : " (" + where + ")."));
 }
 
 const char* palette_color(std::size_t idx) noexcept {
@@ -71,6 +152,19 @@ std::vector<std::string> pick_input_list(const st::engine::ProcedureRequest& req
         if (!v.empty()) return v;
     }
     return {};
+}
+
+st::core::Result<const st::model::Column*> resolve_optional(
+    const st::model::DataBook& db,
+    const st::engine::ProcedureRequest& req,
+    std::initializer_list<const char*> keys) {
+    const std::string name = pick_input(req, keys);
+    if (name.empty()) return static_cast<const st::model::Column*>(nullptr);
+    const auto* c = db.resolve_column(name);
+    if (!c) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Column not found: " + name);
+    }
+    return c;
 }
 
 st::core::Result<NumCol> get_numeric_col(
@@ -286,7 +380,7 @@ st::core::Result<CubicSplineModel> fit_natural_cubic_spline(
     for (std::size_t i = 0; i < pts.size();) {
         std::size_t j = i + 1;
         double sum_y = pts[i].second;
-        while (j < pts.size() && std::abs(pts[j].first - pts[i].first) <= 1e-12) {
+        while (j < pts.size() && pts[j].first == pts[i].first) {
             sum_y += pts[j].second;
             ++j;
         }
@@ -337,7 +431,8 @@ BivariateKde compute_bivariate_kde(
     const std::vector<double>& y,
     std::size_t nx,
     std::size_t ny,
-    double bw_scale) {
+    double bw_scale,
+    const st::core::JobContext* job) {
     BivariateKde res;
     const std::size_t n = std::min(x.size(), y.size());
     if (n == 0 || nx < 2 || ny < 2) return res;
@@ -348,8 +443,8 @@ BivariateKde compute_bivariate_kde(
     const double factor = std::pow(nd, -1.0 / 6.0);
     const double scale = (bw_scale > 0.0 && std::isfinite(bw_scale)) ? bw_scale : 1.0;
 
-    res.hx = std::max(1e-6, (sx.stddev > 1e-12 ? sx.stddev : (sx.range > 0.0 ? sx.range : 1.0)) * factor * scale);
-    res.hy = std::max(1e-6, (sy.stddev > 1e-12 ? sy.stddev : (sy.range > 0.0 ? sy.range : 1.0)) * factor * scale);
+    res.hx = (sx.stddev > 0.0 ? sx.stddev : 1.0) * factor * scale;
+    res.hy = (sy.stddev > 0.0 ? sy.stddev : 1.0) * factor * scale;
 
     const double xmin = sx.minimum - 1.5 * res.hx;
     const double xmax = sx.maximum + 1.5 * res.hx;
@@ -368,6 +463,7 @@ BivariateKde compute_bivariate_kde(
     res.density.assign(ny, std::vector<double>(nx, 0.0));
     const double norm = 1.0 / (2.0 * kPi * nd * res.hx * res.hy);
     for (std::size_t j = 0; j < ny; ++j) {
+        if (job) job->throw_if_cancelled();
         for (std::size_t i = 0; i < nx; ++i) {
             double acc = 0.0;
             for (std::size_t k = 0; k < n; ++k) {
@@ -383,95 +479,193 @@ BivariateKde compute_bivariate_kde(
 
 static double spherical_cov(double h, double nugget, double sill, double range) noexcept {
     const double c1 = std::max(0.0, sill - nugget);
-    if (h <= 1e-12) return sill;
-    if (range <= 1e-12 || h >= range) return 0.0;
+    if (h <= 1e-12 * range) return sill;
+    if (h >= range) return 0.0;
     const double r = h / range;
     return c1 * (1.0 - 1.5 * r + 0.5 * r * r * r);
 }
 
+namespace {
+
+struct SphericalFit {
+    double nugget{0.0}, sill{0.0}, range{0.0};
+    bool ok{false};
+};
+
+// Weighted least squares fit of a spherical model to the empirical semivariogram.
+SphericalFit fit_spherical(const std::vector<double>& x, const std::vector<double>& y,
+                           const std::vector<double>& z, double span) {
+    SphericalFit best;
+    constexpr std::size_t kLags = 12;
+    constexpr std::size_t kMaxPoints = 1500;  // pairs grow with n^2; the variogram needs no more
+    const double max_h = 0.5 * span;
+    const std::size_t step = x.size() > kMaxPoints ? (x.size() + kMaxPoints - 1) / kMaxPoints : 1;
+    std::vector<double> sum_h(kLags, 0.0), sum_g(kLags, 0.0), cnt(kLags, 0.0);
+    for (std::size_t i = 0; i < x.size(); i += step) {
+        for (std::size_t j = i + step; j < x.size(); j += step) {
+            const double h = std::hypot(x[i] - x[j], y[i] - y[j]);
+            if (h <= 0.0 || h > max_h) continue;
+            const auto k = std::min(kLags - 1, static_cast<std::size_t>(h / max_h * static_cast<double>(kLags)));
+            sum_h[k] += h;
+            sum_g[k] += 0.5 * (z[i] - z[j]) * (z[i] - z[j]);
+            cnt[k] += 1.0;
+        }
+    }
+    std::vector<double> lag, gam, wt;
+    double pairs = 0.0;
+    for (std::size_t k = 0; k < kLags; ++k) {
+        if (cnt[k] <= 0.0) continue;
+        lag.push_back(sum_h[k] / cnt[k]);
+        gam.push_back(sum_g[k] / cnt[k]);
+        wt.push_back(cnt[k] / (lag.back() * lag.back()));
+        pairs += cnt[k];
+    }
+    if (lag.size() < 4 || pairs < 30.0) return best;
+
+    double best_err = std::numeric_limits<double>::infinity();
+    for (int ir = 1; ir <= 80; ++ir) {
+        const double range = 0.025 * static_cast<double>(ir) * span;
+        double sw = 0, sf = 0, sff = 0, sg = 0, sfg = 0;
+        std::vector<double> f(lag.size());
+        for (std::size_t k = 0; k < lag.size(); ++k) {
+            const double r = std::min(1.0, lag[k] / range);
+            f[k] = 1.5 * r - 0.5 * r * r * r;
+            sw += wt[k];
+            sf += wt[k] * f[k];
+            sff += wt[k] * f[k] * f[k];
+            sg += wt[k] * gam[k];
+            sfg += wt[k] * f[k] * gam[k];
+        }
+        // gamma = c0 + c1 f(h) with c0, c1 >= 0: try the free fit, then both boundaries.
+        const double det = sw * sff - sf * sf;
+        std::vector<std::pair<double, double>> cand = {{0.0, sfg / sff}, {sg / sw, 0.0}};
+        if (det > 1e-12 * sw * sff) cand.emplace_back((sff * sg - sf * sfg) / det, (sw * sfg - sf * sg) / det);
+        for (const auto& [c0, c1] : cand) {
+            if (c0 < 0.0 || c1 < 0.0) continue;
+            double err = 0.0;
+            for (std::size_t k = 0; k < lag.size(); ++k) {
+                const double d = gam[k] - c0 - c1 * f[k];
+                err += wt[k] * d * d;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best = {c0, c0 + c1, range, c0 + c1 > 0.0};
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
 st::core::Result<KrigingGrid> compute_ordinary_kriging(
-    const std::vector<double>& x,
-    const std::vector<double>& y,
-    const std::vector<double>& z,
+    const std::vector<double>& px,
+    const std::vector<double>& py,
+    const std::vector<double>& pz,
     std::size_t nx,
     std::size_t ny,
     double nugget_in,
     double sill_in,
-    double range_in) {
-    const std::size_t n_raw = std::min({x.size(), y.size(), z.size()});
-    if (n_raw < 3) {
+    double range_in,
+    const st::core::JobContext* job) {
+    const std::size_t n = std::min({px.size(), py.size(), pz.size()});
+    if (n < 3) {
         return st::core::make_error(st::core::ErrorCode::InsufficientData,
                                     "At least 3 spatial points are required for kriging.");
     }
-    // Cap control points at 120 to keep solve fast and stable.
-    std::size_t step = 1;
-    if (n_raw > 120) step = (n_raw + 119) / 120;
-    std::vector<double> px, py, pz;
-    for (std::size_t i = 0; i < n_raw; i += step) {
-        px.push_back(x[i]);
-        py.push_back(y[i]);
-        pz.push_back(z[i]);
+    if (is_constant(px) || is_constant(py)) {
+        return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                    "Kriging needs locations that vary in both X and Y.");
     }
-    const std::size_t n = px.size();
     const auto sx = st::math::compute_summary_stats(px);
     const auto sy = st::math::compute_summary_stats(py);
     const auto sz = st::math::compute_summary_stats(pz);
-
     const double span = std::hypot(sx.range, sy.range);
-    const double sill = (sill_in > 0.0) ? sill_in : std::max(1e-6, sz.variance);
-    const double nugget = (nugget_in >= 0.0 && nugget_in < sill) ? nugget_in : 0.1 * sill;
-    const double range = (range_in > 0.0) ? range_in : std::max(1e-6, 0.5 * span);
 
     KrigingGrid grid;
-    grid.nugget = nugget;
-    grid.sill = sill;
-    grid.range = range;
+    const bool flat = is_constant(pz);
+    const SphericalFit fit = flat ? SphericalFit{} : fit_spherical(px, py, pz, span);
+    grid.fitted = fit.ok;
+    grid.sill = sill_in > 0.0 ? sill_in : (fit.ok ? fit.sill : sz.variance);
+    grid.nugget = nugget_in >= 0.0 ? nugget_in : (fit.ok ? fit.nugget : 0.1 * grid.sill);
+    grid.range = range_in > 0.0 ? range_in : (fit.ok ? fit.range : 0.5 * span);
+    if (nugget_in >= 0.0 && !flat && grid.nugget >= grid.sill) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Nugget (" + fmt_num(grid.nugget) + ") must be smaller than the sill (" +
+                                        fmt_num(grid.sill) + ").");
+    }
+    if (nugget_in < 0.0) grid.nugget = std::min(grid.nugget, grid.sill);
+
     grid.gx.resize(nx);
     grid.gy.resize(ny);
-    const double xmin = sx.minimum;
-    const double xmax = sx.maximum > xmin ? sx.maximum : xmin + 1.0;
-    const double ymin = sy.minimum;
-    const double ymax = sy.maximum > ymin ? sy.maximum : ymin + 1.0;
     for (std::size_t i = 0; i < nx; ++i) {
-        grid.gx[i] = xmin + (xmax - xmin) * static_cast<double>(i) / static_cast<double>(std::max<std::size_t>(1, nx - 1));
+        grid.gx[i] = sx.minimum + sx.range * static_cast<double>(i) / static_cast<double>(std::max<std::size_t>(1, nx - 1));
     }
     for (std::size_t j = 0; j < ny; ++j) {
-        grid.gy[j] = ymin + (ymax - ymin) * static_cast<double>(j) / static_cast<double>(std::max<std::size_t>(1, ny - 1));
+        grid.gy[j] = sy.minimum + sy.range * static_cast<double>(j) / static_cast<double>(std::max<std::size_t>(1, ny - 1));
     }
-
-    const Eigen::Index m = static_cast<Eigen::Index>(n + 1);
-    Eigen::MatrixXd A = Eigen::MatrixXd::Zero(m, m);
-    for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = 0; j < n; ++j) {
-            const double d = std::hypot(px[i] - px[j], py[i] - py[j]);
-            double cov = spherical_cov(d, nugget, sill, range);
-            if (i == j) cov += 1e-6 * sill;  // regularization for duplicate locations
-            A(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = cov;
-        }
-        A(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(n)) = 1.0;
-        A(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(i)) = 1.0;
-    }
-
-    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(A);
     grid.z_hat.assign(ny, std::vector<double>(nx, sz.mean));
-    grid.variance.assign(ny, std::vector<double>(nx, sill));
+    grid.variance.assign(ny, std::vector<double>(nx, 0.0));
+    if (flat) {
+        grid.neighbours = n;
+        return grid;
+    }
 
-    Eigen::VectorXd rhs(m);
+    // Few points: one factorization for all nodes. Many points: every node uses its nearest neighbours,
+    // so no observation is dropped from the data set.
+    constexpr std::size_t kGlobalLimit = 250;
+    constexpr std::size_t kNeighbours = 64;
+    const bool global = n <= kGlobalLimit;
+    grid.neighbours = global ? n : kNeighbours;
+    std::vector<std::size_t> idx(n);
+    std::iota(idx.begin(), idx.end(), std::size_t{0});
+
+    auto factorize = [&](std::size_t m) {
+        const auto dim = static_cast<Eigen::Index>(m + 1);
+        Eigen::MatrixXd A = Eigen::MatrixXd::Zero(dim, dim);
+        for (std::size_t i = 0; i < m; ++i) {
+            const auto ei = static_cast<Eigen::Index>(i);
+            for (std::size_t j = 0; j < m; ++j) {
+                const double d = std::hypot(px[idx[i]] - px[idx[j]], py[idx[i]] - py[idx[j]]);
+                double cov = spherical_cov(d, grid.nugget, grid.sill, grid.range) / grid.sill;
+                if (i == j) cov += 1e-6;  // keeps duplicate locations solvable
+                A(ei, static_cast<Eigen::Index>(j)) = cov;
+            }
+            A(ei, dim - 1) = 1.0;
+            A(dim - 1, ei) = 1.0;
+        }
+        return Eigen::PartialPivLU<Eigen::MatrixXd>(A);
+    };
+    Eigen::PartialPivLU<Eigen::MatrixXd> lu;
+    if (global) lu = factorize(n);
+
+    std::vector<double> dist(n);
     for (std::size_t j = 0; j < ny; ++j) {
+        if (job) job->throw_if_cancelled();
         for (std::size_t i = 0; i < nx; ++i) {
-            for (std::size_t k = 0; k < n; ++k) {
-                const double d = std::hypot(grid.gx[i] - px[k], grid.gy[j] - py[k]);
-                rhs(static_cast<Eigen::Index>(k)) = spherical_cov(d, nugget, sill, range);
+            if (!global) {
+                for (std::size_t k = 0; k < n; ++k) dist[k] = std::hypot(grid.gx[i] - px[k], grid.gy[j] - py[k]);
+                std::nth_element(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(kNeighbours), idx.end(),
+                                 [&](std::size_t a, std::size_t b) {
+                                     return dist[a] != dist[b] ? dist[a] < dist[b] : a < b;
+                                 });
+                lu = factorize(kNeighbours);
             }
-            rhs(static_cast<Eigen::Index>(n)) = 1.0;
-            const Eigen::VectorXd w = qr.solve(rhs);
+            const std::size_t m = grid.neighbours;
+            Eigen::VectorXd rhs(static_cast<Eigen::Index>(m + 1));
+            for (std::size_t k = 0; k < m; ++k) {
+                const double d = std::hypot(grid.gx[i] - px[idx[k]], grid.gy[j] - py[idx[k]]);
+                rhs(static_cast<Eigen::Index>(k)) = spherical_cov(d, grid.nugget, grid.sill, grid.range) / grid.sill;
+            }
+            rhs(static_cast<Eigen::Index>(m)) = 1.0;
+            const Eigen::VectorXd w = lu.solve(rhs);
             double est = 0.0;
-            for (std::size_t k = 0; k < n; ++k) {
-                est += w(static_cast<Eigen::Index>(k)) * pz[k];
+            for (std::size_t k = 0; k < m; ++k) est += w(static_cast<Eigen::Index>(k)) * pz[idx[k]];
+            if (!std::isfinite(est)) {
+                return st::core::make_error(st::core::ErrorCode::SingularMatrix, "The kriging system could not be solved.");
             }
-            double var = sill - w.dot(rhs);
             grid.z_hat[j][i] = est;
-            grid.variance[j][i] = std::max(0.0, var);
+            grid.variance[j][i] = std::max(0.0, grid.sill * (1.0 - w.dot(rhs)));
         }
     }
     return grid;
@@ -504,16 +698,21 @@ static CurveFitResult build_curve_eval(
         sst += (y_obs[i] - mean_y) * (y_obs[i] - mean_y);
     }
     r.sse = sse;
-    r.r_squared = (sst > 1e-15) ? std::max(0.0, 1.0 - sse / sst) : 0.0;
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) sum_sq += y_obs[i] * y_obs[i];
+    const bool exact = sse <= 1e-26 * sum_sq;  // residuals are rounding noise
+    r.r_squared = sst > 1e-26 * sum_sq ? (exact ? 1.0 : 1.0 - sse / sst) : kNaN;
     const int df_e = static_cast<int>(n) - k_params;
     const int df_r = k_params - 1;
     if (df_e > 0) {
         r.adj_r_squared = 1.0 - (1.0 - r.r_squared) * static_cast<double>(n - 1) / static_cast<double>(df_e);
         r.rmse = std::sqrt(sse / static_cast<double>(df_e));
-        if (df_r > 0 && sse > 1e-15) {
-            const double ssr = std::max(0.0, sst - sse);
-            r.f_stat = (ssr / static_cast<double>(df_r)) / (sse / static_cast<double>(df_e));
-            r.p_value = 1.0 - st::math::f_cdf(r.f_stat, static_cast<double>(df_r), static_cast<double>(df_e));
+        // A transformed model can fit worse than the mean on the original scale; F is undefined then.
+        const double ssr = sst - sse;
+        if (df_r > 0 && std::isfinite(r.r_squared) && ssr > 0.0) {
+            r.f_stat = exact ? std::numeric_limits<double>::infinity()
+                             : (ssr / static_cast<double>(df_r)) / (sse / static_cast<double>(df_e));
+            r.p_value = st::math::f_sf(r.f_stat, static_cast<double>(df_r), static_cast<double>(df_e));
         }
     }
     return r;
@@ -526,23 +725,30 @@ CurveFitResult evaluate_single_curve(
     const std::size_t n = std::min(x.size(), y.size());
     CurveFitResult fail;
     fail.model_name = model_name;
-    if (n < 3) return fail;
+    if (n < 3 || is_constant(x) || is_constant(y)) return fail;
 
     const std::string key = to_lower_ascii(model_name);
     bool all_x_pos = true, all_y_pos = true, all_x_nz = true, all_y_nz = true;
     for (std::size_t i = 0; i < n; ++i) {
         if (x[i] <= 0.0) all_x_pos = false;
         if (y[i] <= 0.0) all_y_pos = false;
-        if (std::abs(x[i]) <= 1e-12) all_x_nz = false;
-        if (std::abs(y[i]) <= 1e-12) all_y_nz = false;
+        if (x[i] == 0.0) all_x_nz = false;
+        if (y[i] == 0.0) all_y_nz = false;
     }
 
+    // Coefficients that only carry rounding noise are shown as 0.
+    const double y_mag = max_abs(y), x_mag = max_abs(x);
+    auto clean = [&](double coef, double x_scale) { return std::abs(coef) * x_scale <= 1e-12 * y_mag ? 0.0 : coef; };
+    bool lin_ok = true;
     auto fit_lin = [&](const Eigen::VectorXd& tx, const Eigen::VectorXd& ty) -> std::pair<double, double> {
         Eigen::MatrixXd X(static_cast<Eigen::Index>(n), 2);
         X.col(0).setOnes();
         X.col(1) = tx;
         auto res = st::math::fit_ols(X, ty, true);
-        if (!res) return {0.0, 0.0};
+        if (!res || !std::isfinite(res->beta(0)) || !std::isfinite(res->beta(1))) {
+            lin_ok = false;
+            return {0.0, 0.0};
+        }
         return {res->beta(0), res->beta(1)};
     };
 
@@ -556,9 +762,10 @@ CurveFitResult evaluate_single_curve(
 
     if (key == "linear") {
         auto [a, b] = fit_lin(vx, vy);
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a + b * x[i];
         return build_curve_eval("Linear", y, yhat, a, b, 0.0, false,
-                                "Y = " + fmt_num(a) + " + " + fmt_num(b) + "*X", 2);
+                                "Y = " + fmt_num(clean(a, 1.0)) + " + " + fmt_num(clean(b, x_mag)) + "*X", 2);
     }
     if (key == "quadratic" && n >= 4) {
         Eigen::MatrixXd X(static_cast<Eigen::Index>(n), 3);
@@ -572,22 +779,26 @@ CurveFitResult evaluate_single_curve(
         const double a = res->beta(0), b = res->beta(1), c = res->beta(2);
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a + b * x[i] + c * x[i] * x[i];
         return build_curve_eval("Quadratic", y, yhat, a, b, c, true,
-                                "Y = " + fmt_num(a) + " + " + fmt_num(b) + "*X + " + fmt_num(c) + "*X^2", 3);
+                                "Y = " + fmt_num(clean(a, 1.0)) + " + " + fmt_num(clean(b, x_mag)) + "*X + " +
+                                    fmt_num(clean(c, x_mag * x_mag)) + "*X^2", 3);
     }
     if (key == "exponential" && all_y_pos) {
         auto [a, b] = fit_lin(vx, vy.array().log().matrix());
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = std::exp(std::clamp(a + b * x[i], -700.0, 700.0));
         return build_curve_eval("Exponential", y, yhat, a, b, 0.0, false,
                                 "Y = exp(" + fmt_num(a) + " + " + fmt_num(b) + "*X)", 2);
     }
     if (key == "logarithmic" && all_x_pos) {
         auto [a, b] = fit_lin(vx.array().log().matrix(), vy);
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a + b * std::log(x[i]);
         return build_curve_eval("Logarithmic", y, yhat, a, b, 0.0, false,
                                 "Y = " + fmt_num(a) + " + " + fmt_num(b) + "*ln(X)", 2);
     }
     if (key == "power" && all_x_pos && all_y_pos) {
         auto [la, b] = fit_lin(vx.array().log().matrix(), vy.array().log().matrix());
+        if (!lin_ok) return fail;
         const double a = std::exp(std::clamp(la, -700.0, 700.0));
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a * std::pow(x[i], b);
         return build_curve_eval("Power", y, yhat, a, b, 0.0, false,
@@ -595,36 +806,43 @@ CurveFitResult evaluate_single_curve(
     }
     if (key == "sqrt_x" && all_x_pos) {
         auto [a, b] = fit_lin(vx.array().sqrt().matrix(), vy);
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a + b * std::sqrt(x[i]);
         return build_curve_eval("Sqrt-X", y, yhat, a, b, 0.0, false,
                                 "Y = " + fmt_num(a) + " + " + fmt_num(b) + "*sqrt(X)", 2);
     }
     if (key == "reciprocal_x" && all_x_nz) {
         auto [a, b] = fit_lin(vx.array().inverse().matrix(), vy);
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = a + b / x[i];
         return build_curve_eval("Reciprocal-X", y, yhat, a, b, 0.0, false,
                                 "Y = " + fmt_num(a) + " + " + fmt_num(b) + "/X", 2);
     }
     if (key == "s_curve" && all_x_nz && all_y_pos) {
         auto [a, b] = fit_lin(vx.array().inverse().matrix(), vy.array().log().matrix());
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) yhat[i] = std::exp(std::clamp(a + b / x[i], -700.0, 700.0));
         return build_curve_eval("S-Curve", y, yhat, a, b, 0.0, false,
                                 "Y = exp(" + fmt_num(a) + " + " + fmt_num(b) + "/X)", 2);
     }
     if (key == "reciprocal_y" && all_y_nz) {
         auto [a, b] = fit_lin(vx, vy.array().inverse().matrix());
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) {
             const double denom = a + b * x[i];
-            yhat[i] = std::abs(denom) > 1e-12 ? 1.0 / denom : 0.0;
+            if (denom == 0.0) return fail;
+            yhat[i] = 1.0 / denom;
         }
         return build_curve_eval("Reciprocal-Y", y, yhat, a, b, 0.0, false,
                                 "Y = 1 / (" + fmt_num(a) + " + " + fmt_num(b) + "*X)", 2);
     }
     if (key == "double_reciprocal" && all_x_nz && all_y_nz) {
         auto [a, b] = fit_lin(vx.array().inverse().matrix(), vy.array().inverse().matrix());
+        if (!lin_ok) return fail;
         for (std::size_t i = 0; i < n; ++i) {
             const double denom = a + b / x[i];
-            yhat[i] = std::abs(denom) > 1e-12 ? 1.0 / denom : 0.0;
+            if (denom == 0.0) return fail;
+            yhat[i] = 1.0 / denom;
         }
         return build_curve_eval("Double Reciprocal", y, yhat, a, b, 0.0, false,
                                 "Y = 1 / (" + fmt_num(a) + " + " + fmt_num(b) + "/X)", 2);
@@ -646,8 +864,9 @@ std::vector<CurveFitResult> fit_curve_library(
             out.push_back(std::move(res));
         }
     }
-    std::sort(out.begin(), out.end(), [](const CurveFitResult& a, const CurveFitResult& b) {
-        return a.r_squared > b.r_squared;
+    // Models that agree to 10 digits are ties; the stable sort then keeps the simpler one first.
+    std::stable_sort(out.begin(), out.end(), [](const CurveFitResult& a, const CurveFitResult& b) {
+        return std::round(a.r_squared * 1e10) > std::round(b.r_squared * 1e10);
     });
     return out;
 }
@@ -657,7 +876,8 @@ CapabilityMetrics compute_capability(
     bool has_lsl, double lsl,
     bool has_usl, double usl,
     bool has_target, double target,
-    int subgroup_size) {
+    int subgroup_size,
+    const std::vector<std::size_t>& row_indices) {
     CapabilityMetrics m;
     const auto s = st::math::compute_summary_stats(x);
     m.n = s.count;
@@ -668,74 +888,112 @@ CapabilityMetrics compute_capability(
     m.has_usl = has_usl;
     m.lsl = lsl;
     m.usl = usl;
-    if (s.count < 2 || s.stddev <= 1e-15) return m;
-
-    // Estimate within-subgroup sigma via average moving range (subgroup=1) or pooled R-bar/d2.
-    static constexpr double kD2[] = {0.0, 1.128, 1.128, 1.693, 2.059, 2.326, 2.534, 2.704, 2.847, 2.970, 3.078};
-    if (subgroup_size >= 2 && static_cast<std::size_t>(subgroup_size) <= x.size()) {
-        const std::size_t g = static_cast<std::size_t>(std::min(subgroup_size, 10));
-        double sum_r = 0.0;
-        std::size_t n_sub = 0;
-        for (std::size_t i = 0; i + g <= x.size(); i += g) {
-            double mn = x[i], mx = x[i];
-            for (std::size_t k = 1; k < g; ++k) {
-                mn = std::min(mn, x[i + k]);
-                mx = std::max(mx, x[i + k]);
-            }
-            sum_r += (mx - mn);
-            ++n_sub;
-        }
-        if (n_sub > 0) {
-            m.sigma_within = std::max(1e-12, (sum_r / static_cast<double>(n_sub)) / kD2[g]);
-        }
-    } else if (x.size() >= 3) {
-        double mr_sum = 0.0;
-        for (std::size_t i = 1; i < x.size(); ++i) {
-            mr_sum += std::abs(x[i] - x[i - 1]);
-        }
-        const double mr_bar = mr_sum / static_cast<double>(x.size() - 1);
-        const double sw = mr_bar / 1.128;
-        if (sw > 1e-12) m.sigma_within = sw;
-    }
-
-    if (has_lsl && has_usl && usl > lsl) {
-        m.cp = (usl - lsl) / (6.0 * m.sigma_within);
-        m.pp = (usl - lsl) / (6.0 * m.sigma_overall);
-        const double t = has_target ? target : 0.5 * (lsl + usl);
-        const double tau = std::hypot(m.sigma_overall, m.mean - t);
-        m.cpm = tau > 1e-15 ? (usl - lsl) / (6.0 * tau) : 0.0;
-    }
-    if (has_lsl) {
-        m.cpl = (m.mean - lsl) / (3.0 * m.sigma_within);
-        m.ppl = (m.mean - lsl) / (3.0 * m.sigma_overall);
-        m.ppm_below = 1e6 * st::math::normal_cdf(lsl, m.mean, m.sigma_overall);
-    }
-    if (has_usl) {
-        m.cpu = (usl - m.mean) / (3.0 * m.sigma_within);
-        m.ppu = (usl - m.mean) / (3.0 * m.sigma_overall);
-        m.ppm_above = 1e6 * (1.0 - st::math::normal_cdf(usl, m.mean, m.sigma_overall));
-    }
-    if (has_lsl && has_usl) {
-        m.cpk = std::min(m.cpl, m.cpu);
-        m.ppk = std::min(m.ppl, m.ppu);
-    } else if (has_lsl) {
-        m.cpk = m.cpl;
-        m.ppk = m.ppl;
-    } else if (has_usl) {
-        m.cpk = m.cpu;
-        m.ppk = m.ppu;
-    }
-    m.ppm_total = m.ppm_below + m.ppm_above;
-    if (m.ppm_total > 0.0 && m.ppm_total < 1e6) {
-        m.z_bench = st::math::normal_quantile(1.0 - m.ppm_total / 1e6);
-    }
-
     std::size_t oob = 0;
     for (double v : x) {
         if ((has_lsl && v < lsl) || (has_usl && v > usl)) ++oob;
     }
-    m.pct_oob_obs = 100.0 * static_cast<double>(oob) / static_cast<double>(x.size());
+    if (!x.empty()) m.pct_oob_obs = 100.0 * static_cast<double>(oob) / static_cast<double>(x.size());
+    m.sigma_within = kNaN;
+    if (s.count < 2 || is_constant(x)) return m;
+
+    // Within-subgroup sigma: average moving range (individuals) or average of R/d2 (subgroups).
+    static constexpr double kD2[] = {0.0, 1.128, 1.128, 1.693, 2.059, 2.326, 2.534, 2.704, 2.847, 2.970, 3.078};
+    if (subgroup_size >= 2 && subgroup_size <= 10) {
+        // Subgroups are blocks of consecutive datasheet rows, so excluded or missing rows do not shift them.
+        const auto g = static_cast<std::size_t>(subgroup_size);
+        std::map<std::size_t, std::vector<double>> blocks;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            blocks[(i < row_indices.size() ? row_indices[i] : i) / g].push_back(x[i]);
+        }
+        double sum = 0.0;
+        std::size_t n_sub = 0;
+        for (const auto& [id, v] : blocks) {
+            (void)id;
+            if (v.size() < 2) continue;
+            const auto [mn, mx] = std::minmax_element(v.begin(), v.end());
+            sum += (*mx - *mn) / kD2[v.size()];
+            ++n_sub;
+        }
+        if (n_sub > 0) m.sigma_within = sum / static_cast<double>(n_sub);
+    } else if (subgroup_size == 1) {
+        double mr_sum = 0.0;
+        for (std::size_t i = 1; i < x.size(); ++i) mr_sum += std::abs(x[i] - x[i - 1]);
+        m.sigma_within = mr_sum / static_cast<double>(x.size() - 1) / 1.128;
+    }
+    const bool within_ok = m.sigma_within > 0.0;
+
+    if (has_lsl && has_usl) {
+        if (within_ok) m.cp = (usl - lsl) / (6.0 * m.sigma_within);
+        m.pp = (usl - lsl) / (6.0 * m.sigma_overall);
+        if (has_target) m.cpm = (usl - lsl) / (6.0 * std::hypot(m.sigma_overall, m.mean - target));
+    }
+    m.ppm_below = 0.0;
+    m.ppm_above = 0.0;
+    if (has_lsl) {
+        if (within_ok) m.cpl = (m.mean - lsl) / (3.0 * m.sigma_within);
+        m.ppl = (m.mean - lsl) / (3.0 * m.sigma_overall);
+        m.ppm_below = 1e6 * st::math::normal_cdf((lsl - m.mean) / m.sigma_overall);
+    }
+    if (has_usl) {
+        if (within_ok) m.cpu = (usl - m.mean) / (3.0 * m.sigma_within);
+        m.ppu = (usl - m.mean) / (3.0 * m.sigma_overall);
+        m.ppm_above = 1e6 * st::math::normal_cdf((m.mean - usl) / m.sigma_overall);
+    }
+    // fmin ignores the NaN of a missing side.
+    m.cpk = std::fmin(m.cpl, m.cpu);
+    m.ppk = std::fmin(m.ppl, m.ppu);
+    m.ppm_total = m.ppm_below + m.ppm_above;
+    if (m.ppm_total > 0.0 && m.ppm_total < 1e6) {
+        m.z_bench = -st::math::normal_quantile(m.ppm_total / 1e6);
+    }
     return m;
+}
+
+st::core::Result<SpecLimits> read_spec_limits(const st::engine::ProcedureRequest& req) {
+    SpecLimits s;
+    auto given = [&](const char* key) {
+        return req.options.is_object() && req.options.contains(key) && !req.options[key].is_null() &&
+               !(req.options[key].is_string() && req.options[key].get<std::string>().empty());
+    };
+    // Older projects store has_lsl/has_usl switches; an explicit false still turns the limit off.
+    s.has_lsl = given("lsl") && req.option_bool("has_lsl", true);
+    s.has_usl = given("usl") && req.option_bool("has_usl", true);
+    s.has_target = given("target");
+    s.lsl = req.option_double("lsl", kNaN);
+    s.usl = req.option_double("usl", kNaN);
+    s.target = req.option_double("target", kNaN);
+    if ((s.has_lsl && !std::isfinite(s.lsl)) || (s.has_usl && !std::isfinite(s.usl)) ||
+        (s.has_target && !std::isfinite(s.target))) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Specification limits must be numbers.");
+    }
+    if (!s.has_lsl && !s.has_usl) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Enter at least one specification limit (lsl or usl).");
+    }
+    if (s.has_lsl && s.has_usl && !(s.lsl < s.usl)) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "The lower specification limit must be smaller than the upper one.");
+    }
+    auto sg = bounded_int(req, "subgroup_size", 1, 1, 10);
+    if (!sg) return sg.error();
+    s.subgroup_size = *sg;
+    return s;
+}
+
+std::vector<st::engine::OptionSpec> spec_limit_options() {
+    using st::engine::OptionKind;
+    return {
+        {"lsl", "Lower Spec Limit (LSL)", OptionKind::Double, nullptr, 0, 0, false, {},
+         "Lower specification limit; leave empty if there is none. At least one limit is required."},
+        {"usl", "Upper Spec Limit (USL)", OptionKind::Double, nullptr, 0, 0, false, {},
+         "Upper specification limit; leave empty if there is none. At least one limit is required."},
+        {"target", "Nominal / Target", OptionKind::Double, nullptr, 0, 0, false, {},
+         "Optional; Cpm is only calculated when a target is given."},
+        {"has_lsl", "Use LSL", OptionKind::Bool, true, 0, 0, false, {}, "Off: ignore the lower limit"},
+        {"has_usl", "Use USL", OptionKind::Bool, true, 0, 0, false, {}, "Off: ignore the upper limit"},
+        {"subgroup_size", "Subgroup Size", OptionKind::Int, 1, 1, 10, true, {},
+         "Consecutive rows per subgroup; 1 = individuals (moving range)"}
+    };
 }
 
 OneWayAnova compute_one_way_anova(const std::vector<std::vector<double>>& groups) {
@@ -773,16 +1031,19 @@ OneWayAnova compute_one_way_anova(const std::vector<std::vector<double>>& groups
     a.ms_between = a.ss_between / static_cast<double>(a.df_between);
     a.ms_within = a.ss_within / static_cast<double>(a.df_within);
     a.pooled_sd = std::sqrt(std::max(0.0, a.ms_within));
-    if (a.ms_within > 1e-15) {
+    double sum_sq = 0.0;
+    for (const auto& g : groups) for (double v : g) sum_sq += v * v;
+    const double noise = 1e-28 * sum_sq * static_cast<double>(total_n);
+    if (a.ss_within > noise) {
         a.f_stat = a.ms_between / a.ms_within;
-        a.p_value = 1.0 - st::math::f_cdf(a.f_stat,
-                                            static_cast<double>(a.df_between),
-                                            static_cast<double>(a.df_within));
+    } else if (a.ss_between > noise) {
+        a.f_stat = std::numeric_limits<double>::infinity();
     }
+    a.p_value = st::math::f_sf(a.f_stat, static_cast<double>(a.df_between), static_cast<double>(a.df_within));
     return a;
 }
 
-st::math::DistKind parse_dist_kind(const std::string& name) {
+st::core::Result<st::math::DistKind> parse_dist_kind(const std::string& name) {
     const std::string k = to_lower_ascii(name);
     if (k.find("lognorm") != std::string::npos) return st::math::DistKind::Lognormal;
     if (k.find("expon") != std::string::npos) return st::math::DistKind::Exponential;
@@ -797,7 +1058,8 @@ st::math::DistKind parse_dist_kind(const std::string& name) {
     if (k.find("cauchy") != std::string::npos) return st::math::DistKind::Cauchy;
     if (k.find("laplace") != std::string::npos) return st::math::DistKind::Laplace;
     if (k.find("pareto") != std::string::npos) return st::math::DistKind::Pareto;
-    return st::math::DistKind::Normal;
+    if (k == "normal") return st::math::DistKind::Normal;
+    return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown distribution: " + name);
 }
 
 std::string dist_kind_label(st::math::DistKind kind) {
@@ -848,6 +1110,9 @@ const StateCentroid* find_us_state(std::string_view key) {
         {"WV", "West Virginia", -80.95, 38.49}, {"WI", "Wisconsin", -89.62, 44.27},
         {"WY", "Wyoming", -107.30, 42.76}
     }};
+    const auto first = key.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return nullptr;
+    key = key.substr(first, key.find_last_not_of(" \t\r\n") - first + 1);
     const std::string up = to_upper_ascii(key);
     for (const auto& s : kStates) {
         if (up == s.abbr || up == to_upper_ascii(s.name)) return &s;
@@ -875,40 +1140,95 @@ std::string csv_escape(std::string_view field) {
     return out;
 }
 
-std::string datasheet_to_csv(const st::model::Datasheet& sheet, std::size_t max_rows) {
-    std::ostringstream oss;
-    for (std::size_t c = 0; c < sheet.columns.size(); ++c) {
-        if (c > 0) oss << ',';
-        oss << csv_escape(sheet.columns[c].name);
+std::string columns_to_csv(const std::vector<const st::model::Column*>& cols,
+                           const std::vector<std::size_t>& rows) {
+    std::string out;
+    for (std::size_t c = 0; c < cols.size(); ++c) {
+        if (c > 0) out.push_back(',');
+        out += csv_escape(cols[c]->name);
     }
-    oss << '\n';
-    const std::size_t rows = std::min(sheet.row_count(), max_rows);
-    for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t c = 0; c < sheet.columns.size(); ++c) {
-            if (c > 0) oss << ',';
-            const auto& col = sheet.columns[c];
-            if (col.is_missing(r)) continue;
-            oss << csv_escape(col.as_string(r));
+    out.push_back('\n');
+    char buf[64];
+    for (std::size_t r : rows) {
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            if (c > 0) out.push_back(',');
+            const auto& col = *cols[c];
+            if (col.is_missing(r)) {
+                // A lone empty field would read back as a blank line and lose the row.
+                if (cols.size() == 1) out += "\"\"";
+                continue;
+            }
+            if (col.type == st::model::ColumnType::Numeric) {
+                const auto res = std::to_chars(buf, buf + sizeof(buf), col.numeric[r]);
+                out.append(buf, res.ptr);
+            } else {
+                out += csv_escape(col.as_string(r));
+            }
         }
-        oss << '\n';
+        out.push_back('\n');
     }
-    return oss.str();
+    return out;
+}
+
+void whisker_ends(const std::vector<double>& vals, double q1, double q3, double& lo, double& hi) {
+    const double reach = 1.5 * (q3 - q1);
+    lo = q1;
+    hi = q3;
+    for (double v : vals) {
+        if (v >= q1 - reach) lo = std::min(lo, v);
+        if (v <= q3 + reach) hi = std::max(hi, v);
+    }
+}
+
+st::engine::PlotSeries make_outside_series() {
+    st::engine::PlotSeries s;
+    s.name = "Outside points";
+    s.kind = st::engine::PlotKind::Scatter;
+    s.color = "#DC2626";
+    return s;
 }
 
 void append_box_point(st::engine::PlotSeries& box,
+                      st::engine::PlotSeries& outside,
                       double pos,
                       const std::string& label,
                       const std::vector<double>& vals) {
     const auto s = st::math::compute_summary_stats(vals);
     if (s.count == 0) return;
+    double lo = s.q1, hi = s.q3;
+    whisker_ends(vals, s.q1, s.q3, lo, hi);
     box.x.push_back(pos);
     box.y.push_back(s.mean);
     box.lower.push_back(s.q1);
     box.upper.push_back(s.q3);
     box.extra.push_back(s.median);
-    box.size.push_back(s.minimum);
-    box.z.push_back(s.maximum);
+    box.size.push_back(lo);
+    box.z.push_back(hi);
     box.labels.push_back(label);
+    for (double v : vals) {
+        if (v < lo || v > hi) {
+            outside.x.push_back(pos);
+            outside.y.push_back(v);
+        }
+    }
+}
+
+void stack_from_zero(std::vector<st::engine::PlotSeries>& bars) {
+    std::vector<double> pos, neg;
+    for (auto& s : bars) {
+        pos.resize(std::max(pos.size(), s.y.size()), 0.0);
+        neg.resize(pos.size(), 0.0);
+        s.lower.clear();
+        s.upper.clear();
+        for (std::size_t i = 0; i < s.y.size(); ++i) {
+            double& base = s.y[i] >= 0.0 ? pos[i] : neg[i];
+            const double next = base + s.y[i];
+            s.lower.push_back(std::min(base, next));
+            s.upper.push_back(std::max(base, next));
+            base = next;
+        }
+        s.stacked = true;
+    }
 }
 
 }  // namespace st::proc::ps

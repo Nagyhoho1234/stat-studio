@@ -29,8 +29,9 @@ public:
     void setJitter(double jx, double jy);
     void resetView();
 
-    [[nodiscard]] QImage renderToImage(int width = 960, int height = 600) const;
-    bool exportPng(const QString& filePath, int width = 1200, int height = 760) const;
+    [[nodiscard]] QImage renderToImage(int width = 960, int height = 600, double scale = 1.0) const;
+    bool exportPng(const QString& filePath, int width = 1200, int height = 760,
+                   double scale = 1.0) const;
     bool exportSvg(const QString& filePath, int width = 1000, int height = 640) const;
 
 signals:
@@ -69,7 +70,11 @@ private:
     void drawBoxOrViolin(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
     void drawHeatmapOrContour(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
     void drawPie(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
-    void drawPolarOrRadar(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
+    void drawPolar(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
+    void drawRadar(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
+    void drawSurface(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
+    void drawMultiPanel(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
+    void drawDiagram(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
     void drawCandlestick(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
     void drawWaterfall(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;
     void drawParallelCoords(QPainter& p, const QRectF& area, std::vector<HoverPoint>* hoverOut) const;

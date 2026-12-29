@@ -1,9 +1,13 @@
 st_add_library(proc_describe
     SOURCES
         src/describe_helpers.cpp
+        src/describe_censored.cpp
+        src/describe_probdist.cpp
+        src/describe_association.cpp
         src/proc_basic.cpp
         src/proc_dist.cpp
         src/proc_calc.cpp
+        src/proc_boxcox.cpp
         src/register.cpp
     HEADERS
         include/st/proc/describe.hpp

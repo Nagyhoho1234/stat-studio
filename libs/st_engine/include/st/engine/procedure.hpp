@@ -30,14 +30,27 @@ struct ProcedureMetadata {
     std::vector<std::string> aliases;
 };
 
+// Permission to run user scripts in an external interpreter. Granted per request by the
+// application after the user agreed. It is never written to, or read from, a project or script
+// file: opening someone else's file must not run code or choose the program that runs it.
+struct ExternalCodePolicy {
+    bool allowed{false};
+    std::string python_path;  // empty = search
+    std::string r_path;       // empty = search
+    int timeout_seconds{60};
+};
+
 struct ProcedureRequest {
     std::map<std::string, std::string> inputs;  // field key -> column name / comma list / expr
     std::string select_expr;
     nlohmann::json options = nlohmann::json::object();
-    std::vector<std::string> enabled_outputs;   // empty = all default-enabled
+    std::vector<std::string> enabled_outputs;   // empty = all default-enabled (see outputs_explicit)
+    bool outputs_explicit{false};               // true: enabled_outputs is exhaustive, empty = none
     nlohmann::json pane_options = nlohmann::json::object();
-    std::vector<size_t> excluded_rows;          // 0-based rows excluded interactively
+    std::vector<size_t> excluded_rows;          // 0-based excluded rows; must be sorted ascending
+                                                // (execute_procedure sorts and de-duplicates)
     st::model::SystemPreferences preferences;
+    ExternalCodePolicy external_code;           // default: scripts are not run
 
     [[nodiscard]] std::string input_str(const std::string& key,
                                         const std::string& fallback = {}) const;
@@ -45,6 +58,7 @@ struct ProcedureRequest {
     [[nodiscard]] double option_double(const std::string& key, double fallback) const;
     [[nodiscard]] int option_int(const std::string& key, int fallback) const;
     [[nodiscard]] bool option_bool(const std::string& key, bool fallback) const;
+    // Numbers and booleans are returned as text.
     [[nodiscard]] std::string option_str(const std::string& key,
                                          const std::string& fallback = {}) const;
     [[nodiscard]] bool output_enabled(const std::string& key, bool default_val = true) const;

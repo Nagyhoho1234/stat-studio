@@ -20,11 +20,14 @@ class ProcedureRegistry {
 public:
     ProcedureRegistry() = default;
 
+    // False for a null procedure or an empty id. Also false, although the new procedure replaces the
+    // old one, when the id was already registered.
     bool register_procedure(std::shared_ptr<IProcedure> proc);
     [[nodiscard]] std::shared_ptr<IProcedure> find(std::string_view id_or_alias) const;
     [[nodiscard]] bool contains(std::string_view id_or_alias) const;
     [[nodiscard]] std::vector<ProcedureMetadata> list_all() const;
     [[nodiscard]] std::vector<ProcedureMetadata> list_by_category(std::string_view category) const;
+    // Every word of the query must occur in the id, name, menu path, summary, a tag or an alias.
     [[nodiscard]] std::vector<ProcedureMetadata> search(std::string_view query) const;
     [[nodiscard]] std::size_t size() const noexcept { return procedures_.size(); }
 
@@ -37,6 +40,15 @@ private:
     std::unordered_map<std::string, std::string> aliases_;
     std::vector<std::string> order_;
 };
+
+// Validates a request against the procedure's declared inputs and options, fills in declared
+// defaults, runs the procedure and converts every exception into an Error. This is the only
+// supported way to run a procedure from application code.
+[[nodiscard]] st::core::Result<ProcedureOutput> execute_procedure(
+    const IProcedure& procedure,
+    const st::model::DataBook& databook,
+    const ProcedureRequest& request,
+    st::core::JobContext& job);
 
 class AnalysisRunner {
 public:
@@ -53,7 +65,8 @@ private:
     const ProcedureRegistry& registry_;
 };
 
-// Helper: split comma/semicolon/whitespace-delimited column lists.
+// Splits a column list at commas, semicolons and newlines, except inside (), [] or "".
+// An item that is entirely double-quoted is returned without its quotes.
 [[nodiscard]] std::vector<std::string> split_column_list(std::string_view raw);
 
 }  // namespace st::engine

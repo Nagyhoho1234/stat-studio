@@ -188,6 +188,8 @@ TEST_CASE("WEIBULL MLE recovers shape/scale and quantile ordering", "[proc_forec
 
     ProcedureRequest req;
     req.inputs = {{"Time", "Time"}, {"Censoring", "Event"}};
+    // The column holds 1 = event; the default coding follows the documentation (1 = censored)
+    req.options = {{"CensorCoding", "EventIs1"}};
     const auto out = run_ok(reg, db, "WEIBULL", req);
     REQUIRE(out.scalars.at("shape") == Approx(2.0).margin(0.45));
     REQUIRE(out.scalars.at("scale") == Approx(100.0).margin(18.0));
@@ -210,6 +212,8 @@ TEST_CASE("COXPH and LIFEREG detect covariate risk direction", "[proc_forecast_l
 
     ProcedureRequest req;
     req.inputs = {{"Time", "Time"}, {"Censoring", "Event"}, {"Predictors", "X"}};
+    // The column holds 1 = event; the default coding follows the documentation (1 = censored)
+    req.options = {{"CensorCoding", "EventIs1"}};
     const auto cox = run_ok(reg, db, "COXPH", req);
     REQUIRE(cox.scalars.at("beta_1") > 0.0);
     REQUIRE(cox.scalars.at("hr_1") > 1.0);
@@ -223,7 +227,7 @@ TEST_CASE("COXPH and LIFEREG detect covariate risk direction", "[proc_forecast_l
     REQUIRE(s_last <= s_first);
     REQUIRE(s_last > 0.0);
 
-    req.options = {{"Distribution", "Weibull"}};
+    req.options = {{"Distribution", "Weibull"}, {"CensorCoding", "EventIs1"}};
     const auto aft = run_ok(reg, db, "LIFEREG", req);
     REQUIRE(aft.scalars.at("slope_1") < 0.0);  // higher X -> shorter time
     REQUIRE(aft.scalars.at("lr_pvalue") < 0.01);
@@ -239,15 +243,17 @@ TEST_CASE("LIFETABLE_TIME Kaplan-Meier exact hand calculation", "[proc_forecast_
 
     ProcedureRequest req;
     req.inputs = {{"Time", "T"}, {"Censoring", "E"}};
+    // The column holds 1 = event; the default coding follows the documentation (1 = censored)
+    req.options = {{"CensorCoding", "EventIs1"}};
     const auto out = run_ok(reg, db, "LIFETABLE_TIME", req);
     REQUIRE(out.scalars.at("final_survival") == Approx(4.0 / 15.0).margin(1e-10));
     REQUIRE(out.scalars.at("median_survival") == Approx(4.0).margin(1e-10));
     const auto* km = out.find_table("km_table");
     REQUIRE(km != nullptr);
-    REQUIRE(km->rows.size() == 3);
+    REQUIRE(km->rows.size() == 5);  // censored times are listed too, as in the documentation
     REQUIRE(std::get<double>(km->rows[0][4]) == Approx(0.8).margin(1e-10));
-    REQUIRE(std::get<double>(km->rows[1][4]) == Approx(8.0 / 15.0).margin(1e-10));
-    REQUIRE(std::get<double>(km->rows[2][4]) == Approx(4.0 / 15.0).margin(1e-10));
+    REQUIRE(std::get<double>(km->rows[2][4]) == Approx(8.0 / 15.0).margin(1e-10));
+    REQUIRE(std::get<double>(km->rows[3][4]) == Approx(4.0 / 15.0).margin(1e-10));
 }
 
 TEST_CASE("LIFETABLE_INT actuarial survival calculation", "[proc_forecast_life][LIFETABLE_INT]") {

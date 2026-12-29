@@ -5,6 +5,8 @@ st_add_library(proc_plots_snapstats
         src/plots_multiv.cpp
         src/snapstats.cpp
         src/statlets_tools.cpp
+        src/script_bridge.cpp
+        src/process_runner.cpp
         src/register.cpp
     HEADERS
         include/st/proc/plots_snapstats.hpp

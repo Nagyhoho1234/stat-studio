@@ -30,15 +30,29 @@ using st::engine::ProcedureRequest;
 using st::engine::SaveItemSpec;
 using st::model::DataBook;
 
-void apply_bounds(const ProcedureRequest& req, int k, std::vector<double>& lo, std::vector<double>& hi) {
-    const auto lows = parse_double_list(req.option_str("low_vals", ""));
-    const auto highs = parse_double_list(req.option_str("high_vals", ""));
-    lo.resize(static_cast<size_t>(k), -1.0);
-    hi.resize(static_cast<size_t>(k), 1.0);
-    for (int j = 0; j < k; ++j) {
-        if (static_cast<size_t>(j) < lows.size()) lo[static_cast<size_t>(j)] = lows[static_cast<size_t>(j)];
-        if (static_cast<size_t>(j) < highs.size()) hi[static_cast<size_t>(j)] = highs[static_cast<size_t>(j)];
+// Factor limits by position; blank entries keep the coded default of -1 / +1.
+void apply_bounds(const OptionReader& o, int k, std::vector<double>& lo, std::vector<double>& hi) {
+    lo.assign(static_cast<size_t>(k), -1.0);
+    hi.assign(static_cast<size_t>(k), 1.0);
+    const auto read = [&](const std::string& key, const std::string& what, std::vector<double>& dst) {
+        const auto vals = parse_positional_list(o.get_str(key), what);
+        if (static_cast<int>(vals.size()) > k) {
+            fail(what + ": " + std::to_string(vals.size()) + " values for " + std::to_string(k) + " factor(s).");
+        }
+        for (size_t j = 0; j < vals.size(); ++j) dst[j] = vals[j].value_or(dst[j]);
+    };
+    read("low_vals", "Low factor bounds", lo);
+    read("high_vals", "High factor bounds", hi);
+    for (size_t j = 0; j < lo.size(); ++j) {
+        if (!(lo[j] < hi[j])) {
+            fail("Factor " + std::to_string(j + 1) + ": the low bound (" + fmt_double(lo[j], 6) +
+                 ") must be below the high bound (" + fmt_double(hi[j], 6) + ").");
+        }
     }
+}
+
+OptionSpec& find_option(std::vector<OptionSpec>& opts, const std::string& key) {
+    return *std::find_if(opts.begin(), opts.end(), [&](const OptionSpec& o) { return o.key == key; });
 }
 
 ProcedureMetadata make_meta(std::string id,
@@ -72,13 +86,45 @@ public:
     explicit DesignProcBase(ProcedureMetadata meta) : meta_(std::move(meta)) {}
     [[nodiscard]] ProcedureMetadata metadata() const override { return meta_; }
     [[nodiscard]] std::vector<InputFieldSpec> inputs() const override { return {}; }
-    [[nodiscard]] std::vector<OptionSpec> options() const override { return common_design_options(); }
     [[nodiscard]] std::vector<OutputPaneSpec> outputs() const override { return common_design_outputs(); }
     [[nodiscard]] std::vector<SaveItemSpec> save_items() const override { return design_save_items(); }
 
+    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
+        return guard_run([&]() -> Result<ProcedureOutput> {
+            job.report_progress(0.1, "Generating design");
+            return generate(databook, OptionReader(options(), req), job);
+        });
+    }
+
 protected:
+    virtual Result<ProcedureOutput> generate(const DataBook& databook, const OptionReader& o, JobContext& job) const = 0;
+
+    // Evaluate with the requested model order ("auto" = the order the design was built for)
+    [[nodiscard]] ProcedureOutput finish(const DesignMatrix& dm, int order, JobContext& job) const {
+        check_cancel(&job);
+        const DesignEvaluation ev = evaluate_design(dm, order > 0 ? order : dm.default_model_order);
+        job.report_progress(1.0, "Completed " + meta_.id);
+        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+    }
+    [[nodiscard]] ProcedureOutput finish(const DesignMatrix& dm, const OptionReader& o, JobContext& job) const {
+        return finish(dm, model_order_from(o.get_enum("model_order")), job);
+    }
+
     ProcedureMetadata meta_;
 };
+
+FactorialOptions read_two_level(const OptionReader& o) {
+    FactorialOptions fo;
+    fo.k = o.get_int("n_factors");
+    fo.center_points = o.get_int("center_points");
+    fo.replicates = o.get_int("replicates");
+    fo.blocks = o.get_int("blocks");
+    fo.randomize = o.get_bool("randomize");
+    fo.seed = o.seed();
+    fo.factor_names = parse_factor_names(o.request(), fo.k);
+    apply_bounds(o, fo.k, fo.low_vals, fo.high_vals);
+    return fo;
+}
 
 // ---- 1. Screening / 2-Level Factorial (DOECREATE, DOE_SCREENING, DOEWIZ_SCREENING_DESIGNS) ----
 class ScreeningDesignProc : public DesignProcBase {
@@ -86,55 +132,34 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(4, true);
+        CommonOptionSet set;
+        set.default_factors = 4;
+        set.bounds = true;
+        auto opts = common_design_options(set);
         opts.push_back({"design_type", "Screening Design Type", OptionKind::Enum, "factorial", 0.0, 0.0, false,
                         {"factorial", "full_factorial", "fractional", "plackett_burman", "dsd"},
                         "Type of screening design."});
-        opts.push_back({"fraction_p", "Fraction Power (p in 2^(k-p))", OptionKind::Int, 0, 0.0, 7.0, true, {},
-                        "Number of generators p for fractional 2^(k-p) factorial."});
-        opts.push_back({"low_vals", "Low Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {},
-                        "Comma-separated low values for each factor."});
-        opts.push_back({"high_vals", "High Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {},
-                        "Comma-separated high values for each factor."});
+        opts.push_back({"fraction_p", "Fraction Power (p in 2^(k-p))", OptionKind::Int, 0, 0.0, 18.0, true, {},
+                        "Number of generators p of a 2^(k-p) fraction. With type 'fractional', 0 picks the smallest fraction of resolution IV or higher."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        job.report_progress(0.2, "Generating screening design");
-        const int k = std::clamp(req.option_int("n_factors", 4), 2, 23);
-        const std::string dt = lower_copy(req.option_str("design_type", "factorial"));
-        const int cp = std::clamp(req.option_int("center_points", 0), 0, 50);
-        const int reps = std::clamp(req.option_int("replicates", 1), 1, 20);
-        const int blocks = std::clamp(req.option_int("blocks", 1), 1, 16);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        const auto names = parse_factor_names(req, k);
-
-        DesignMatrix dm;
-        if (dt == "plackett_burman" || dt == "pb" || dt == "plackett-burman") {
-            dm = generate_plackett_burman(k, cp, rnd, seed, names);
-        } else if (dt == "dsd" || dt == "definitive") {
-            dm = generate_dsd(k, cp, rnd, seed, names);
-        } else {
-            FactorialOptions fo;
-            fo.k = k;
-            fo.p = req.option_int("fraction_p", (dt == "fractional" || dt == "fractional_factorial") ? 1 : 0);
-            if (dt == "full_factorial" || dt == "full") fo.p = 0;
-            fo.center_points = cp;
-            fo.replicates = reps;
-            fo.blocks = blocks;
-            fo.randomize = rnd;
-            fo.seed = seed;
-            fo.factor_names = names;
-            apply_bounds(req, k, fo.low_vals, fo.high_vals);
-            dm = generate_factorial_2level(fo);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        const std::string dt = o.get_enum("design_type");
+        const int p = o.get_int("fraction_p");
+        FactorialOptions fo = read_two_level(o);
+        if (p > 0 && dt != "factorial" && dt != "fractional") {
+            fail("fraction_p does not apply to design type '" + dt + "'.");
         }
-
-        const int eval_order = parse_model_order(req, dm.default_model_order, "model_order");
-        const DesignEvaluation ev = evaluate_design(dm, eval_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        if (dt == "plackett_burman") return finish(generate_plackett_burman(fo), o, job);
+        if (dt == "dsd") return finish(generate_dsd(fo), o, job);
+        fo.p = p;
+        if (dt == "fractional" && p == 0) {
+            fo.p = recommended_fraction_power(fo.k);
+            if (fo.p == 0) fail("A fractional factorial needs at least 3 factors.");
+        }
+        return finish(generate_factorial_2level(fo), o, job);
     }
 };
 
@@ -144,24 +169,17 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        return common_design_options(6, true);
+        CommonOptionSet set;
+        set.default_factors = 6;
+        set.min_factors = 3.0;
+        set.max_factors = 24.0;
+        set.bounds = true;
+        return common_design_options(set);
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        job.report_progress(0.2, "Generating Definitive Screening Design");
-        const int k = std::clamp(req.option_int("n_factors", 6), 4, 24);
-        const int cp = std::clamp(req.option_int("center_points", 0), 0, 20);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        const auto names = parse_factor_names(req, k);
-        DesignMatrix dm = generate_dsd(k, cp, rnd, seed, names);
-        apply_bounds(req, k, dm.low_vals, dm.high_vals);
-        sync_natural_from_coded(dm);
-        const int eval_order = parse_model_order(req, 1, "model_order");
-        const DesignEvaluation ev = evaluate_design(dm, eval_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        return finish(generate_dsd(read_two_level(o)), o, job);
     }
 };
 
@@ -171,39 +189,35 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(3, true);
+        CommonOptionSet set;
+        set.max_factors = 10.0;
+        set.center_points = 4;
+        set.bounds = true;
+        auto opts = common_design_options(set);
         opts.push_back({"design_type", "RSM Design Type", OptionKind::Enum, "ccd", 0.0, 0.0, false,
-                        {"ccd", "bbd"}, "Central Composite (CCD) or Box-Behnken (BBD)."});
+                        {"ccd", "bbd"}, "Central Composite (CCD, 2-10 factors) or Box-Behnken (BBD, 3-7 factors)."});
         opts.push_back({"alpha_type", "Axial Distance Type", OptionKind::Enum, "rotatable", 0.0, 0.0, false,
                         {"rotatable", "face", "spherical", "custom"}, "CCD axial star distance."});
         opts.push_back({"custom_alpha", "Custom Alpha", OptionKind::Double, 1.5, 0.1, 5.0, true, {},
                         "Axial distance when alpha_type is custom."});
-        opts.push_back({"low_vals", "Low Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
-        opts.push_back({"high_vals", "High Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        job.report_progress(0.2, "Generating Response Surface Design");
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
         RsmOptions ro;
-        ro.kind = lower_copy(req.option_str("design_type", req.option_str("rsm_type", "ccd")));
-        ro.k = std::clamp(req.option_int("n_factors", 3), (ro.kind == "bbd" || ro.kind == "box_behnken") ? 3 : 2, 10);
-        ro.alpha_type = req.option_str("alpha_type", "rotatable");
-        ro.custom_alpha = req.option_double("custom_alpha", 1.5);
-        ro.center_points = std::clamp(req.option_int("center_points", 4), 1, 30);
-        ro.blocks = std::clamp(req.option_int("blocks", 1), 1, 8);
-        ro.randomize = req.option_bool("randomize", false);
-        ro.seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        ro.factor_names = parse_factor_names(req, ro.k);
-        apply_bounds(req, ro.k, ro.low_vals, ro.high_vals);
-
-        DesignMatrix dm = (ro.kind == "bbd" || ro.kind == "box_behnken")
-            ? generate_bbd(ro) : generate_ccd(ro);
-        const int eval_order = parse_model_order(req, 3, "model_order");
-        const DesignEvaluation ev = evaluate_design(dm, eval_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        ro.kind = o.get_enum("design_type");
+        ro.k = o.get_int("n_factors");
+        ro.alpha_type = o.get_enum("alpha_type");
+        ro.custom_alpha = o.get_double("custom_alpha");
+        ro.center_points = o.get_int("center_points");
+        ro.replicates = o.get_int("replicates");
+        ro.blocks = o.get_int("blocks");
+        ro.randomize = o.get_bool("randomize");
+        ro.seed = o.seed();
+        ro.factor_names = parse_factor_names(o.request(), ro.k);
+        apply_bounds(o, ro.k, ro.low_vals, ro.high_vals);
+        return finish(ro.kind == "bbd" ? generate_bbd(ro) : generate_ccd(ro), o, job);
     }
 };
 
@@ -213,38 +227,50 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(3, true);
+        CommonOptionSet set;
+        set.max_factors = 10.0;
+        set.blocks = false;
+        set.model_orders = {"auto", "main", "2fi", "special_cubic"};
+        auto opts = common_design_options(set);
+        find_option(opts, "center_points").description = "Extra centroid blends to add.";
         opts.push_back({"design_type", "Mixture Design Type", OptionKind::Enum, "simplex_lattice", 0.0, 0.0, false,
                         {"simplex_lattice", "simplex_centroid"}, "Simplex-Lattice or Simplex-Centroid."});
         opts.push_back({"degree", "Lattice Degree (m)", OptionKind::Int, 2, 1.0, 4.0, true, {}, "Degree for Simplex-Lattice {q, m}."});
         opts.push_back({"augment_axial", "Augment Axial Blends", OptionKind::Bool, false, 0.0, 0.0, false, {}, "Add interior axial check blends."});
         opts.push_back({"include_centroid", "Include Centroid", OptionKind::Bool, true, 0.0, 0.0, false, {}, "Include overall centroid."});
-        opts.push_back({"lower_bounds", "Lower Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional comma-separated lower bounds."});
+        opts.push_back({"lower_bounds", "Lower Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional comma-separated lower bounds; they must add up to less than 1."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        job.report_progress(0.2, "Generating Mixture Design");
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
         MixtureOptions mo;
-        mo.kind = req.option_str("design_type", req.option_str("mixture_type", "simplex_lattice"));
-        mo.q = std::clamp(req.option_int("n_factors", req.option_int("n_components", 3)), 2, 10);
-        mo.degree = std::clamp(req.option_int("degree", 2), 1, 4);
-        mo.augment_axial = req.option_bool("augment_axial", false);
-        mo.include_centroid = req.option_bool("include_centroid", true);
-        mo.replicates = std::clamp(req.option_int("replicates", 1), 1, 10);
-        mo.randomize = req.option_bool("randomize", false);
-        mo.seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        mo.factor_names = parse_factor_names(req, mo.q, "factor_names", "C");
-        mo.lower_bounds = parse_double_list(req.option_str("lower_bounds", ""));
-
-        DesignMatrix dm = generate_mixture(mo);
-        const int eval_order = parse_model_order(req, dm.default_model_order, "model_order");
-        const DesignEvaluation ev = evaluate_design(dm, eval_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        mo.kind = o.get_enum("design_type");
+        mo.q = o.get_int("n_factors");
+        mo.degree = o.get_int("degree");
+        mo.augment_axial = o.get_bool("augment_axial");
+        mo.include_centroid = o.get_bool("include_centroid");
+        mo.center_points = o.get_int("center_points");
+        mo.replicates = o.get_int("replicates");
+        mo.randomize = o.get_bool("randomize");
+        mo.seed = o.seed();
+        mo.factor_names = parse_factor_names(o.request(), mo.q, "factor_names", "C");
+        for (const auto& b : parse_positional_list(o.get_str("lower_bounds"), "Lower bounds")) {
+            mo.lower_bounds.push_back(b.value_or(0.0));
+        }
+        return finish(generate_mixture(mo), o, job);
     }
 };
+
+// Level counts from the "levels" list, or n_factors factors with n_levels levels each
+std::vector<int> read_levels(const OptionReader& o) {
+    std::vector<int> levels = parse_int_list(o.get_str("levels"), "Levels per factor");
+    if (levels.empty()) levels.assign(static_cast<size_t>(o.get_int("n_factors")), o.get_int("n_levels"));
+    for (int l : levels) {
+        if (l < 2 || l > 100) fail("Levels per factor must be between 2 and 100, got " + std::to_string(l) + ".");
+    }
+    return levels;
+}
 
 // ---- 5. Multilevel Factorial (DOE_MULTILEVEL, DOEWIZ_MULTILEVEL_FACTORIAL_DESIGNS) ----
 class MultilevelProc : public DesignProcBase {
@@ -252,33 +278,24 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(3, true);
-        opts.push_back({"levels", "Levels per Factor", OptionKind::String, "2,3,3", 0.0, 0.0, false, {},
-                        "Comma-separated integer level counts per factor."});
-        opts.push_back({"n_levels", "Uniform Levels", OptionKind::Int, 3, 2.0, 6.0, true, {},
-                        "Used if 'levels' string is empty."});
+        CommonOptionSet set;
+        set.min_factors = 1.0;
+        set.max_factors = 12.0;
+        auto opts = common_design_options(set);
+        opts.push_back({"levels", "Levels per Factor", OptionKind::String, "", 0.0, 0.0, false, {},
+                        "Comma-separated level counts, one per factor (e.g. 2,3,3). Overrides the number of factors and uniform levels."});
+        opts.push_back({"n_levels", "Uniform Levels", OptionKind::Int, 3, 2.0, 100.0, true, {},
+                        "Levels of every factor when the list is empty."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        job.report_progress(0.2, "Generating Multilevel Factorial");
-        std::vector<int> levels = parse_int_list(req.option_str("levels", ""));
-        if (levels.empty()) {
-            const int k = std::clamp(req.option_int("n_factors", 3), 2, 6);
-            const int nl = std::clamp(req.option_int("n_levels", 3), 2, 6);
-            levels.assign(static_cast<size_t>(k), nl);
-        }
-        const int reps = std::clamp(req.option_int("replicates", 1), 1, 10);
-        const int blocks = std::clamp(req.option_int("blocks", 1), 1, 8);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        const auto names = parse_factor_names(req, static_cast<int>(levels.size()));
-        DesignMatrix dm = generate_multilevel_factorial(levels, reps, blocks, rnd, seed, names);
-        const int eval_order = parse_model_order(req, 2, "model_order");
-        const DesignEvaluation ev = evaluate_design(dm, eval_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        const std::vector<int> levels = read_levels(o);
+        const auto names = parse_factor_names(o.request(), static_cast<int>(levels.size()));
+        return finish(generate_multilevel_factorial(levels, o.get_int("replicates"), o.get_int("blocks"),
+                                                    o.get_int("center_points"), o.get_bool("randomize"), o.seed(), names),
+                      o, job);
     }
 };
 
@@ -288,28 +305,32 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(1, false);
-        opts.push_back({"n_levels", "Number of Levels", OptionKind::Int, 3, 2.0, 20.0, true, {}, ""});
+        CommonOptionSet set;
+        set.factors = false;
+        set.centers = false;
+        set.model_order = "";
+        auto opts = common_design_options(set);
+        auto& reps = find_option(opts, "replicates");
+        reps.default_value = 0;
+        reps.min_val = 0.0;
+        reps.description = "Runs per treatment, or per treatment in every block when blocked. 0 = 3 without blocks, 1 with blocks.";
+        find_option(opts, "blocks").description = "Number of complete blocks (1 = completely randomized design).";
+        opts.push_back({"n_levels", "Number of Levels", OptionKind::Int, 3, 2.0, 100.0, true, {}, "Used when no level names are given."});
         opts.push_back({"level_names", "Level Names", OptionKind::String, "", 0.0, 0.0, false, {}, "Comma-separated level labels."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const auto names = parse_factor_names(req, 1, "factor_names", "Treatment");
-        std::vector<std::string> lvls = parse_str_list(req.option_str("level_names", ""));
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        const auto names = parse_factor_names(o.request(), 1, "factor_names", "Treatment");
+        std::vector<std::string> lvls = parse_str_list(o.get_str("level_names"));
         if (lvls.empty()) {
-            const int nl = std::clamp(req.option_int("n_levels", 3), 2, 20);
-            for (int i = 0; i < nl; ++i) lvls.push_back("Level_" + std::to_string(i + 1));
+            for (int i = 0; i < o.get_int("n_levels"); ++i) lvls.push_back("Level_" + std::to_string(i + 1));
         }
-        const int reps = std::clamp(req.option_int("replicates", 3), 1, 50);
-        const int blocks = std::clamp(req.option_int("blocks", 1), 1, 20);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        DesignMatrix dm = generate_single_categorical(names[0], lvls, reps, blocks, rnd, seed);
-        const DesignEvaluation ev = evaluate_design(dm, 1);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        const int blocks = o.get_int("blocks");
+        int reps = o.get_int("replicates");
+        if (reps == 0) reps = (blocks > 1) ? 1 : 3;
+        return finish(generate_single_categorical(names[0], lvls, reps, blocks, o.get_bool("randomize"), o.seed()), 1, job);
     }
 };
 
@@ -319,35 +340,31 @@ public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(2, true);
-        opts.push_back({"levels", "Levels per Factor", OptionKind::String, "2,3", 0.0, 0.0, false, {}, ""});
+        CommonOptionSet set;
+        set.default_factors = 2;
+        set.min_factors = 1.0;
+        set.max_factors = 12.0;
+        set.centers = false;
+        set.model_orders = {"auto", "main", "2fi"};
+        auto opts = common_design_options(set);
+        opts.push_back({"levels", "Levels per Factor", OptionKind::String, "", 0.0, 0.0, false, {},
+                        "Comma-separated level counts, one per factor (e.g. 2,3). Overrides the number of factors and uniform levels."});
+        opts.push_back({"n_levels", "Uniform Levels", OptionKind::Int, 2, 2.0, 100.0, true, {},
+                        "Levels of every factor when the list is empty."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        std::vector<int> counts = parse_int_list(req.option_str("levels", ""));
-        if (counts.empty()) {
-            const int k = std::clamp(req.option_int("n_factors", 2), 2, 5);
-            counts.assign(static_cast<size_t>(k), 2);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        const std::vector<int> counts = read_levels(o);
+        const auto names = parse_factor_names(o.request(), static_cast<int>(counts.size()));
+        std::vector<std::vector<std::string>> lvls(counts.size());
+        for (size_t j = 0; j < counts.size(); ++j) {
+            for (int l = 0; l < counts[j]; ++l) lvls[j].push_back(names[j] + "_" + std::to_string(l + 1));
         }
-        const int k = static_cast<int>(counts.size());
-        const auto names = parse_factor_names(req, k);
-        std::vector<std::vector<std::string>> lvls(static_cast<size_t>(k));
-        for (int j = 0; j < k; ++j) {
-            const int nl = std::clamp(counts[static_cast<size_t>(j)], 2, 8);
-            for (int l = 0; l < nl; ++l) {
-                lvls[static_cast<size_t>(j)].push_back(names[static_cast<size_t>(j)] + "_" + std::to_string(l + 1));
-            }
-        }
-        const int reps = std::clamp(req.option_int("replicates", 1), 1, 20);
-        const int blocks = std::clamp(req.option_int("blocks", 1), 1, 8);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        DesignMatrix dm = generate_multi_categorical(names, lvls, reps, blocks, rnd, seed);
-        const DesignEvaluation ev = evaluate_design(dm, parse_model_order(req, 2, "model_order"));
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        return finish(generate_multi_categorical(names, lvls, o.get_int("replicates"), o.get_int("blocks"),
+                                                 o.get_bool("randomize"), o.seed()),
+                      o, job);
     }
 };
 
@@ -358,8 +375,8 @@ public:
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
         return {
-            {"inner_array", "Inner Array (Taguchi)", OptionKind::Enum, "L8", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, ""},
-            {"outer_array", "Outer Array (Taguchi)", OptionKind::Enum, "L4", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, ""},
+            {"inner_array", "Inner Array (Taguchi)", OptionKind::Enum, "L8", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, "Holds at most 3, 7, 4, 11 and 8 factors."},
+            {"outer_array", "Outer Array (Taguchi)", OptionKind::Enum, "L4", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, "Holds at most 3, 7, 4, 11 and 8 factors."},
             {"n_control", "Control Factors", OptionKind::Int, 4, 1.0, 11.0, true, {}, ""},
             {"n_noise", "Noise Factors", OptionKind::Int, 2, 1.0, 11.0, true, {}, ""},
             {"control_names", "Control Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
@@ -369,20 +386,12 @@ public:
         };
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const std::string inner = req.option_str("inner_array", "L8");
-        const std::string outer = req.option_str("outer_array", "L4");
-        const int kc = std::clamp(req.option_int("n_control", 4), 1, 11);
-        const int kn = std::clamp(req.option_int("n_noise", 2), 1, 11);
-        const auto cnames = parse_str_list(req.option_str("control_names", ""));
-        const auto nnames = parse_str_list(req.option_str("noise_names", ""));
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        DesignMatrix dm = generate_inner_outer(inner, outer, kc, kn, rnd, seed, cnames, nnames);
-        const DesignEvaluation ev = evaluate_design(dm, 1);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        return finish(generate_inner_outer(o.get_enum("inner_array"), o.get_enum("outer_array"), o.get_int("n_control"),
+                                           o.get_int("n_noise"), o.get_bool("randomize"), o.seed(),
+                                           parse_str_list(o.get_str("control_names")), parse_str_list(o.get_str("noise_names"))),
+                      1, job);
     }
 };
 
@@ -394,27 +403,46 @@ public:
     [[nodiscard]] std::vector<OptionSpec> options() const override {
         return {
             {"structure", "Design Structure", OptionKind::Enum, "nested", 0.0, 0.0, false, {"nested", "staggered", "crossed"}, ""},
-            {"levels", "Levels per Stage", OptionKind::String, "4,3,2", 0.0, 0.0, false, {}, ""},
-            {"replicates", "Replicates per Cell", OptionKind::Int, 2, 1.0, 20.0, true, {}, ""},
+            {"levels", "Levels per Stage", OptionKind::String, "4,3,2", 0.0, 0.0, false, {}, "Comma-separated level counts, top stage first."},
+            {"replicates", "Replicates per Cell", OptionKind::Int, 2, 1.0, 50.0, true, {}, "Runs at each combination (1 = unreplicated)."},
             {"factor_names", "Stage/Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
             {"randomize", "Randomize Run Order", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
             {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
         };
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const std::string st = req.option_str("structure", "nested");
-        std::vector<int> levels = parse_int_list(req.option_str("levels", "4,3,2"));
-        if (levels.empty()) levels = {4, 3, 2};
-        const int reps = std::clamp(req.option_int("replicates", 2), 1, 20);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        const auto names = parse_factor_names(req, static_cast<int>(levels.size()), "factor_names", "Stage");
-        DesignMatrix dm = generate_variance_component(st, levels, reps, rnd, seed, names);
-        const DesignEvaluation ev = evaluate_design(dm, 1);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        const std::vector<int> levels = parse_int_list(o.get_str("levels"), "Levels per stage");
+        if (levels.empty()) fail("Levels per stage are required, for example 4,3,2.");
+        const auto names = parse_factor_names(o.request(), static_cast<int>(levels.size()), "factor_names", "Stage");
+        const DesignMatrix dm = generate_variance_component(o.get_enum("structure"), levels, o.get_int("replicates"),
+                                                            o.get_bool("randomize"), o.seed(), names);
+        ProcedureOutput out = finish(dm, 1, job);
+        if (dm.nested) {
+            // Degrees of freedom: distinct groups at each stage minus those of the stage above
+            st::engine::TableOutput t;
+            t.key = "stage_df";
+            t.title = "Degrees of Freedom by Stage";
+            t.headers = {"Stage", "Groups", "DF"};
+            int above = 1;
+            for (int j = 0; j < dm.n_factors(); ++j) {
+                const int groups = static_cast<int>(dm.cat_levels[static_cast<size_t>(j)].size());
+                t.rows.push_back({dm.factor_names[static_cast<size_t>(j)], static_cast<int64_t>(groups), static_cast<int64_t>(groups - above)});
+                out.scalars["df_stage_" + std::to_string(j + 1)] = groups - above;
+                above = groups;
+            }
+            t.rows.push_back({std::string("Residual"), static_cast<int64_t>(dm.n_runs()), static_cast<int64_t>(dm.n_runs() - above)});
+            out.tables.push_back(std::move(t));
+        }
+        return out;
+    }
+
+public:
+    [[nodiscard]] std::vector<OutputPaneSpec> outputs() const override {
+        auto outs = common_design_outputs();
+        outs.push_back({"stage_df", "Degrees of Freedom by Stage", OutputKind::Table, true, {}});
+        return outs;
     }
 };
 
@@ -433,17 +461,11 @@ public:
         };
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const int q = std::clamp(req.option_int("n_components", 3), 2, 6);
-        const int deg = std::clamp(req.option_int("degree", 2), 1, 3);
-        const int kp = std::clamp(req.option_int("n_process", 2), 1, 4);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        DesignMatrix dm = generate_process_mixture(q, deg, kp, rnd, seed);
-        const DesignEvaluation ev = evaluate_design(dm, 1);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        return finish(generate_process_mixture(o.get_int("n_components"), o.get_int("degree"), o.get_int("n_process"),
+                                               o.get_bool("randomize"), o.seed()),
+                      0, job);
     }
 };
 
@@ -456,28 +478,37 @@ public:
         return {
             {"n_quant", "Quantitative Factors", OptionKind::Int, 2, 1.0, 5.0, true, {}, ""},
             {"quant_levels", "Levels per Quantitative Factor", OptionKind::Int, 2, 2.0, 3.0, true, {}, ""},
-            {"cat_levels", "Categorical Level Names", OptionKind::String, "TypeA,TypeB", 0.0, 0.0, false, {}, ""},
-            {"replicates", "Replicates", OptionKind::Int, 1, 1.0, 10.0, true, {}, ""},
+            {"cat_levels", "Categorical Level Names", OptionKind::String, "TypeA,TypeB", 0.0, 0.0, false, {}, "At least two names."},
+            {"replicates", "Replicates", OptionKind::Int, 1, 1.0, 50.0, true, {}, ""},
             {"randomize", "Randomize Run Order", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
             {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
         };
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const int kq = std::clamp(req.option_int("n_quant", 2), 1, 5);
-        const int ql = std::clamp(req.option_int("quant_levels", 2), 2, 3);
-        std::vector<std::string> clvls = parse_str_list(req.option_str("cat_levels", "TypeA,TypeB"));
-        if (clvls.size() < 2) clvls = {"TypeA", "TypeB"};
-        const int reps = std::clamp(req.option_int("replicates", 1), 1, 10);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        DesignMatrix dm = generate_quant_cat(kq, ql, {"Category"}, {clvls}, reps, rnd, seed);
-        const DesignEvaluation ev = evaluate_design(dm, 2);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook&, const OptionReader& o, JobContext& job) const override {
+        return finish(generate_quant_cat(o.get_int("n_quant"), o.get_int("quant_levels"), {"Category"},
+                                         {parse_str_list(o.get_str("cat_levels"))}, o.get_int("replicates"),
+                                         o.get_bool("randomize"), o.seed()),
+                      2, job);
     }
 };
+
+std::vector<OptionSpec> multiresponse_options() {
+    return {
+        {"model_order", "Model Order", OptionKind::Enum, "2fi", 0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
+        {"goal", "Goal(s)", OptionKind::String, "maximize", 0.0, 0.0, false, {}, "Comma-separated, one per response or one for all: maximize, minimize, target, range."},
+        {"low", "Low Bound(s)", OptionKind::String, "", 0.0, 0.0, false, {}, "One value per response; leave an entry blank for the default (e.g. ,15)."},
+        {"target", "Target(s)", OptionKind::String, "", 0.0, 0.0, false, {}, "One value per response; leave an entry blank for the default."},
+        {"high", "High Bound(s)", OptionKind::String, "", 0.0, 0.0, false, {}, "One value per response; leave an entry blank for the default."},
+        {"weight", "Shape Weight(s)", OptionKind::String, "", 0.0, 0.0, false, {}, "Positive exponent per response (default 1)."},
+        {"importance", "Importance(s)", OptionKind::String, "", 0.0, 0.0, false, {}, "Positive importance per response (default 1)."},
+        {"goals", "Goals (JSON, scripts only)", OptionKind::String, nullptr, 0.0, 0.0, false, {}, "Array with one object per response: goal, low, target, high, weight, importance. Overrides the lists above."},
+        {"is_mixture", "Mixture Space", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
+        {"search_samples", "Search Samples", OptionKind::Int, 600, 100.0, 5000.0, true, {}, ""},
+        {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
+    };
+}
 
 // ---- 12. Computer-Generated / Alias-Optimal / Optimize Design ----
 class OptimalDesignProc : public DesignProcBase {
@@ -487,46 +518,62 @@ public:
           default_criterion_(std::move(default_criterion)),
           default_model_order_(default_model_order) {}
 
-    [[nodiscard]] std::vector<OptionSpec> options() const override {
+    [[nodiscard]] std::vector<InputFieldSpec> inputs() const override {
+        if (meta_.id != "DOEOPTIMIZE") return {};
         return {
-            {"criterion", "Optimality Criterion", OptionKind::Enum, default_criterion_, 0.0, 0.0, false,
-             {"D", "alias", "A", "I", "G"}, "Optimality criterion for Fedorov exchange."},
-            {"n_factors", "Number of Factors", OptionKind::Int, 4, 2.0, 12.0, true, {}, ""},
-            {"n_runs", "Target Run Count (N)", OptionKind::Int, 14, 3.0, 120.0, true, {}, ""},
-            {"model_order", "Model Order", OptionKind::Enum, default_model_order_ == 1 ? "main" : (default_model_order_ == 3 ? "quadratic" : "2fi"),
-             0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
-            {"levels_per_factor", "Candidate Levels", OptionKind::Int, 3, 2.0, 3.0, true, {}, ""},
-            {"is_mixture", "Mixture Space", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
-            {"n_tries", "Random Restarts", OptionKind::Int, 8, 1.0, 30.0, true, {}, ""},
-            {"alias_weight", "Alias Tradeoff Weight", OptionKind::Double, 0.5, 0.0, 1.0, true, {}, ""},
-            {"factor_names", "Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
+            {"Y", "Response Columns (to optimize responses)", InputKind::NumericColumnList, false, "With factors: optimizes the responses instead of building a design.", ""},
+            {"Factors", "Factor Columns (to optimize responses)", InputKind::AnyColumnList, false, "Factor columns of the experiment behind the responses.", ""}
         };
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        // For DOEOPTIMIZE: if user supplied Y & Factors columns, run response optimization
-        if (meta_.id == "DOEOPTIMIZE" && !req.input_str("Y").empty() && !req.input_str("Factors").empty()) {
-            return run_doe_multiresponse(databook, req, job);
+    [[nodiscard]] std::vector<OptionSpec> options() const override {
+        std::vector<OptionSpec> opts = {
+            {"criterion", "Optimality Criterion", OptionKind::Enum, default_criterion_, 0.0, 0.0, false,
+             {"D", "alias", "A", "I", "G"}, "D: determinant; A: average coefficient variance; I / G: average / largest prediction variance over the region."},
+            {"n_factors", "Number of Factors", OptionKind::Int, 4, 2.0, 12.0, true, {}, ""},
+            {"n_runs", "Target Run Count (N)", OptionKind::Int, 14, 3.0, 500.0, true, {}, "Raised (with a warning) when the model has more terms."},
+            {"model_order", "Model Order", OptionKind::Enum, default_model_order_ == 1 ? "main" : "2fi",
+             0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
+            {"levels_per_factor", "Candidate Levels", OptionKind::Int, 3, 2.0, 3.0, true, {}, ""},
+            {"is_mixture", "Mixture Space", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
+            {"n_tries", "Random Restarts", OptionKind::Int, 8, 1.0, 100.0, true, {}, ""},
+            {"alias_weight", "Alias Tradeoff Weight", OptionKind::Double, 0.5, 0.0, 1.0, true, {}, ""},
+            {"factor_names", "Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
+            {"low_vals", "Low Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, "Comma-separated low value per factor; blank entries mean -1."},
+            {"high_vals", "High Factor Bounds", OptionKind::String, "", 0.0, 0.0, false, {}, "Comma-separated high value per factor; blank entries mean +1."},
+            {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
+        };
+        if (meta_.id == "DOEOPTIMIZE") {
+            for (auto& extra : multiresponse_options()) {
+                const bool known = std::any_of(opts.begin(), opts.end(), [&](const OptionSpec& s) { return s.key == extra.key; });
+                if (!known) opts.push_back(std::move(extra));
+            }
         }
-        job.report_progress(0.15, "Running optimal design exchange search");
-        OptimalOptions oo;
-        oo.criterion = req.option_str("criterion", default_criterion_);
-        oo.k = std::clamp(req.option_int("n_factors", 4), 2, 12);
-        oo.model_order = parse_model_order(req, default_model_order_, "model_order");
-        oo.n_runs = std::clamp(req.option_int("n_runs", 14), 3, 120);
-        oo.levels_per_factor = std::clamp(req.option_int("levels_per_factor", 3), 2, 3);
-        oo.is_mixture = req.option_bool("is_mixture", false);
-        oo.n_tries = std::clamp(req.option_int("n_tries", 8), 1, 30);
-        oo.alias_weight = std::clamp(req.option_double("alias_weight", 0.5), 0.0, 1.0);
-        oo.seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        oo.factor_names = parse_factor_names(req, oo.k);
-        apply_bounds(req, oo.k, oo.low_vals, oo.high_vals);
+        return opts;
+    }
 
-        DesignMatrix dm = generate_optimal_design(oo);
-        const DesignEvaluation ev = evaluate_design(dm, oo.model_order);
-        job.report_progress(1.0, "Completed " + meta_.id);
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+protected:
+    Result<ProcedureOutput> generate(const DataBook& databook, const OptionReader& o, JobContext& job) const override {
+        // For DOEOPTIMIZE: if user supplied Y & Factors columns, run response optimization
+        if (meta_.id == "DOEOPTIMIZE") {
+            const bool has_y = !o.request().input_str("Y").empty();
+            const bool has_x = !o.request().input_str("Factors").empty();
+            if (has_y && has_x) return run_doe_multiresponse(databook, o, job);
+            if (has_y) fail("Optimizing responses also needs the factor columns.");
+        }
+        OptimalOptions oo;
+        oo.criterion = o.get_enum("criterion");
+        oo.k = o.get_int("n_factors");
+        oo.model_order = model_order_from(o.get_enum("model_order"));
+        oo.n_runs = o.get_int("n_runs");
+        oo.levels_per_factor = o.get_int("levels_per_factor");
+        oo.is_mixture = o.get_bool("is_mixture");
+        oo.n_tries = o.get_int("n_tries");
+        oo.alias_weight = o.get_double("alias_weight");
+        oo.seed = o.seed();
+        oo.factor_names = parse_factor_names(o.request(), oo.k);
+        apply_bounds(o, oo.k, oo.low_vals, oo.high_vals);
+        return finish(generate_optimal_design(oo, &job), oo.model_order, job);
     }
 
 private:
@@ -535,73 +582,128 @@ private:
 };
 
 // ---- 13. DOEWIZARD Dispatcher ----
+// Runs the dedicated procedure of the chosen class, so every option means the same thing in both.
 class DoeWizardProc : public DesignProcBase {
 public:
     using DesignProcBase::DesignProcBase;
 
     [[nodiscard]] std::vector<OptionSpec> options() const override {
-        auto opts = common_design_options(4, true);
+        CommonOptionSet set;
+        set.default_factors = 4;
+        set.max_factors = 24.0;
+        set.bounds = true;
+        set.model_orders = {"auto", "main", "2fi", "quadratic", "special_cubic"};
+        auto opts = common_design_options(set);
+        find_option(opts, "n_factors").description =
+            "Factors; mixture components, control factors, nested stages or quantitative factors for those classes. Not used by single_cat.";
+        for (const char* key : {"center_points", "replicates"}) {
+            auto& sp = find_option(opts, key);
+            sp.default_value = 0;
+            sp.min_val = 0.0;
+            sp.description = "0 = the default of the chosen design class.";
+        }
         opts.push_back({"design_type", "Wizard Design Class", OptionKind::Enum, "screening", 0.0, 0.0, false,
                         {"screening", "dsd", "plackett_burman", "rsm_ccd", "rsm_bbd", "mixture_lattice",
                          "mixture_centroid", "multilevel", "single_cat", "multi_cat", "inner_outer",
-                         "varcomp", "process_mixture", "quant_cat", "d_optimal", "alias_optimal"}, ""});
+                         "varcomp", "process_mixture", "quant_cat", "d_optimal", "alias_optimal"},
+                        "Screening gives a full factorial up to 4 factors and the smallest resolution IV+ fraction above."});
+        opts.push_back({"fraction_p", "Fraction Power (screening)", OptionKind::Int, 0, 0.0, 18.0, true, {}, "0 = automatic."});
+        opts.push_back({"alpha_type", "Axial Distance Type (CCD)", OptionKind::Enum, "rotatable", 0.0, 0.0, false,
+                        {"rotatable", "face", "spherical", "custom"}, ""});
+        opts.push_back({"custom_alpha", "Custom Alpha (CCD)", OptionKind::Double, 1.5, 0.1, 5.0, true, {}, ""});
+        opts.push_back({"degree", "Lattice Degree (mixture)", OptionKind::Int, 2, 1.0, 4.0, true, {}, ""});
+        opts.push_back({"lower_bounds", "Lower Bounds (mixture)", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
+        opts.push_back({"levels", "Levels per Factor (multilevel, multi_cat, varcomp)", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
+        opts.push_back({"n_levels", "Uniform Levels", OptionKind::Int, 0, 0.0, 100.0, true, {}, "0 = the default of the chosen design class."});
+        opts.push_back({"level_names", "Level Names (single_cat)", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
+        opts.push_back({"cat_levels", "Categorical Level Names (quant_cat)", OptionKind::String, "", 0.0, 0.0, false, {}, ""});
+        opts.push_back({"inner_array", "Inner Array", OptionKind::Enum, "L8", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, ""});
+        opts.push_back({"outer_array", "Outer Array", OptionKind::Enum, "L4", 0.0, 0.0, false, {"L4", "L8", "L9", "L12", "L18"}, ""});
+        opts.push_back({"n_noise", "Noise Factors (inner_outer)", OptionKind::Int, 2, 1.0, 11.0, true, {}, ""});
+        opts.push_back({"structure", "Structure (varcomp)", OptionKind::Enum, "nested", 0.0, 0.0, false, {"nested", "staggered", "crossed"}, ""});
+        opts.push_back({"n_process", "Process Factors (process_mixture)", OptionKind::Int, 2, 1.0, 4.0, true, {}, ""});
+        opts.push_back({"n_runs", "Runs (optimal designs)", OptionKind::Int, 0, 0.0, 500.0, true, {}, "0 = automatic."});
         return opts;
     }
 
-    Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        (void)databook;
-        const std::string dt = lower_copy(req.option_str("design_type", "screening"));
-        const int k = std::clamp(req.option_int("n_factors", 4), 2, 23);
-        const bool rnd = req.option_bool("randomize", false);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("seed", 42)));
-        const int cp = std::clamp(req.option_int("center_points", 0), 0, 30);
-        const auto names = parse_factor_names(req, k);
+protected:
+    Result<ProcedureOutput> generate(const DataBook& databook, const OptionReader& o, JobContext& job) const override {
+        const std::string dt = o.get_enum("design_type");
+        const int k = o.get_int("n_factors");
 
-        DesignMatrix dm;
-        if (dt == "dsd") {
-            dm = generate_dsd(std::max(4, k), cp, rnd, seed, names);
-        } else if (dt == "plackett_burman") {
-            dm = generate_plackett_burman(k, cp, rnd, seed, names);
-        } else if (dt == "rsm_ccd" || dt == "ccd") {
-            RsmOptions ro; ro.k = k; ro.center_points = std::max(3, cp); ro.randomize = rnd; ro.seed = seed; ro.factor_names = names;
-            dm = generate_ccd(ro);
-        } else if (dt == "rsm_bbd" || dt == "bbd") {
-            RsmOptions ro; ro.kind = "bbd"; ro.k = std::max(3, k); ro.center_points = std::max(3, cp); ro.randomize = rnd; ro.seed = seed; ro.factor_names = names;
-            dm = generate_bbd(ro);
-        } else if (dt == "mixture_lattice" || dt == "mixture") {
-            MixtureOptions mo; mo.q = k; mo.randomize = rnd; mo.seed = seed; mo.factor_names = names;
-            dm = generate_mixture(mo);
-        } else if (dt == "mixture_centroid") {
-            MixtureOptions mo; mo.kind = "simplex_centroid"; mo.q = k; mo.randomize = rnd; mo.seed = seed; mo.factor_names = names;
-            dm = generate_mixture(mo);
+        std::unique_ptr<IProcedure> target;
+        nlohmann::json fixed = nlohmann::json::object();  // options this class sets itself
+        std::string factor_key = "n_factors";
+        if (dt == "screening" || dt == "dsd" || dt == "plackett_burman") {
+            target = std::make_unique<ScreeningDesignProc>(meta_);
+            fixed["design_type"] = (dt != "screening") ? dt : (k <= 4 && o.get_int("fraction_p") == 0 ? "full_factorial" : "fractional");
+            if (dt == "dsd") target = std::make_unique<DsdProc>(meta_);
+        } else if (dt == "rsm_ccd" || dt == "rsm_bbd") {
+            target = std::make_unique<RsmProc>(meta_);
+            fixed["design_type"] = (dt == "rsm_ccd") ? "ccd" : "bbd";
+        } else if (dt == "mixture_lattice" || dt == "mixture_centroid") {
+            target = std::make_unique<MixtureProc>(meta_);
+            fixed["design_type"] = (dt == "mixture_lattice") ? "simplex_lattice" : "simplex_centroid";
         } else if (dt == "multilevel") {
-            std::vector<int> lvls(static_cast<size_t>(std::min(k, 4)), 3);
-            dm = generate_multilevel_factorial(lvls, 1, 1, rnd, seed, names);
+            target = std::make_unique<MultilevelProc>(meta_);
         } else if (dt == "single_cat") {
-            dm = generate_single_categorical(names[0], {"L1", "L2", "L3"}, 3, 1, rnd, seed);
+            target = std::make_unique<SingleCatProc>(meta_);
+            factor_key.clear();
         } else if (dt == "multi_cat") {
-            dm = generate_multi_categorical({"A", "B"}, {{"A1", "A2"}, {"B1", "B2", "B3"}}, 1, 1, rnd, seed);
+            target = std::make_unique<MultiCatProc>(meta_);
         } else if (dt == "inner_outer") {
-            dm = generate_inner_outer("L8", "L4", std::min(k, 4), 2, rnd, seed);
+            target = std::make_unique<InnerOuterProc>(meta_);
+            factor_key = "n_control";
         } else if (dt == "varcomp") {
-            dm = generate_variance_component("nested", {4, 3, 2}, 2, rnd, seed);
+            target = std::make_unique<VarCompProc>(meta_);
+            factor_key.clear();
+            if (o.get_str("levels").empty()) {
+                std::string lv = "4";
+                for (int j = 1; j < k; ++j) lv += (j == 1) ? ",3" : ",2";
+                fixed["levels"] = lv;
+            }
         } else if (dt == "process_mixture") {
-            dm = generate_process_mixture(3, 2, 2, rnd, seed);
+            target = std::make_unique<ProcessMixtureProc>(meta_);
+            factor_key = "n_components";
         } else if (dt == "quant_cat") {
-            dm = generate_quant_cat(2, 2, {"Category"}, {{"TypeA", "TypeB"}}, 1, rnd, seed);
-        } else if (dt == "d_optimal") {
-            OptimalOptions oo; oo.criterion = "D"; oo.k = k; oo.n_runs = k * 3 + 2; oo.seed = seed; oo.factor_names = names;
-            dm = generate_optimal_design(oo);
-        } else if (dt == "alias_optimal") {
-            OptimalOptions oo; oo.criterion = "alias"; oo.k = k; oo.model_order = 1; oo.n_runs = k * 2 + 4; oo.seed = seed; oo.factor_names = names;
-            dm = generate_optimal_design(oo);
+            target = std::make_unique<QuantCatProc>(meta_);
+            factor_key = "n_quant";
         } else {
-            FactorialOptions fo; fo.k = k; fo.p = (k >= 5 ? 1 : 0); fo.center_points = cp; fo.randomize = rnd; fo.seed = seed; fo.factor_names = names;
-            dm = generate_factorial_2level(fo);
+            const bool alias = dt == "alias_optimal";
+            target = std::make_unique<OptimalDesignProc>(meta_, alias ? "alias" : "D", alias ? 1 : 2);
+            if (o.get_int("n_runs") == 0) {
+                // Model terms plus a few runs for error; main effects only for alias-optimal designs
+                const std::string mo = o.get_enum("model_order");
+                const int order = (mo == "auto") ? (alias ? 1 : 2) : model_order_from(mo);
+                const int terms = 1 + k + (order >= 2 ? k * (k - 1) / 2 : 0) + (order >= 3 ? k : 0);
+                fixed["n_runs"] = terms + (alias ? std::max(3, k) : 5);
+            }
         }
-        const DesignEvaluation ev = evaluate_design(dm, parse_model_order(req, dm.default_model_order, "model_order"));
-        job.report_progress(1.0, "Completed DOEWIZARD");
-        return build_design_output(meta_.id, meta_.display_name, dm, ev);
+        if (!factor_key.empty()) fixed[factor_key] = k;
+
+        // Forward what differs from the wizard's own defaults; report what the class cannot use.
+        ProcedureRequest sub = o.request();
+        sub.options = nlohmann::json::object();
+        std::vector<std::string> unused;
+        const auto accepted = target->options();
+        for (const auto& sp : options()) {
+            const auto it = o.request().options.find(sp.key);
+            if (it == o.request().options.end() || it->is_null() || sp.key == "design_type" || sp.key == "n_factors") continue;
+            if (*it == sp.default_value) continue;
+            const bool ok = std::any_of(accepted.begin(), accepted.end(), [&](const OptionSpec& a) { return a.key == sp.key; });
+            if (ok) sub.options[sp.key] = *it;
+            else unused.push_back(sp.label);
+        }
+        sub.options.update(fixed);
+
+        auto res = target->run(databook, sub, job);
+        if (res && !unused.empty()) {
+            std::string msg = "Not used by design class '" + dt + "': ";
+            for (size_t i = 0; i < unused.size(); ++i) msg += (i > 0 ? ", " : "") + unused[i];
+            res->warnings.push_back(msg + ".");
+            res->alert_status = "warning";
+        }
+        return res;
     }
 };
 
@@ -616,12 +718,13 @@ public:
     [[nodiscard]] std::vector<InputFieldSpec> inputs() const override {
         return {
             {"Y", "Response Column", InputKind::NumericColumn, true, "Response variable column.", ""},
-            {"Factors", "Factor Columns", InputKind::AnyColumnList, true, "Numeric or categorical factor columns.", ""}
+            {"Factors", "Factor Columns", InputKind::AnyColumnList, true, "Numeric or categorical factor columns.", ""},
+            {"Block", "Block Column", InputKind::AnyColumn, false, "Optional blocks; their effects are removed before testing the factors.", ""}
         };
     }
     [[nodiscard]] std::vector<OptionSpec> options() const override {
         return {
-            {"model_order", "Model Order", OptionKind::Enum, "2fi", 0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
+            {"model_order", "Model Order", OptionKind::Enum, "2fi", 0.0, 0.0, false, {"main", "2fi", "quadratic", "full"}, "Terms that are aliased in the design are dropped and listed."},
             {"code_factors", "Code Numeric Factors [-1, +1]", OptionKind::Bool, true, 0.0, 0.0, false, {}, ""},
             {"is_mixture", "Mixture Model (Scheffe)", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
             {"alpha", "Significance Level (alpha)", OptionKind::Double, 0.05, 0.001, 0.25, true, {}, ""}
@@ -631,6 +734,7 @@ public:
         return {
             {"model_summary", "Model Summary", OutputKind::Table, true, {}},
             {"anova", "ANOVA Table", OutputKind::Table, true, {}},
+            {"alias_structure", "Aliased Terms", OutputKind::Table, true, {}},
             {"coefficients", "Estimated Effects & Coefficients", OutputKind::Table, true, {}},
             {"residuals_table", "Residuals Diagnostics", OutputKind::Table, true, {}},
             {"pareto_effects", "Standardized Pareto Chart", OutputKind::Plot, true, {}},
@@ -651,7 +755,7 @@ public:
         };
     }
     Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        return run_doe_fit(databook, req, job);
+        return guard_run([&] { return run_doe_fit(databook, OptionReader(options(), req), job); });
     }
 };
 
@@ -665,23 +769,10 @@ public:
     [[nodiscard]] std::vector<InputFieldSpec> inputs() const override {
         return {
             {"Y", "Response Columns", InputKind::NumericColumnList, true, "One or more numeric response columns.", ""},
-            {"Factors", "Factor Columns", InputKind::NumericColumnList, true, "Numeric design factor columns.", ""}
+            {"Factors", "Factor Columns", InputKind::AnyColumnList, true, "Numeric or categorical design factor columns.", ""}
         };
     }
-    [[nodiscard]] std::vector<OptionSpec> options() const override {
-        return {
-            {"model_order", "Model Order", OptionKind::Enum, "2fi", 0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
-            {"goal", "Goal(s)", OptionKind::String, "maximize", 0.0, 0.0, false, {}, "Comma-separated: maximize, minimize, target, range."},
-            {"low", "Low Bound(s)", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"target", "Target(s)", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"high", "High Bound(s)", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"weight", "Shape Weight(s)", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"importance", "Importance(s)", OptionKind::String, "", 0.0, 0.0, false, {}, ""},
-            {"is_mixture", "Mixture Space", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""},
-            {"search_samples", "Search Samples", OptionKind::Int, 600, 100.0, 5000.0, true, {}, ""},
-            {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
-        };
-    }
+    [[nodiscard]] std::vector<OptionSpec> options() const override { return multiresponse_options(); }
     [[nodiscard]] std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"desirability_goals", "Response Goals", OutputKind::Table, true, {}},
@@ -692,7 +783,7 @@ public:
         };
     }
     Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        return run_doe_multiresponse(databook, req, job);
+        return guard_run([&] { return run_doe_multiresponse(databook, OptionReader(options(), req), job); });
     }
 };
 
@@ -716,10 +807,11 @@ public:
              {"rotatable", "face", "spherical", "custom"}, ""},
             {"alpha", "Custom Alpha", OptionKind::Double, 1.5, 0.1, 5.0, true, {}, ""},
             {"center_points", "Center Points to Add", OptionKind::Int, 4, 1.0, 50.0, true, {}, ""},
-            {"foldover_factor", "Factor Index to Preserve (Single Fold-Over)", OptionKind::Int, 0, 0.0, 20.0, true, {}, ""},
+            {"foldover_factor", "Factor to Clear (Single Fold-Over)", OptionKind::Int, 0, 0.0, 22.0, true, {}, "Zero-based position of the one factor whose signs are switched in the added runs."},
             {"n_add", "Optimal Runs to Add", OptionKind::Int, 4, 1.0, 50.0, true, {}, ""},
             {"n_factors", "Fallback Factors (if no columns)", OptionKind::Int, 4, 2.0, 10.0, true, {}, ""},
-            {"model_order", "Evaluation Model Order", OptionKind::Enum, "2fi", 0.0, 0.0, false, {"main", "2fi", "quadratic"}, ""},
+            {"factor_names", "Fallback Factor Names", OptionKind::String, "", 0.0, 0.0, false, {}, "Used only when no factor columns are given."},
+            {"model_order", "Evaluation Model Order", OptionKind::Enum, "auto", 0.0, 0.0, false, {"auto", "main", "2fi", "quadratic"}, "auto: quadratic for axial points, otherwise main effects + interactions."},
             {"seed", "Random Seed", OptionKind::Int, 42, 0.0, 1e9, true, {}, ""}
         };
     }
@@ -730,7 +822,7 @@ public:
     }
     [[nodiscard]] std::vector<SaveItemSpec> save_items() const override { return design_save_items(); }
     Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        return run_doe_augment(databook, req, job);
+        return guard_run([&] { return run_doe_augment(databook, OptionReader(options(), req), job); });
     }
 };
 
@@ -755,7 +847,7 @@ public:
         };
     }
     Result<ProcedureOutput> run(const DataBook& databook, const ProcedureRequest& req, JobContext& job) const override {
-        return run_screening_select(databook, req, job);
+        return guard_run([&] { return run_screening_select(databook, OptionReader(options(), req), job); });
     }
 };
 

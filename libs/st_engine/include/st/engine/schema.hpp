@@ -41,6 +41,8 @@ enum class OptionKind : uint8_t {
     Enum
 };
 
+// default_value is the effective default: the engine fills it in when the caller omits the
+// option. A null default means "unset / automatic" and is never filled in.
 struct OptionSpec {
     std::string key;
     std::string label;
@@ -51,6 +53,7 @@ struct OptionSpec {
     bool has_bounds{false};
     std::vector<std::string> enum_choices;
     std::string description;
+    bool required{false};      // no usable default: must be supplied by the caller
 };
 
 enum class OutputKind : uint8_t {

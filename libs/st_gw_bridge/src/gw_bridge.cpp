@@ -257,8 +257,20 @@ void write_f64_le(std::byte* p, double d) noexcept {
     return {};
 }
 
+// json::dump throws on text that is not UTF-8.
+[[nodiscard]] Result<std::string> dump_json(const json& j, int indent = -1) {
+    try {
+        return j.dump(indent);
+    } catch (const json::exception& e) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "A name in the datasheet is not valid UTF-8 text", e.what());
+    }
+}
+
 [[nodiscard]] Result<void> write_json_atomic(const fs::path& path, const json& j) {
-    const std::string text = j.dump(2) + "\n";
+    auto dumped = dump_json(j, 2);
+    if (!dumped) return dumped.error();
+    const std::string text = *dumped + "\n";
     return write_bytes_atomic(path, std::as_bytes(std::span<const char>(text.data(), text.size())));
 }
 
@@ -306,6 +318,15 @@ void write_f64_le(std::byte* p, double d) noexcept {
                           "Expected finite number or null for " + std::string(ctx));
     }
     return j.get<double>();
+}
+
+// Integer that does not wrap: values beyond the int64 range saturate.
+[[nodiscard]] std::int64_t to_int64(const json& j) {
+    if (j.is_number_unsigned()) {
+        constexpr auto top = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+        return static_cast<std::int64_t>((std::min)(j.get<std::uint64_t>(), top));
+    }
+    return j.get<std::int64_t>();
 }
 
 [[nodiscard]] std::optional<ColumnRole> role_from_name(std::string_view name) noexcept {
@@ -384,7 +405,7 @@ struct ParsedHeader {
         return make_error(ErrorCode::ParseError,
                           "project.json missing integer 'version' field");
     }
-    const int ver = ver_it->get<int>();
+    const std::int64_t ver = to_int64(*ver_it);
     if (ver < 1) {
         return make_error(ErrorCode::ParseError,
                           "project.json format version must be >= 1");
@@ -398,7 +419,7 @@ struct ParsedHeader {
     }
 
     ParsedHeader h;
-    h.version = ver;
+    h.version = static_cast<int>(ver);  // 1 <= ver <= kGwprojFormatVersion
     if (auto it = j.find("name"); it != j.end() && it->is_string()) {
         h.name = it->get<std::string>();
     }
@@ -502,7 +523,12 @@ struct ParsedHeader {
                 return make_error(ErrorCode::ParseError,
                                   std::string("transform_table '") + key + ".option' is not an integer");
             }
-            tail.option = opt_it->get<int>();
+            const std::int64_t option = to_int64(*opt_it);
+            if (option < (std::numeric_limits<int>::min)() || option > (std::numeric_limits<int>::max)()) {
+                return make_error(ErrorCode::ParseError,
+                                  std::string("transform_table '") + key + ".option' is out of range");
+            }
+            tail.option = static_cast<int>(option);
         }
         if (auto prm_it = it->find("param"); prm_it != it->end()) {
             auto prm = decode_number(*prm_it, std::string(key) + ".param");
@@ -699,7 +725,7 @@ struct ParsedHeader {
                 const json& tobj = obj_it->second;
                 if (auto sv_it = tobj.find("schema_version");
                     sv_it != tobj.end() && sv_it->is_number_integer()) {
-                    if (sv_it->get<int>() > kTransformSchemaVersion) {
+                    if (to_int64(*sv_it) > kTransformSchemaVersion) {
                         return make_error(ErrorCode::UnsupportedFormat,
                                           "transform_table schema version is newer than supported",
                                           "gw.persist.newer_object_schema");
@@ -727,11 +753,39 @@ struct ParsedHeader {
     return {};
 }
 
-}  // namespace
+// project.json is rewritten from scratch and the workbench deletes files of objects that
+// are no longer listed, so an export may only replace a project that holds nothing but the
+// same exported datasheet.
+[[nodiscard]] Result<void> check_export_target(const fs::path& gwproj_dir,
+                                               const std::string& dataset_uuid,
+                                               const std::vector<std::string>& transform_uuids) {
+    std::error_code ec;
+    if (!fs::exists(gwproj_dir / "project.json", ec) && !ec) return {};
+    const auto refuse = [&](const std::string& why) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "The project folder already exists and " + why +
+                              ". Export to a new folder instead: " + path_to_utf8(gwproj_dir));
+    };
+    const auto existing = load_project_header(gwproj_dir);
+    if (!existing) return refuse("its project.json cannot be read (" + existing.error().message + ")");
+    if (existing->app != kAppName) return refuse("was not created by StatStudio");
+    for (const auto& id : existing->objects) {
+        if (id != dataset_uuid &&
+            std::find(transform_uuids.begin(), transform_uuids.end(), id) == transform_uuids.end()) {
+            return refuse("contains other objects, which the export would remove");
+        }
+    }
+    return {};
+}
 
-// ---- Public API ---------------------------------------------------------------------
+// ---- .gwcol reader ------------------------------------------------------------------
 
-Result<Datasheet> read_gwcol(const fs::path& path) {
+struct GwcolContent {
+    Datasheet sheet;
+    json header;
+};
+
+[[nodiscard]] Result<GwcolContent> read_gwcol_content(const fs::path& path) {
     auto bytes_res = read_all_bytes(path);
     if (!bytes_res) return bytes_res.error();
     const auto& bytes = *bytes_res;
@@ -778,7 +832,7 @@ Result<Datasheet> read_gwcol(const fs::path& path) {
 
     const char* json_begin = reinterpret_cast<const char*>(bytes.data() + kGwcolPrefixMin);
     const char* json_end = json_begin + static_cast<std::size_t>(header_len);
-    const json header = json::parse(json_begin, json_end, /*cb=*/nullptr, /*allow_exceptions=*/false);
+    json header = json::parse(json_begin, json_end, /*cb=*/nullptr, /*allow_exceptions=*/false);
     if (header.is_discarded() || !header.is_object()) {
         return make_error(ErrorCode::ParseError,
                           "Invalid JSON header in .gwcol file: " + path_to_utf8(path),
@@ -868,7 +922,17 @@ Result<Datasheet> read_gwcol(const fs::path& path) {
         sheet.columns.push_back(Column::make_numeric(std::move(col_name), std::move(vals)));
     }
 
-    return sheet;
+    return GwcolContent{std::move(sheet), std::move(header)};
+}
+
+}  // namespace
+
+// ---- Public API ---------------------------------------------------------------------
+
+Result<Datasheet> read_gwcol(const fs::path& path) {
+    auto content = read_gwcol_content(path);
+    if (!content) return content.error();
+    return std::move(content->sheet);
 }
 
 Result<void> write_gwcol(const Datasheet& sheet, const fs::path& path) {
@@ -892,7 +956,9 @@ Result<void> write_gwcol(const Datasheet& sheet, const fs::path& path) {
         {"dtype", "f64le"},
         {"columns", std::move(col_meta)}
     };
-    const std::string header_str = header.dump();
+    auto dumped = dump_json(header);
+    if (!dumped) return dumped.error();
+    const std::string header_str = std::move(*dumped);
     const auto header_len = static_cast<std::uint64_t>(header_str.size());
     const std::size_t header_end = kGwcolPrefixMin + static_cast<std::size_t>(header_len);
     const std::size_t rem = header_end % kGwcolAlign;
@@ -1001,10 +1067,10 @@ Result<std::vector<Datasheet>> import_gwproj_datasets(const fs::path& gwproj_dir
 
         if (auto sv_it = obj.find("schema_version");
             sv_it != obj.end() && sv_it->is_number_integer()) {
-            if (sv_it->get<int>() > kDatasetSchemaVersion) {
+            if (to_int64(*sv_it) > kDatasetSchemaVersion) {
                 return make_error(ErrorCode::UnsupportedFormat,
                                   "dataset schema version " +
-                                      std::to_string(sv_it->get<int>()) +
+                                      std::to_string(to_int64(*sv_it)) +
                                       " is newer than supported (" +
                                       std::to_string(kDatasetSchemaVersion) + ")",
                                   "gw.persist.newer_object_schema");
@@ -1025,9 +1091,9 @@ Result<std::vector<Datasheet>> import_gwproj_datasets(const fs::path& gwproj_dir
             col_path = std::move(*resolved);
         }
 
-        auto sheet_res = read_gwcol(col_path);
-        if (!sheet_res) return sheet_res.error();
-        Datasheet sheet = std::move(*sheet_res);
+        auto content = read_gwcol_content(col_path);
+        if (!content) return content.error();
+        Datasheet sheet = std::move(content->sheet);
 
         if (auto name_it = obj.find("name"); name_it != obj.end() && name_it->is_string()) {
             const std::string oname = name_it->get<std::string>();
@@ -1044,7 +1110,24 @@ Result<std::vector<Datasheet>> import_gwproj_datasets(const fs::path& gwproj_dir
             sheet.rev = rv > 0 ? static_cast<st::model::Revision>(rv) : 1;
         }
 
-        if (auto meta_res = apply_dataset_meta(payload, objects_by_id, sheet); !meta_res) {
+        // The workbench writes the sidecar first and repeats the metadata in it. A different
+        // revision there means the object file is the older one (a save was interrupted), so
+        // the sidecar's metadata belongs to these columns. Revision 0 = none recorded.
+        const json* meta = &payload;
+        const json& header = content->header;
+        const auto srev_it = header.find("revision");
+        const std::int64_t sidecar_rev =
+            srev_it != header.end() && srev_it->is_number_integer() ? to_int64(*srev_it) : 0;
+        std::int64_t object_rev = 0;
+        if (auto rev_it = obj.find("revision"); rev_it != obj.end() && rev_it->is_number_integer()) {
+            object_rev = to_int64(*rev_it);
+        }
+        if (sidecar_rev != 0 && sidecar_rev != object_rev && header.contains("meta")) {
+            meta = &header["meta"];
+            sheet.rev = sidecar_rev > 0 ? static_cast<st::model::Revision>(sidecar_rev) : 1;
+        }
+
+        if (auto meta_res = apply_dataset_meta(*meta, objects_by_id, sheet); !meta_res) {
             return meta_res.error();
         }
         sheet.source_path = path_to_utf8(gwproj_dir);
@@ -1052,6 +1135,14 @@ Result<std::vector<Datasheet>> import_gwproj_datasets(const fs::path& gwproj_dir
     }
 
     return datasets;
+}
+
+std::vector<std::string> gwproj_skipped_columns(const Datasheet& sheet) {
+    std::vector<std::string> names;
+    for (const auto& col : sheet.columns) {
+        if (col.type != ColumnType::Numeric) names.push_back(col.name);
+    }
+    return names;
 }
 
 Result<void> export_datasheet_to_gwproj(const Datasheet& sheet,
@@ -1082,6 +1173,19 @@ Result<void> export_datasheet_to_gwproj(const Datasheet& sheet,
         }
     }
 
+    const std::string dataset_uuid =
+        make_deterministic_uuid_v4("stat-studio:dataset:" + proj_name + ":" + ds_name);
+
+    std::vector<std::string> transform_uuids;
+    transform_uuids.reserve(sheet.transforms.size());
+    for (std::size_t i = 0; i < sheet.transforms.size(); ++i) {
+        transform_uuids.push_back(make_deterministic_uuid_v4(
+            "stat-studio:transform:" + proj_name + ":" + ds_name + ":" +
+            std::to_string(i) + ":" + sheet.transforms[i].source_variable));
+    }
+
+    if (auto ok = check_export_target(gwproj_dir, dataset_uuid, transform_uuids); !ok) return ok;
+
     std::error_code ec;
     fs::create_directories(gwproj_dir / "data", ec);
     if (ec) {
@@ -1096,17 +1200,6 @@ Result<void> export_datasheet_to_gwproj(const Datasheet& sheet,
                           "Cannot create gwproj objects directory: " +
                               path_to_utf8(gwproj_dir / "objects"),
                           ec.message());
-    }
-
-    const std::string dataset_uuid =
-        make_deterministic_uuid_v4("stat-studio:dataset:" + proj_name + ":" + ds_name);
-
-    std::vector<std::string> transform_uuids;
-    transform_uuids.reserve(sheet.transforms.size());
-    for (std::size_t i = 0; i < sheet.transforms.size(); ++i) {
-        transform_uuids.push_back(make_deterministic_uuid_v4(
-            "stat-studio:transform:" + proj_name + ":" + ds_name + ":" +
-            std::to_string(i) + ":" + sheet.transforms[i].source_variable));
     }
 
     // 1. Write sidecar data/<uuid>.gwcol first (gwproj-v1.md §6).

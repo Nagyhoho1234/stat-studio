@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <string>
@@ -20,6 +21,45 @@ namespace {
 using namespace st::engine;
 using namespace st::proc::ps;
 
+PlotSpec normal_qq_plot(const std::string& key, const std::string& name, const std::vector<double>& x) {
+    const auto s = st::math::compute_summary_stats(x);
+    const auto sorted = st::math::clean_and_sort(x);
+    PlotSpec p;
+    p.key = key;
+    p.title = "Normal Q-Q Plot: " + name;
+    p.kind = PlotKind::ProbabilityPlot;
+    p.x_label = "Observed";
+    p.y_label = "Expected Normal";
+    PlotSeries pts;
+    pts.name = "Data";
+    pts.kind = PlotKind::ProbabilityPlot;
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+        const double prob = (static_cast<double>(i) + 0.375) / (static_cast<double>(sorted.size()) + 0.25);
+        pts.x.push_back(sorted[i]);
+        pts.y.push_back(s.mean + s.stddev * st::math::normal_quantile(prob));
+    }
+    p.series.push_back(std::move(pts));
+    return p;
+}
+
+PlotSpec run_plot(const std::string& key, const std::string& title, const std::string& x_label,
+                  const std::string& y_label, const std::vector<double>& y, double first_x = 1.0) {
+    PlotSpec p;
+    p.key = key;
+    p.title = title;
+    p.kind = PlotKind::Line;
+    p.x_label = x_label;
+    p.y_label = y_label;
+    PlotSeries s;
+    s.name = y_label;
+    s.kind = PlotKind::Line;
+    s.show_line = true;
+    for (std::size_t i = 0; i < y.size(); ++i) s.x.push_back(first_x + static_cast<double>(i));
+    s.y = y;
+    p.series.push_back(std::move(s));
+    return p;
+}
+
 // ============================================================================
 // 1. SNAPONESAM — One Sample Analysis SnapStat
 // ============================================================================
@@ -27,7 +67,7 @@ class SnapOneSamProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("SNAPONESAM", "One Sample Analysis SnapStat", "SnapStats/One Sample Analysis", "SnapStats",
-                         "Executive 1-page summary of a single sample: descriptives, CI, t-test, normality, histogram, boxplot, and normal Q-Q.",
+                         "Executive 1-page summary of a single sample: descriptives, CIs, t-test, normality, histogram, box plot, time sequence and normal Q-Q.",
                          {"snapstat", "one-sample", "executive"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -35,7 +75,7 @@ public:
     }
     std::vector<OptionSpec> options() const override {
         return {
-            {"null_mean", "Null Mean (mu0)", OptionKind::Double, 0.0, 0, 0, false, {}, "Hypothesized mean"},
+            {"null_mean", "Null Mean (mu0)", OptionKind::Double, nullptr, 0, 0, false, {}, "Hypothesized mean (0 when left empty)"},
             {"confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.9, true, {}, "Confidence level"}
         };
     }
@@ -44,7 +84,9 @@ public:
             {"summary", "Summary Statistics", OutputKind::Table, true, {}},
             {"tests", "Hypothesis & Normality Tests", OutputKind::Table, true, {}},
             {"histogram", "Histogram & Normal Fit", OutputKind::Plot, true, {}},
-            {"probplot", "Normal Probability Plot", OutputKind::Plot, true, {}}
+            {"probplot", "Normal Probability Plot", OutputKind::Plot, true, {}},
+            {"boxplot", "Box-and-Whisker Plot", OutputKind::Plot, true, {}},
+            {"sequence", "Time Sequence Plot", OutputKind::Plot, true, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
@@ -54,18 +96,22 @@ public:
         if (!col) return col.error();
         if (col->values.size() < 3) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 3 observations.");
 
+        const bool has_mu0 = req.options.is_object() && req.options.contains("null_mean") && !req.options["null_mean"].is_null();
         const double mu0 = req.option_double("null_mean", 0.0);
-        const double conf = normalize_conf_level(req.option_double("confidence", 95.0));
+        const auto conf_r = confidence_level(req);
+        if (!conf_r) return conf_r.error();
+        const double conf = *conf_r;
         const double alpha = 1.0 - conf;
         const auto s = st::math::compute_summary_stats(col->values);
         const double df = static_cast<double>(s.count - 1);
         const double tcrit = st::math::t_quantile(1.0 - alpha * 0.5, df);
         const double ci_lo = s.mean - tcrit * s.std_error;
         const double ci_hi = s.mean + tcrit * s.std_error;
-        const double t_stat = s.std_error > 1e-15 ? (s.mean - mu0) / s.std_error : 0.0;
-        const double t_p = 2.0 * (1.0 - st::math::t_cdf(std::abs(t_stat), df));
-        const auto sw = st::math::shapiro_wilk_test(col->values);
-        const auto ad = st::math::anderson_darling_normal(col->values);
+        const double sd_lo = s.stddev * std::sqrt(df / st::math::chi2_quantile(1.0 - alpha * 0.5, df));
+        const double sd_hi = s.stddev * std::sqrt(df / st::math::chi2_quantile(alpha * 0.5, df));
+        const double t_stat = t_ratio(s.mean - mu0, s.std_error, std::max(max_abs(col->values), std::abs(mu0)));
+        const double t_p = st::math::t_two_sided_p(t_stat, df);
+        const auto nt = normality_tests(col->values);
         const auto wx = st::math::wilcoxon_signed_rank(col->values, mu0);
 
         ProcedureOutput out;
@@ -79,9 +125,12 @@ public:
         out.scalars["ci_upper"] = ci_hi;
         out.scalars["t_stat"] = t_stat;
         out.scalars["p_value"] = t_p;
-        out.scalars["shapiro_w"] = sw.statistic;
-        out.scalars["shapiro_pvalue"] = sw.p_value;
-        out.alert_status = (sw.p_value < 0.05 || t_p < alpha) ? "warning" : "ok";
+        out.scalars["shapiro_w"] = nt.w;
+        out.scalars["shapiro_pvalue"] = nt.w_p;
+        out.alert_status = (nt.w_p < alpha || nt.a2_p < alpha || (has_mu0 && t_p < alpha)) ? "warning" : "ok";
+        note_dropped(out, col->missing_count);
+        if (!nt.note.empty()) out.warnings.push_back(nt.note);
+        if (is_constant(col->values)) out.warnings.push_back("All values are identical; the sample has zero variance.");
 
         TableOutput t1;
         t1.key = "summary";
@@ -93,7 +142,9 @@ public:
             {"Std. Error", s.std_error}, {"Minimum", s.minimum}, {"Maximum", s.maximum},
             {"Q1", s.q1}, {"Q3", s.q3}, {"Skewness", s.skewness}, {"Kurtosis", s.kurtosis},
             {fmt_num(conf * 100.0, 4) + "% CI Lower", ci_lo},
-            {fmt_num(conf * 100.0, 4) + "% CI Upper", ci_hi}
+            {fmt_num(conf * 100.0, 4) + "% CI Upper", ci_hi},
+            {"Std. Dev. " + fmt_num(conf * 100.0, 4) + "% CI Lower", sd_lo},
+            {"Std. Dev. " + fmt_num(conf * 100.0, 4) + "% CI Upper", sd_hi}
         };
         out.tables.push_back(std::move(t1));
 
@@ -103,13 +154,12 @@ public:
         t2.headers = {"Test", "Statistic", "p-value", "Conclusion (alpha=" + fmt_num(alpha, 3) + ")"};
         t2.rows = {
             {"One-Sample t-test (H0: mu=" + fmt_num(mu0, 4) + ")", t_stat, t_p,
-             t_p < alpha ? "Reject H0" : "Fail to reject H0"},
+             conclude(t_p, alpha, "Reject H0", "Fail to reject H0")},
             {"Wilcoxon Signed-Rank", wx.statistic, wx.p_value,
-             wx.p_value < alpha ? "Reject H0" : "Fail to reject H0"},
-            {"Shapiro-Wilk Normality", sw.statistic, sw.p_value,
-             sw.p_value < alpha ? "Non-normal" : "Consistent with Normal"},
-            {"Anderson-Darling Normality", ad.a2_star, ad.p_value,
-             ad.p_value < alpha ? "Non-normal" : "Consistent with Normal"}
+             conclude(wx.p_value, alpha, "Reject H0", "Fail to reject H0")},
+            {"Shapiro-Wilk Normality", nt.w, nt.w_p, conclude(nt.w_p, alpha, "Non-normal", "Consistent with Normal")},
+            {"Anderson-Darling Normality", nt.a2_star, nt.a2_p,
+             conclude(nt.a2_p, alpha, "Non-normal", "Consistent with Normal")}
         };
         out.tables.push_back(std::move(t2));
 
@@ -130,31 +180,30 @@ public:
         hp.ref_lines.push_back({false, mu0, "mu0", "#DC2626", "dash"});
         out.plots.push_back(std::move(hp));
 
-        const auto sorted = st::math::clean_and_sort(col->values);
-        PlotSpec pp;
-        pp.key = "probplot";
-        pp.title = "Normal Q-Q Plot: " + col->name;
-        pp.kind = PlotKind::ProbabilityPlot;
-        pp.x_label = "Observed";
-        pp.y_label = "Expected Normal";
-        PlotSeries qpts;
-        qpts.name = "Data";
-        qpts.kind = PlotKind::ProbabilityPlot;
-        for (std::size_t i = 0; i < sorted.size(); ++i) {
-            const double prob = (static_cast<double>(i) + 0.375) / (static_cast<double>(sorted.size()) + 0.25);
-            qpts.x.push_back(sorted[i]);
-            qpts.y.push_back(st::math::normal_quantile(prob, s.mean, std::max(s.stddev, 1e-12)));
-        }
-        pp.series.push_back(std::move(qpts));
-        out.plots.push_back(std::move(pp));
+        out.plots.push_back(normal_qq_plot("probplot", col->name, col->values));
+
+        PlotSpec bp;
+        bp.key = "boxplot";
+        bp.title = "Box-and-Whisker Plot: " + col->name;
+        bp.kind = PlotKind::BoxWhisker;
+        PlotSeries box;
+        box.name = col->name;
+        box.kind = PlotKind::BoxWhisker;
+        auto outside = make_outside_series();
+        append_box_point(box, outside, 1.0, col->name, col->values);
+        bp.series.push_back(std::move(box));
+        if (!outside.x.empty()) bp.series.push_back(std::move(outside));
+        out.plots.push_back(std::move(bp));
+        out.plots.push_back(run_plot("sequence", "Time Sequence Plot: " + col->name, "Observation", col->name, col->values));
 
         out.analysis_summary = "Sample '" + col->name + "' has n=" + std::to_string(s.count) +
                                ", mean=" + fmt_num(s.mean, 4) + " (SD=" + fmt_num(s.stddev, 4) + "), " +
                                fmt_num(conf * 100.0, 4) + "% CI [" + fmt_num(ci_lo, 4) + ", " + fmt_num(ci_hi, 4) + "]. " +
                                "Testing H0: mu=" + fmt_num(mu0, 4) + " yields t=" + fmt_num(t_stat, 4) +
-                               " (p=" + fmt_num(t_p, 4) + "), so the null hypothesis is " +
-                               (t_p < alpha ? "rejected." : "not rejected.") +
-                               " Shapiro-Wilk normality p=" + fmt_num(sw.p_value, 4) + ".";
+                               " (p=" + fmt_num(t_p, 4) + "): " +
+                               conclude(t_p, alpha, "the null hypothesis is rejected.", "the null hypothesis is not rejected.") +
+                               " Shapiro-Wilk normality p=" + fmt_num(nt.w_p, 4) +
+                               ", Anderson-Darling p=" + fmt_num(nt.a2_p, 4) + ".";
         return out;
     }
 };
@@ -166,7 +215,7 @@ class SnapTwoSamProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("SNAPTWOSAM", "Two Sample Comparison SnapStat", "SnapStats/Two Sample Comparison", "SnapStats",
-                         "Executive 1-page comparison of two independent samples: Welch/pooled t-test, F-test, Levene, Mann-Whitney, and boxplots.",
+                         "Executive 1-page comparison of two independent samples: Welch t-test, F-test, Levene, Mann-Whitney, and boxplots.",
                          {"snapstat", "two-sample", "comparison"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -196,7 +245,9 @@ public:
             return st::core::make_error(st::core::ErrorCode::InsufficientData, "Both samples need at least 2 observations.");
         }
 
-        const double conf = normalize_conf_level(req.option_double("confidence", 95.0));
+        const auto conf_r = confidence_level(req);
+        if (!conf_r) return conf_r.error();
+        const double conf = *conf_r;
         const double alpha = 1.0 - conf;
         const auto s1 = st::math::compute_summary_stats(c1->values);
         const auto s2 = st::math::compute_summary_stats(c2->values);
@@ -206,20 +257,25 @@ public:
 
         // Welch t-test
         const double se_w = std::sqrt(s1.variance / n1 + s2.variance / n2);
-        const double t_w = se_w > 1e-15 ? diff / se_w : 0.0;
-        const double num = (s1.variance / n1 + s2.variance / n2) * (s1.variance / n1 + s2.variance / n2);
-        const double den = (s1.variance * s1.variance) / (n1 * n1 * std::max(1.0, n1 - 1.0)) +
-                           (s2.variance * s2.variance) / (n2 * n2 * std::max(1.0, n2 - 1.0));
-        const double df_w = den > 1e-15 ? num / den : (n1 + n2 - 2.0);
-        const double p_w = 2.0 * (1.0 - st::math::t_cdf(std::abs(t_w), std::max(1.0, df_w)));
-        const double hw_w = st::math::t_quantile(1.0 - alpha * 0.5, std::max(1.0, df_w)) * se_w;
+        const double magnitude = std::max(max_abs(c1->values), max_abs(c2->values));
+        const double t_w = t_ratio(diff, se_w, magnitude);
+        const double v1 = s1.variance / n1, v2 = s2.variance / n2;
+        const double df_w = negligible_spread(se_w, magnitude)
+                                ? kNaN
+                                : (v1 + v2) * (v1 + v2) / (v1 * v1 / (n1 - 1.0) + v2 * v2 / (n2 - 1.0));
+        const double p_w = std::isinf(t_w) ? 0.0 : st::math::t_two_sided_p(t_w, df_w);
+        const double hw_w = std::isnan(df_w) ? 0.0 : st::math::t_quantile(1.0 - alpha * 0.5, df_w) * se_w;
 
         // F-test for variance ratio
-        const double f_stat = s2.variance > 1e-15 ? s1.variance / s2.variance : 0.0;
-        const double f_cdf_v = st::math::f_cdf(f_stat, n1 - 1.0, n2 - 1.0);
-        const double f_p = std::clamp(2.0 * std::min(f_cdf_v, 1.0 - f_cdf_v), 0.0, 1.0);
+        const bool flat1 = is_constant(c1->values), flat2 = is_constant(c2->values);
+        const double f_stat = flat2 ? (flat1 ? kNaN : std::numeric_limits<double>::infinity())
+                                    : (flat1 ? 0.0 : s1.variance / s2.variance);
+        const double f_up = st::math::f_sf(f_stat, n1 - 1.0, n2 - 1.0);
+        const double f_low = f_stat > 0.0 ? st::math::f_sf(1.0 / f_stat, n2 - 1.0, n1 - 1.0) : (f_stat == 0.0 ? 0.0 : kNaN);
+        const double f_p = std::isnan(f_stat) ? kNaN : std::min(1.0, 2.0 * std::min(f_up, f_low));
 
-        const auto lev = st::math::levene_test({c1->values, c2->values}, true);
+        auto lev = st::math::levene_test({c1->values, c2->values}, true);
+        if (flat1 && flat2) lev.f_stat = lev.p_value = kNaN;
         const auto mw = st::math::mann_whitney_u(c1->values, c2->values);
 
         ProcedureOutput out;
@@ -231,6 +287,9 @@ public:
         out.scalars["f_stat"] = f_stat;
         out.scalars["mann_whitney_p"] = mw.p_value;
         out.alert_status = p_w < alpha ? "warning" : "ok";
+        note_dropped(out, c1->missing_count, c1->name);
+        note_dropped(out, c2->missing_count, c2->name);
+        if (flat1 || flat2) out.warnings.push_back("At least one sample has zero variance; read the t-test and F-test with care.");
 
         TableOutput t1;
         t1.key = "summary";
@@ -247,10 +306,13 @@ public:
         t2.title = "Two-Sample Comparison Tests";
         t2.headers = {"Test", "Statistic", "df", "p-value", "Conclusion"};
         t2.rows = {
-            {"Welch t-test (means)", t_w, df_w, p_w, p_w < alpha ? "Different means" : "No significant difference"},
-            {"Mann-Whitney U (medians)", mw.statistic, 0.0, mw.p_value, mw.p_value < alpha ? "Different location" : "No significant difference"},
-            {"F-test (variance ratio)", f_stat, n1 - 1.0, f_p, f_p < alpha ? "Unequal variances" : "Consistent variances"},
-            {"Brown-Forsythe / Levene", lev.f_stat, lev.df1, lev.p_value, lev.p_value < alpha ? "Unequal variances" : "Consistent variances"}
+            {"Welch t-test (means)", t_w, df_w, p_w, conclude(p_w, alpha, "Different means", "No significant difference")},
+            {"Mann-Whitney U (medians)", mw.statistic, std::monostate{}, mw.p_value,
+             conclude(mw.p_value, alpha, "Different location", "No significant difference")},
+            {"F-test (variance ratio)", f_stat, fmt_num(n1 - 1.0) + ", " + fmt_num(n2 - 1.0), f_p,
+             conclude(f_p, alpha, "Unequal variances", "Consistent variances")},
+            {"Brown-Forsythe / Levene", lev.f_stat, fmt_num(lev.df1) + ", " + fmt_num(lev.df2), lev.p_value,
+             conclude(lev.p_value, alpha, "Unequal variances", "Consistent variances")}
         };
         t2.footnotes.push_back(fmt_num(conf * 100.0, 4) + "% CI for mean difference: [" +
                                fmt_num(diff - hw_w, 4) + ", " + fmt_num(diff + hw_w, 4) + "]");
@@ -263,17 +325,19 @@ public:
         PlotSeries box;
         box.name = "Samples";
         box.kind = PlotKind::BoxWhisker;
-        append_box_point(box, 1.0, c1->name, c1->values);
-        append_box_point(box, 2.0, c2->name, c2->values);
+        auto outside = make_outside_series();
+        append_box_point(box, outside, 1.0, c1->name, c1->values);
+        append_box_point(box, outside, 2.0, c2->name, c2->values);
         p.series.push_back(std::move(box));
+        if (!outside.x.empty()) p.series.push_back(std::move(outside));
         out.plots.push_back(std::move(p));
 
         out.analysis_summary = "Comparing '" + c1->name + "' (mean=" + fmt_num(s1.mean, 4) +
                                ") vs '" + c2->name + "' (mean=" + fmt_num(s2.mean, 4) +
                                "): difference = " + fmt_num(diff, 4) + ", Welch t=" + fmt_num(t_w, 4) +
-                               " (p=" + fmt_num(p_w, 4) + "). There is " +
-                               (p_w < alpha ? "a statistically significant" : "no statistically significant") +
-                               " difference in means at alpha=" + fmt_num(alpha, 3) + ".";
+                               " (p=" + fmt_num(p_w, 4) + "). " +
+                               conclude(p_w, alpha, "There is a statistically significant", "There is no statistically significant") +
+                               (std::isnan(p_w) ? ": both samples are constant and equal." : " difference in means at alpha=" + fmt_num(alpha, 3) + ".");
         return out;
     }
 };
@@ -316,15 +380,17 @@ public:
         std::vector<double> diffs(n, 0.0);
         for (std::size_t i = 0; i < n; ++i) diffs[i] = mn->cols[0][i] - mn->cols[1][i];
         const auto sd = st::math::compute_summary_stats(diffs);
-        const double conf = normalize_conf_level(req.option_double("confidence", 95.0));
+        const auto conf_r = confidence_level(req);
+        if (!conf_r) return conf_r.error();
+        const double conf = *conf_r;
         const double alpha = 1.0 - conf;
         const double df = static_cast<double>(n - 1);
-        const double t_stat = sd.std_error > 1e-15 ? sd.mean / sd.std_error : 0.0;
-        const double t_p = 2.0 * (1.0 - st::math::t_cdf(std::abs(t_stat), df));
+        const double t_stat = t_ratio(sd.mean, sd.std_error, std::max(max_abs(mn->cols[0]), max_abs(mn->cols[1])));
+        const double t_p = st::math::t_two_sided_p(t_stat, df);
         const double hw = st::math::t_quantile(1.0 - alpha * 0.5, df) * sd.std_error;
         const auto wx = st::math::wilcoxon_signed_rank(diffs, 0.0);
-        const auto sw = st::math::shapiro_wilk_test(diffs);
-        const double r = st::math::correlation_pearson(mn->cols[0], mn->cols[1]);
+        const auto sw = normality_tests(diffs);
+        const double r = pearson_or_nan(mn->cols[0], mn->cols[1]);
 
         ProcedureOutput out;
         out.procedure_id = "SNAPPAIREDSAM";
@@ -335,6 +401,9 @@ public:
         out.scalars["p_value"] = t_p;
         out.scalars["corr"] = r;
         out.alert_status = t_p < alpha ? "warning" : "ok";
+        note_dropped(out, mn->dropped_rows, "incomplete pairs");
+        if (!sw.note.empty()) out.warnings.push_back(sw.note);
+        if (std::isinf(t_stat)) out.warnings.push_back("All paired differences are identical; the t statistic is infinite.");
 
         TableOutput t1;
         t1.key = "summary";
@@ -355,9 +424,9 @@ public:
         t2.title = "Paired Hypothesis & Normality Tests";
         t2.headers = {"Test", "Statistic", "p-value", "Conclusion"};
         t2.rows = {
-            {"Paired t-test (H0: mu_d=0)", t_stat, t_p, t_p < alpha ? "Significant difference" : "No significant difference"},
-            {"Wilcoxon Signed-Rank", wx.statistic, wx.p_value, wx.p_value < alpha ? "Significant shift" : "No significant shift"},
-            {"Shapiro-Wilk (on diffs)", sw.statistic, sw.p_value, sw.p_value < alpha ? "Non-normal diffs" : "Normal diffs"}
+            {"Paired t-test (H0: mu_d=0)", t_stat, t_p, conclude(t_p, alpha, "Significant difference", "No significant difference")},
+            {"Wilcoxon Signed-Rank", wx.statistic, wx.p_value, conclude(wx.p_value, alpha, "Significant shift", "No significant shift")},
+            {"Shapiro-Wilk (on diffs)", sw.w, sw.w_p, conclude(sw.w_p, alpha, "Non-normal diffs", "Consistent with Normal")}
         };
         out.tables.push_back(std::move(t2));
 
@@ -398,6 +467,9 @@ public:
             {"Group", "Group Column", InputKind::AnyColumn, false, "Optional grouping column", {}}
         };
     }
+    std::vector<OptionSpec> options() const override {
+        return {{"confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.9, true, {}, "Confidence level"}};
+    }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Group Statistics", OutputKind::Table, true, {}},
@@ -410,11 +482,17 @@ public:
                                           st::core::JobContext&) const override {
         const auto dlist = pick_input_list(req, {"Data", "Columns", "Samples"});
         const auto gname = pick_input(req, {"Group", "Factor"});
+        const auto conf_r = confidence_level(req);
+        if (!conf_r) return conf_r.error();
+        const double conf = *conf_r;
+        const double alpha = 1.0 - conf;
+        std::size_t missing = 0;
         std::vector<std::string> names;
         std::vector<std::vector<double>> grps;
         if (!gname.empty() && dlist.size() == 1) {
             auto gd = get_grouped_numeric(db, req, dlist[0], gname);
             if (!gd) return gd.error();
+            missing = gd->missing_count;
             for (const auto& k : gd->order) {
                 names.push_back(k);
                 grps.push_back(gd->groups.at(k));
@@ -423,6 +501,7 @@ public:
             for (const auto& cn : dlist) {
                 auto c = get_numeric_col(db, req, cn);
                 if (!c) return c.error();
+                missing += c->missing_count;
                 if (!c->values.empty()) {
                     names.push_back(c->name);
                     grps.push_back(c->values);
@@ -433,8 +512,11 @@ public:
 
         const auto anova = compute_one_way_anova(grps);
         const auto kw = st::math::kruskal_wallis(grps);
-        const auto lev = st::math::levene_test(grps, true);
+        auto lev = st::math::levene_test(grps, true);
         const auto bart = st::math::bartlett_test(grps);
+        if (std::all_of(grps.begin(), grps.end(), [](const auto& g) { return is_constant(g); })) {
+            lev.f_stat = lev.p_value = kNaN;
+        }
 
         ProcedureOutput out;
         out.procedure_id = "SNAPMULTSAM";
@@ -443,7 +525,10 @@ public:
         out.scalars["f_stat"] = anova.f_stat;
         out.scalars["p_value"] = anova.p_value;
         out.scalars["kruskal_p"] = kw.p_value;
-        out.alert_status = anova.p_value < 0.05 ? "warning" : "ok";
+        out.alert_status = anova.p_value < alpha ? "warning" : "ok";
+        note_dropped(out, missing);
+        if (std::isinf(anova.f_stat)) out.warnings.push_back("There is no variation within the groups; F is infinite.");
+        if (std::isnan(anova.f_stat)) out.warnings.push_back("ANOVA is not computable: it needs variation and at least one group with 2 or more values.");
 
         TableOutput t1;
         t1.key = "summary";
@@ -456,23 +541,25 @@ public:
         PlotSeries box;
         box.name = "Groups";
         box.kind = PlotKind::BoxWhisker;
+        auto outside = make_outside_series();
         for (std::size_t i = 0; i < grps.size(); ++i) {
             const auto s = st::math::compute_summary_stats(grps[i]);
             t1.rows.push_back({names[i], static_cast<std::int64_t>(s.count), s.mean, s.median, s.stddev, s.iqr});
-            append_box_point(box, static_cast<double>(i + 1), names[i], grps[i]);
+            append_box_point(box, outside, static_cast<double>(i + 1), names[i], grps[i]);
         }
         p.series.push_back(std::move(box));
+        if (!outside.x.empty()) p.series.push_back(std::move(outside));
         out.tables.push_back(std::move(t1));
 
         TableOutput t2;
         t2.key = "anova";
         t2.title = "ANOVA & Homogeneity Tests";
-        t2.headers = {"Test", "Statistic", "p-value", "Conclusion (alpha=0.05)"};
+        t2.headers = {"Test", "Statistic", "p-value", "Conclusion (alpha=" + fmt_num(alpha, 3) + ")"};
         t2.rows = {
-            {"One-Way ANOVA F-test", anova.f_stat, anova.p_value, anova.p_value < 0.05 ? "Means differ" : "No significant difference"},
-            {"Kruskal-Wallis H-test", kw.statistic, kw.p_value, kw.p_value < 0.05 ? "Medians differ" : "No significant difference"},
-            {"Levene / Brown-Forsythe", lev.f_stat, lev.p_value, lev.p_value < 0.05 ? "Unequal variances" : "Homogeneous variances"},
-            {"Bartlett's Test", bart.statistic, bart.p_value, bart.p_value < 0.05 ? "Unequal variances" : "Homogeneous variances"}
+            {"One-Way ANOVA F-test", anova.f_stat, anova.p_value, conclude(anova.p_value, alpha, "Means differ", "No significant difference")},
+            {"Kruskal-Wallis H-test", kw.statistic, kw.p_value, conclude(kw.p_value, alpha, "Medians differ", "No significant difference")},
+            {"Levene / Brown-Forsythe", lev.f_stat, lev.p_value, conclude(lev.p_value, alpha, "Unequal variances", "Homogeneous variances")},
+            {"Bartlett's Test", bart.statistic, bart.p_value, conclude(bart.p_value, alpha, "Unequal variances", "Homogeneous variances")}
         };
         out.tables.push_back(std::move(t2));
         out.plots.push_back(std::move(p));
@@ -491,7 +578,7 @@ class SnapCurveFitProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("SNAPCURVEFIT", "Curve Fitting SnapStat", "SnapStats/Curve Fitting", "SnapStats",
-                         "Executive 1-page curve fitting summary ranking 10 candidate regression models by R-squared.",
+                         "Executive 1-page curve fitting summary ranking up to 10 candidate regression models by R-squared.",
                          {"snapstat", "curvefit", "regression"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -513,6 +600,12 @@ public:
         if (!mn) return mn.error();
         if (mn->row_indices.size() < 4) {
             return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 4 (X,Y) pairs.");
+        }
+        if (is_constant(mn->cols[0])) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, "X is constant; no curve can be fitted.");
+        }
+        if (is_constant(mn->cols[1])) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, "Y is constant; there is no variability to explain.");
         }
         const auto models = fit_curve_library(mn->cols[0], mn->cols[1]);
         if (models.empty()) return st::core::make_error(st::core::ErrorCode::ConvergenceFailed, "No candidate models succeeded.");
@@ -587,18 +680,15 @@ public:
         return {{"Data", "Data", InputKind::NumericColumn, true, "Process measurements", {}}};
     }
     std::vector<OptionSpec> options() const override {
-        return {
-            {"lsl", "Lower Spec Limit (LSL)", OptionKind::Double, 0.0, 0, 0, false, {}, "Lower specification limit"},
-            {"usl", "Upper Spec Limit (USL)", OptionKind::Double, 100.0, 0, 0, false, {}, "Upper specification limit"},
-            {"has_lsl", "Use LSL", OptionKind::Bool, true, 0, 0, false, {}, "Enable LSL"},
-            {"has_usl", "Use USL", OptionKind::Bool, true, 0, 0, false, {}, "Enable USL"},
-            {"subgroup_size", "Subgroup Size", OptionKind::Int, 1, 1, 10, true, {}, "For within-subgroup sigma"}
-        };
+        return spec_limit_options();
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"indices", "Capability Indices", OutputKind::Table, true, {}},
-            {"plot", "Capability Histogram", OutputKind::Plot, true, {}}
+            {"plot", "Capability Histogram", OutputKind::Plot, true, {}},
+            {"xchart", "X or X-bar Chart", OutputKind::Plot, true, {}},
+            {"rchart", "MR(2) or R Chart", OutputKind::Plot, true, {}},
+            {"probplot", "Normal Probability Plot", OutputKind::Plot, true, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
@@ -608,13 +698,12 @@ public:
         if (!col) return col.error();
         if (col->values.size() < 3) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 3 observations.");
 
-        const bool has_lsl = req.option_bool("has_lsl", req.options.contains("lsl"));
-        const bool has_usl = req.option_bool("has_usl", req.options.contains("usl"));
-        const double lsl = req.option_double("lsl", 0.0);
-        const double usl = req.option_double("usl", 100.0);
-        const int sg = req.option_int("subgroup_size", 1);
-        const auto m = compute_capability(col->values, has_lsl, lsl, has_usl, usl, false, 0.0, sg);
-        const auto sw = st::math::shapiro_wilk_test(col->values);
+        const auto lim = read_spec_limits(req);
+        if (!lim) return lim.error();
+        const int sg = lim->subgroup_size;
+        const auto m = compute_capability(col->values, lim->has_lsl, lim->lsl, lim->has_usl, lim->usl,
+                                          lim->has_target, lim->target, sg, col->row_indices);
+        const auto nt = normality_tests(col->values);
 
         ProcedureOutput out;
         out.procedure_id = "SNAPCAPABILITY";
@@ -627,7 +716,15 @@ public:
         out.scalars["ppm_total"] = m.ppm_total;
         out.scalars["sigma_within"] = m.sigma_within;
         out.scalars["sigma_overall"] = m.sigma_overall;
-        out.alert_status = m.cpk < 1.0 ? "alert" : (m.cpk < 1.33 ? "warning" : "ok");
+        out.alert_status = std::isnan(m.cpk) ? "warning" : (m.cpk < 1.0 ? "alert" : (m.cpk < 1.33 ? "warning" : "ok"));
+        note_dropped(out, col->missing_count);
+        if (is_constant(col->values)) {
+            out.warnings.push_back("The data have no variation; capability indices are not computable.");
+        } else if (std::isnan(m.sigma_within)) {
+            out.warnings.push_back("No subgroup holds 2 or more values; short-term sigma, Cp and Cpk are not computable.");
+        }
+        if (!nt.note.empty()) out.warnings.push_back(nt.note);
+        if (nt.w_p < 0.05 || nt.a2_p < 0.05) out.warnings.push_back("The data do not look normal; PPM estimates and indices assume a normal distribution.");
 
         TableOutput tbl;
         tbl.key = "indices";
@@ -640,7 +737,7 @@ public:
             {"Est. PPM Below LSL", m.ppm_below}, {"Est. PPM Above USL", m.ppm_above},
             {"Est. Total PPM", m.ppm_total}, {"Observed % Out of Spec", m.pct_oob_obs},
             {"Sigma Level (Z bench)", m.z_bench},
-            {"Shapiro-Wilk p-value", sw.p_value}
+            {"Shapiro-Wilk p-value", nt.w_p}
         };
         out.tables.push_back(std::move(tbl));
 
@@ -657,15 +754,63 @@ public:
         bars.x = h.midpoints;
         for (std::size_t c : h.counts) bars.y.push_back(static_cast<double>(c));
         p.series.push_back(std::move(bars));
-        if (has_lsl) p.ref_lines.push_back({false, lsl, "LSL", "#DC2626", "dash"});
-        if (has_usl) p.ref_lines.push_back({false, usl, "USL", "#DC2626", "dash"});
+        if (lim->has_lsl) p.ref_lines.push_back({false, lim->lsl, "LSL", "#DC2626", "dash"});
+        if (lim->has_usl) p.ref_lines.push_back({false, lim->usl, "USL", "#DC2626", "dash"});
         p.ref_lines.push_back({false, m.mean, "Mean", "#2563EB", "solid"});
+        if (lim->has_target) p.ref_lines.push_back({false, lim->target, "Nominal", "#16A34A", "dash"});
         out.plots.push_back(std::move(p));
+        add_control_charts(out, *col, m, sg);
+        out.plots.push_back(normal_qq_plot("probplot", col->name, col->values));
 
         out.analysis_summary = "Process capability for '" + col->name + "': Cp=" + fmt_num(m.cp, 3) +
                                ", Cpk=" + fmt_num(m.cpk, 3) + ", Ppk=" + fmt_num(m.ppk, 3) +
                                ", estimated total defects = " + fmt_num(m.ppm_total, 4) + " PPM.";
         return out;
+    }
+
+private:
+    static void add_control_charts(ProcedureOutput& out, const NumCol& col, const CapabilityMetrics& m, int sg) {
+        std::vector<double> centre, spread;
+        const bool individuals = sg == 1;
+        if (individuals) {
+            centre = col.values;
+            for (std::size_t i = 1; i < col.values.size(); ++i) spread.push_back(std::abs(col.values[i] - col.values[i - 1]));
+        } else {
+            std::map<std::size_t, std::vector<double>> blocks;
+            for (std::size_t i = 0; i < col.values.size(); ++i) {
+                blocks[col.row_indices[i] / static_cast<std::size_t>(sg)].push_back(col.values[i]);
+            }
+            for (const auto& [id, v] : blocks) {
+                (void)id;
+                // Limits below hold for complete subgroups only.
+                if (v.size() != static_cast<std::size_t>(sg)) continue;
+                const auto s = st::math::compute_summary_stats(v);
+                centre.push_back(s.mean);
+                spread.push_back(s.range);
+            }
+        }
+        if (centre.empty()) return;
+        auto xc = run_plot("xchart", individuals ? "X Chart: " + col.name : "X-bar Chart: " + col.name,
+                           individuals ? "Observation" : "Subgroup", col.name, centre);
+        xc.ref_lines.push_back({true, m.mean, "Mean", "#2563EB", "solid"});
+        if (m.sigma_within > 0.0) {
+            const double hw = 3.0 * m.sigma_within / std::sqrt(static_cast<double>(sg));
+            xc.ref_lines.push_back({true, m.mean + hw, "UCL", "#DC2626", "dash"});
+            xc.ref_lines.push_back({true, m.mean - hw, "LCL", "#DC2626", "dash"});
+        }
+        out.plots.push_back(std::move(xc));
+        if (spread.empty()) return;
+        auto rc = run_plot("rchart", individuals ? "MR(2) Chart: " + col.name : "R Chart: " + col.name,
+                           individuals ? "Observation" : "Subgroup", individuals ? "Moving Range" : "Range", spread,
+                           individuals ? 2.0 : 1.0);
+        const double rbar = std::accumulate(spread.begin(), spread.end(), 0.0) / static_cast<double>(spread.size());
+        rc.ref_lines.push_back({true, rbar, individuals ? "MR-bar" : "R-bar", "#2563EB", "solid"});
+        if (individuals) {
+            // D4 for n = 2 from the exact moments of the range of two normals: d2 = 2/sqrt(pi), d3 = sqrt(2 - 4/pi).
+            const double d2 = 2.0 / std::sqrt(kPi), d3 = std::sqrt(2.0 - 4.0 / kPi);
+            rc.ref_lines.push_back({true, rbar * (1.0 + 3.0 * d3 / d2), "UCL", "#DC2626", "dash"});
+        }
+        out.plots.push_back(std::move(rc));
     }
 };
 
@@ -689,7 +834,8 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"components", "Variance Components", OutputKind::Table, true, {}},
-            {"plot", "Gage R&R Breakdown", OutputKind::Plot, true, {}}
+            {"plot", "Gage R&R Breakdown", OutputKind::Plot, true, {}},
+            {"rrplot", "R&R Plot (by Part and Operator)", OutputKind::Plot, true, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
@@ -708,14 +854,20 @@ public:
         std::map<std::string, std::vector<double>> by_part, by_op;
         std::map<std::pair<std::string, std::string>, std::vector<double>> by_cell;
         const std::size_t nr = std::min({mc->size(), pc->size(), oc->size()});
+        std::size_t dropped = 0;
+        std::vector<std::string> part_order;
         double grand_sum = 0.0;
         for (std::size_t r = 0; r < nr; ++r) {
             if (req.is_row_excluded(r)) continue;
             const double v = mc->as_double(r);
-            if (!st::core::is_finite_data(v) || pc->is_missing(r) || oc->is_missing(r)) continue;
+            if (!st::core::is_finite_data(v) || pc->is_missing(r) || oc->is_missing(r)) {
+                ++dropped;
+                continue;
+            }
             const std::string pt = pc->as_string(r);
             const std::string op = oc->as_string(r);
             obs.push_back({pt, op, v});
+            if (by_part.find(pt) == by_part.end()) part_order.push_back(pt);
             by_part[pt].push_back(v);
             by_op[op].push_back(v);
             by_cell[{pt, op}].push_back(v);
@@ -725,6 +877,17 @@ public:
         const std::size_t o_cnt = by_op.size();
         if (obs.size() < 4 || p_cnt < 2 || o_cnt < 2) {
             return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need >=2 parts, >=2 operators, and >=4 observations.");
+        }
+        const std::size_t reps = by_cell.begin()->second.size();
+        const bool balanced = by_cell.size() == p_cnt * o_cnt &&
+                              std::all_of(by_cell.begin(), by_cell.end(), [&](const auto& c) { return c.second.size() == reps; });
+        if (!balanced) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                        "The study must be balanced: every operator must measure every part the same number of times.");
+        }
+        if (reps < 2) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "Repeatability cannot be estimated: each operator must measure each part at least twice.");
         }
         const double grand_mean = grand_sum / static_cast<double>(obs.size());
         const double n_rep = static_cast<double>(obs.size()) / static_cast<double>(p_cnt * o_cnt);
@@ -754,7 +917,7 @@ public:
         const double df_part = static_cast<double>(p_cnt - 1);
         const double df_op = static_cast<double>(o_cnt - 1);
         const double df_int = df_part * df_op;
-        const double df_equip = std::max(1.0, static_cast<double>(obs.size()) - static_cast<double>(by_cell.size()));
+        const double df_equip = static_cast<double>(obs.size() - by_cell.size());
 
         const double ms_part = ss_part / df_part;
         const double ms_op = ss_op / df_op;
@@ -767,11 +930,19 @@ public:
         const double var_reprod = var_op + var_int;
         const double var_grr = var_repeat + var_reprod;
         const double var_part = (o_cnt > 0 && n_rep > 0.0) ? std::max(0.0, (ms_part - ms_int) / (static_cast<double>(o_cnt) * n_rep)) : 0.0;
-        const double var_total = std::max(1e-15, var_grr + var_part);
+        const double var_total = var_grr + var_part;
+        double largest = 0.0;
+        for (const auto& o : obs) largest = std::max(largest, std::abs(o.val));
+        if (negligible_spread(std::sqrt(var_total), largest)) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "The measurements have no estimable variation; Gage R&R is not computable.");
+        }
 
         const double pct_grr_var = 100.0 * var_grr / var_total;
         const double pct_grr_sv = 100.0 * std::sqrt(var_grr / var_total);
-        const double ndc = var_grr > 1e-15 ? std::max(1.0, std::floor(1.41 * std::sqrt(var_part / var_grr))) : 99.0;
+        const double ndc = negligible_spread(std::sqrt(var_grr), largest)
+                               ? kNaN
+                               : std::max(1.0, std::floor(1.41 * std::sqrt(var_part / var_grr)));
 
         ProcedureOutput out;
         out.procedure_id = "SNAPGAGERR";
@@ -784,6 +955,9 @@ public:
         out.scalars["ndc"] = ndc;
         out.alert_status = pct_grr_sv > 30.0 ? "alert" : (pct_grr_sv > 10.0 ? "warning" : "ok");
 
+        note_dropped(out, dropped);
+        if (std::isnan(ndc)) out.warnings.push_back("No measurement variation was observed; the number of distinct categories is not computable.");
+
         TableOutput tbl;
         tbl.key = "components";
         tbl.title = "Gage R&R Variance Components";
@@ -794,6 +968,8 @@ public:
         add_row("Total Gage R&R", var_grr);
         add_row("  Repeatability (EV)", var_repeat);
         add_row("  Reproducibility (AV)", var_reprod);
+        add_row("    Operator", var_op);
+        add_row("    Operator x Part", var_int);
         add_row("Part-to-Part (PV)", var_part);
         add_row("Total Variation (TV)", var_total);
         tbl.footnotes.push_back("Number of Distinct Categories (ndc) = " + fmt_num(ndc, 4));
@@ -814,6 +990,33 @@ public:
         s.labels = {"Total GRR", "Repeatability", "Reproducibility", "Part-to-Part"};
         p.series.push_back(std::move(s));
         out.plots.push_back(std::move(p));
+
+        PlotSpec rr;
+        rr.key = "rrplot";
+        rr.title = "R&R Plot: " + mc->name;
+        rr.kind = PlotKind::Scatter;
+        rr.x_label = pc->name;
+        rr.y_label = mc->name;
+        std::map<std::string, double> part_pos;
+        for (std::size_t i = 0; i < part_order.size(); ++i) part_pos[part_order[i]] = static_cast<double>(i + 1);
+        std::map<std::string, PlotSeries> per_op;
+        for (const auto& o : obs) {
+            auto& ser = per_op[o.op];
+            ser.x.push_back(part_pos[o.part]);
+            ser.y.push_back(o.val);
+            ser.labels.push_back(o.part);
+        }
+        std::size_t oi = 0;
+        for (auto& [op, ser] : per_op) {
+            ser.name = op;
+            ser.color = palette_color(oi);
+            // Operators sit side by side at each part position.
+            const double shift = 0.5 * ((static_cast<double>(oi) + 0.5) / static_cast<double>(per_op.size()) - 0.5);
+            for (double& xv : ser.x) xv += shift;
+            ++oi;
+            rr.series.push_back(std::move(ser));
+        }
+        out.plots.push_back(std::move(rr));
 
         out.analysis_summary = "Gage R&R accounts for " + fmt_num(pct_grr_sv, 4) +
                                "% of study variation (" + fmt_num(pct_grr_var, 4) +

@@ -1,10 +1,13 @@
 st_add_library(st_io
     SOURCES
         src/tabular_io.cpp
+        src/text_encoding.cpp
+        src/file_util.cpp
         src/html_publish.cpp
         src/sample_datasets.cpp
     HEADERS
         include/st/io/tabular_io.hpp
+        include/st/io/text_encoding.hpp
         include/st/io/html_publish.hpp
         include/st/io/sample_datasets.hpp
     DEPS

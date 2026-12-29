@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -28,6 +29,56 @@ double sample_triangular(st::math::StatRng& rng, double a, double c, double b) {
         return a + std::sqrt(u * (b - a) * (c - a));
     }
     return b - std::sqrt((1.0 - u) * (b - a) * (b - c));
+}
+
+// Meaning, default and valid range of the parameters of every MC_RNG distribution
+struct RngParam {
+    const char* name;
+    double fallback;
+    enum Rule { Any, Positive, NonNegative, Probability, ProbabilityAbove0, PositiveInteger } rule;
+};
+struct RngDistribution {
+    const char* key;
+    std::vector<RngParam> params;
+};
+
+const std::vector<RngDistribution>& rng_distributions() {
+    static const std::vector<RngDistribution> kTable = {
+        {"normal", {{"Mean", 0.0, RngParam::Any}, {"Standard deviation", 1.0, RngParam::NonNegative}}},
+        {"lognormal", {{"Mean of ln(X)", 0.0, RngParam::Any}, {"Standard deviation of ln(X)", 1.0, RngParam::NonNegative}}},
+        {"uniform", {{"Minimum", 0.0, RngParam::Any}, {"Maximum", 1.0, RngParam::Any}}},
+        {"exponential", {{"Rate", 1.0, RngParam::Positive}}},
+        {"weibull", {{"Shape", 1.5, RngParam::Positive}, {"Scale", 1.0, RngParam::Positive}}},
+        {"gamma", {{"Shape", 2.0, RngParam::Positive}, {"Scale", 1.0, RngParam::Positive}}},
+        {"beta", {{"Alpha", 2.0, RngParam::Positive}, {"Beta", 5.0, RngParam::Positive}}},
+        {"chisquared", {{"Degrees of freedom", 5.0, RngParam::Positive}}},
+        {"studentt", {{"Degrees of freedom", 10.0, RngParam::Positive}}},
+        {"fisherf", {{"Numerator degrees of freedom", 5.0, RngParam::Positive}, {"Denominator degrees of freedom", 10.0, RngParam::Positive}}},
+        {"cauchy", {{"Location", 0.0, RngParam::Any}, {"Scale", 1.0, RngParam::Positive}}},
+        {"laplace", {{"Location", 0.0, RngParam::Any}, {"Scale", 1.0, RngParam::Positive}}},
+        {"logistic", {{"Location", 0.0, RngParam::Any}, {"Scale", 1.0, RngParam::Positive}}},
+        {"triangular", {{"Minimum", 0.0, RngParam::Any}, {"Mode", 1.0, RngParam::Any}, {"Maximum", 2.0, RngParam::Any}}},
+        {"poisson", {{"Mean", 3.0, RngParam::Positive}}},
+        {"binomial", {{"Number of trials", 10.0, RngParam::PositiveInteger}, {"Probability of success", 0.5, RngParam::Probability}}},
+        {"geometric", {{"Probability of success", 0.5, RngParam::ProbabilityAbove0}}},
+        {"negativebinomial", {{"Number of successes", 5.0, RngParam::PositiveInteger}, {"Probability of success", 0.5, RngParam::ProbabilityAbove0}}},
+    };
+    return kTable;
+}
+
+// Reason why a parameter value is not allowed; empty when it is fine.
+std::string rng_param_problem(const RngParam& p, double v) {
+    const auto must = [&](const char* what) { return std::string(p.name) + " must be " + what + ", not " + fmt_num(v, 6) + "."; };
+    if (!std::isfinite(v)) return must("a number");
+    switch (p.rule) {
+        case RngParam::Any: break;
+        case RngParam::Positive: if (!(v > 0.0)) return must("greater than 0"); break;
+        case RngParam::NonNegative: if (v < 0.0) return must("0 or more"); break;
+        case RngParam::Probability: if (v < 0.0 || v > 1.0) return must("between 0 and 1"); break;
+        case RngParam::ProbabilityAbove0: if (v <= 0.0 || v > 1.0) return must("above 0 and at most 1"); break;
+        case RngParam::PositiveInteger: if (v < 1.0 || v > 1e9 || v != std::floor(v)) return must("a whole number of at least 1"); break;
+    }
+    return {};
 }
 
 // -----------------------------------------------------------------------------
@@ -62,12 +113,12 @@ public:
              "Probability distribution family"},
             {"N", "Sample Size", OptionKind::Int, 1000, 1.0, 1000000.0, true, {},
              "Number of random values to generate"},
-            {"Param1", "Parameter 1", OptionKind::Double, 0.0, 0.0, 0.0, false, {},
-             "Mean / min / rate / shape / alpha / df / lambda / n / p"},
-            {"Param2", "Parameter 2", OptionKind::Double, 1.0, 0.0, 0.0, false, {},
-             "SD / max / scale / beta / df2 / mode / p"},
-            {"Param3", "Parameter 3 (Triangular max)", OptionKind::Double, 2.0, 0.0, 0.0, false, {},
-             "Upper bound for Triangular distribution"},
+            {"Param1", "Parameter 1", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "Mean / minimum / location / rate / shape / degrees of freedom / trials / probability. Empty = usual value of the distribution"},
+            {"Param2", "Parameter 2", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "Standard deviation / maximum / scale / mode / second degrees of freedom / probability"},
+            {"Param3", "Parameter 3 (Triangular maximum)", OptionKind::Double, nullptr, 0.0, 0.0, false, {},
+             "Maximum of the triangular distribution"},
             {"Seed", "Random Seed", OptionKind::Int, 42, 0.0, 2147483647.0, true, {},
              "Deterministic PRNG seed"},
             {"SaveName", "Output Column Name", OptionKind::String, "RANDOM", 0.0, 0.0, false, {},
@@ -99,87 +150,68 @@ public:
         }
         const std::string dist_raw = req.option_str("Distribution", "Normal");
         const std::string dist = to_lower_copy(dist_raw);
-        const int n_int = std::clamp(req.option_int("N", 1000), 1, 1000000);
+        const int n_int = req.option_int("N", 1000);
+        if (n_int < 1 || n_int > 1000000) return invalid_arg("Sample size must be from 1 to 1000000");
         const auto n = static_cast<size_t>(n_int);
-        const double p1 = req.option_double("Param1", 0.0);
-        const double p2 = req.option_double("Param2", 1.0);
-        const double p3 = req.option_double("Param3", 2.0);
         const uint64_t seed = static_cast<uint64_t>(std::max(0, req.option_int("Seed", 42)));
         const std::string save_name = req.option_str("SaveName", "RANDOM");
 
+        const auto& table = rng_distributions();
+        const auto entry = std::find_if(table.begin(), table.end(), [&](const RngDistribution& d) { return dist == d.key; });
+        if (entry == table.end()) return invalid_arg("Unsupported distribution: " + dist_raw);
+        std::vector<double> par;
+        std::string par_text;
+        std::vector<std::string> warnings;
+        for (size_t j = 0; j < 3; ++j) {
+            const std::string key = "Param" + std::to_string(j + 1);
+            const double given = req.option_double(key, kNaN);
+            if (j >= entry->params.size()) {
+                if (!std::isnan(given)) warnings.push_back("Parameter " + std::to_string(j + 1) + " is not used by the " + dist_raw + " distribution.");
+                continue;
+            }
+            const RngParam& spec = entry->params[j];
+            par.push_back(std::isnan(given) ? spec.fallback : given);
+            if (const auto problem = rng_param_problem(spec, par.back()); !problem.empty()) return invalid_arg(dist_raw + ": " + problem);
+            par_text += (j > 0 ? ", " : "") + std::string(spec.name) + " = " + fmt_num(par.back(), 6);
+        }
+        if (dist == "uniform" && !(par[0] < par[1])) return invalid_arg("Uniform: the minimum must be below the maximum (" + par_text + ").");
+        if (dist == "triangular" && !(par[0] <= par[1] && par[1] <= par[2] && par[0] < par[2])) {
+            return invalid_arg("Triangular: minimum <= mode <= maximum is required (" + par_text + ").");
+        }
+
         st::math::StatRng rng(seed);
         std::vector<double> vals(n, 0.0);
-
-        if (dist == "normal" || dist == "gaussian") {
-            const double sd = std::max(p2, 0.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.normal(p1, sd);
-        } else if (dist == "lognormal") {
-            const double sd = std::max(p2, 0.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.lognormal(p1, sd);
-        } else if (dist == "uniform") {
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.uniform(p1, p2);
-        } else if (dist == "exponential" || dist == "exp") {
-            const double rate = (p1 > 0.0) ? p1 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.exponential(rate);
-        } else if (dist == "weibull") {
-            const double shape = (p1 > 0.0) ? p1 : 1.5;
-            const double scale = (p2 > 0.0) ? p2 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.weibull(shape, scale);
-        } else if (dist == "gamma") {
-            const double shape = (p1 > 0.0) ? p1 : 2.0;
-            const double scale = (p2 > 0.0) ? p2 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.gamma(shape, scale);
-        } else if (dist == "beta") {
-            const double a = (p1 > 0.0) ? p1 : 2.0;
-            const double b = (p2 > 0.0) ? p2 : 5.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.beta(a, b);
-        } else if (dist == "chisquared" || dist == "chi2") {
-            const double df = (p1 > 0.0) ? p1 : 5.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.chi2(df);
-        } else if (dist == "studentt" || dist == "t") {
-            const double df = (p1 > 0.0) ? p1 : 10.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.student_t(df);
-        } else if (dist == "fisherf" || dist == "f") {
-            const double df1 = (p1 > 0.0) ? p1 : 5.0;
-            const double df2 = (p2 > 0.0) ? p2 : 10.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.fisher_f(df1, df2);
-        } else if (dist == "cauchy") {
-            const double scale = (p2 > 0.0) ? p2 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.cauchy(p1, scale);
-        } else if (dist == "laplace") {
-            const double scale = (p2 > 0.0) ? p2 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.laplace(p1, scale);
-        } else if (dist == "logistic") {
-            const double scale = (p2 > 0.0) ? p2 : 1.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = rng.logistic(p1, scale);
-        } else if (dist == "triangular") {
-            const double a = p1;
-            const double c = p2;
-            const double b = (p3 > a) ? p3 : (a + 2.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = sample_triangular(rng, a, c, b);
-        } else if (dist == "poisson") {
-            const double lam = (p1 > 0.0) ? p1 : 3.0;
-            for (size_t i = 0; i < n; ++i) vals[i] = static_cast<double>(rng.poisson(lam));
-        } else if (dist == "binomial") {
-            const int64_t trials = std::max<int64_t>(1, static_cast<int64_t>(std::llround(p1 > 0.0 ? p1 : 10.0)));
-            const double prob = std::clamp(p2, 0.0, 1.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = static_cast<double>(rng.binomial(trials, prob));
-        } else if (dist == "geometric") {
-            const double prob = std::clamp(p1 > 0.0 ? p1 : 0.5, 1e-6, 1.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = static_cast<double>(rng.geometric(prob));
-        } else if (dist == "negativebinomial" || dist == "negbinom") {
-            const int64_t r = std::max<int64_t>(1, static_cast<int64_t>(std::llround(p1 > 0.0 ? p1 : 5.0)));
-            const double prob = std::clamp(p2, 1e-6, 1.0);
-            for (size_t i = 0; i < n; ++i) vals[i] = static_cast<double>(rng.negative_binomial(r, prob));
-        } else {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                        "Unsupported distribution: " + dist_raw);
-        }
+        const auto fill = [&](auto&& draw) {
+            for (size_t i = 0; i < n; ++i) {
+                if (i % 65536 == 0) job.throw_if_cancelled();
+                vals[i] = static_cast<double>(draw());
+            }
+        };
+        const double a = par[0], b = par.size() > 1 ? par[1] : 0.0;
+        if (dist == "normal") fill([&] { return rng.normal(a, b); });
+        else if (dist == "lognormal") fill([&] { return rng.lognormal(a, b); });
+        else if (dist == "uniform") fill([&] { return rng.uniform(a, b); });
+        else if (dist == "exponential") fill([&] { return rng.exponential(a); });
+        else if (dist == "weibull") fill([&] { return rng.weibull(a, b); });
+        else if (dist == "gamma") fill([&] { return rng.gamma(a, b); });
+        else if (dist == "beta") fill([&] { return rng.beta(a, b); });
+        else if (dist == "chisquared") fill([&] { return rng.chi2(a); });
+        else if (dist == "studentt") fill([&] { return rng.student_t(a); });
+        else if (dist == "fisherf") fill([&] { return rng.fisher_f(a, b); });
+        else if (dist == "cauchy") fill([&] { return rng.cauchy(a, b); });
+        else if (dist == "laplace") fill([&] { return rng.laplace(a, b); });
+        else if (dist == "logistic") fill([&] { return rng.logistic(a, b); });
+        else if (dist == "triangular") fill([&] { return sample_triangular(rng, a, b, par[2]); });
+        else if (dist == "poisson") fill([&] { return rng.poisson(a); });
+        else if (dist == "binomial") fill([&] { return rng.binomial(static_cast<int64_t>(a), b); });
+        else if (dist == "geometric") fill([&] { return rng.geometric(a); });
+        else fill([&] { return rng.negative_binomial(static_cast<int64_t>(a), b); });
 
         const auto stats = st::math::compute_summary_stats(vals);
         const auto sorted = st::math::clean_and_sort(vals);
 
         ProcedureOutput out;
+        out.warnings = warnings;
         out.procedure_id = "MC_RNG";
         out.title = "Random Number Generation: " + dist_raw + " (n=" + std::to_string(n) + ")";
         out.scalars["n"] = static_cast<double>(n);
@@ -189,7 +221,7 @@ public:
         out.scalars["min"] = stats.minimum;
         out.scalars["max"] = stats.maximum;
         out.analysis_summary = "Generated " + std::to_string(n) + " " + dist_raw +
-            " variates (seed=" + std::to_string(seed) + "): mean = " + fmt_num(stats.mean) +
+            " variates with " + par_text + " (seed=" + std::to_string(seed) + "): mean = " + fmt_num(stats.mean) +
             ", SD = " + fmt_num(stats.stddev) + ", median = " + fmt_num(stats.median) + ".";
 
         if (req.output_enabled("summary")) {
@@ -199,6 +231,7 @@ public:
             t.headers = {"Statistic", "Value"};
             t.rows = {
                 {cell_str("Distribution"), cell_str(dist_raw)},
+                {cell_str("Parameters"), cell_str(par_text)},
                 {cell_str("Sample Size"), cell_int(static_cast<int64_t>(stats.count))},
                 {cell_str("Seed"), cell_int(static_cast<int64_t>(seed))},
                 {cell_str("Mean"), cell_num(stats.mean)},
@@ -291,8 +324,10 @@ public:
             {"X2P2", "X2 Param2 (sd/max/mode)", OptionKind::Double, 0.5, 0.0, 0.0, false, {}, ""},
             {"X2P3", "X2 Param3 (tri max)", OptionKind::Double, 6.0, 0.0, 0.0, false, {}, ""},
             {"X2Weight", "X2 Weight", OptionKind::Double, 1.0, 0.0, 0.0, false, {}, ""},
-            {"LowerSpec", "Lower Spec Limit (LSL)", OptionKind::Double, 0.0, 0.0, 0.0, false, {}, ""},
-            {"UpperSpec", "Upper Spec Limit (USL)", OptionKind::Double, 0.0, 0.0, 0.0, false, {}, ""},
+            {"Inputs", "Inputs (JSON, scripts only)", OptionKind::String, nullptr, 0.0, 0.0, false, {},
+             "Array of objects with name, dist, p1, p2, p3, weight; replaces X1 and X2 and allows more inputs"},
+            {"LowerSpec", "Lower Spec Limit (LSL)", OptionKind::Double, nullptr, 0.0, 0.0, false, {}, "Empty = no lower limit"},
+            {"UpperSpec", "Upper Spec Limit (USL)", OptionKind::Double, nullptr, 0.0, 0.0, false, {}, "Empty = no upper limit"},
             {"CheckSpecs", "Compute Spec Exceedance", OptionKind::Bool, false, 0.0, 0.0, false, {}, ""}
         };
     }
@@ -330,10 +365,16 @@ public:
         };
 
         std::vector<InputDef> defs;
-        if (req.options.contains("Inputs") && req.options["Inputs"].is_array() && !req.options["Inputs"].empty()) {
+        nlohmann::json inputs = req.options.contains("Inputs") ? req.options["Inputs"] : nlohmann::json();
+        if (inputs.is_string()) {
+            inputs = nlohmann::json::parse(inputs.get<std::string>(), nullptr, false);
+            if (!inputs.is_array()) return invalid_arg("Inputs must be a JSON array of objects");
+        }
+        if (inputs.is_array() && !inputs.empty()) {
             int idx = 1;
-            for (const auto& item : req.options["Inputs"]) {
+            for (const auto& item : inputs) {
                 InputDef d;
+                if (!item.is_object()) return invalid_arg("Inputs must be a JSON array of objects");
                 d.name = item.value("name", "X" + std::to_string(idx++));
                 d.dist = to_lower_copy(item.value("dist", "Normal"));
                 d.p1 = item.value("p1", 0.0);
@@ -352,7 +393,22 @@ public:
         }
 
         const std::string model = to_lower_copy(req.option_str("Model", "LinearSum"));
-        const int n_int = std::clamp(req.option_int("N", 2000), 10, 500000);
+        const int n_int = req.option_int("N", 2000);
+        if (n_int < 10 || n_int > 500000) return invalid_arg("The number of simulations must be from 10 to 500000");
+        for (const auto& d : defs) {
+            std::string problem;
+            if (d.dist == "normal") {
+                if (!(d.p2 >= 0.0)) problem = "the standard deviation cannot be negative";
+            } else if (d.dist == "uniform") {
+                if (!(d.p1 < d.p2)) problem = "the minimum must be below the maximum";
+            } else if (d.dist == "triangular") {
+                if (!(d.p1 <= d.p2 && d.p2 <= d.p3 && d.p1 < d.p3)) problem = "minimum <= mode <= maximum is required";
+            } else {
+                problem = "unknown distribution '" + d.dist + "'";
+            }
+            if (!problem.empty()) return invalid_arg(d.name + ": " + problem);
+        }
+        if ((model == "quotient" || model == "difference") && defs.size() != 2) return invalid_arg("This model needs exactly two inputs");
         const auto n = static_cast<size_t>(n_int);
         const uint64_t seed = static_cast<uint64_t>(std::max(0, req.option_int("Seed", 42)));
         st::math::StatRng rng(seed);
@@ -361,6 +417,7 @@ public:
         std::vector<std::vector<double>> xs(k, std::vector<double>(n, 0.0));
         for (size_t j = 0; j < k; ++j) {
             for (size_t i = 0; i < n; ++i) {
+                if (i % 65536 == 0) job.throw_if_cancelled();
                 if (defs[j].dist == "uniform") {
                     xs[j][i] = rng.uniform(defs[j].p1, defs[j].p2);
                 } else if (defs[j].dist == "triangular") {
@@ -399,20 +456,25 @@ public:
         const auto stats = st::math::compute_summary_stats(y);
         const auto sorted = st::math::clean_and_sort(y);
         const bool check_specs = req.option_bool("CheckSpecs", false);
-        const double lsl = req.option_double("LowerSpec", 0.0);
-        const double usl = req.option_double("UpperSpec", 0.0);
+        const double lsl = req.option_double("LowerSpec", kNaN);
+        const double usl = req.option_double("UpperSpec", kNaN);
+        if (check_specs && std::isnan(lsl) && std::isnan(usl)) return invalid_arg("Enter a lower or an upper spec limit");
+        if (check_specs && lsl >= usl) return invalid_arg("The lower spec limit must be below the upper one");
         size_t n_below = 0, n_above = 0;
         if (check_specs && !sorted.empty()) {
             for (double v : sorted) {
                 if (v < lsl) ++n_below;
-                if (usl > lsl && v > usl) ++n_above;
+                if (v > usl) ++n_above;
             }
         }
-        const double p_oos = (!sorted.empty())
+        const double p_oos = (check_specs && !sorted.empty())
             ? (static_cast<double>(n_below + n_above) / static_cast<double>(sorted.size()))
-            : 0.0;
+            : kNaN;
 
         ProcedureOutput out;
+        if (sorted.size() < n) {
+            out.warnings.push_back(std::to_string(n - sorted.size()) + " trial(s) divided by zero and were left out.");
+        }
         out.procedure_id = "MC_GENERAL";
         out.title = "Monte Carlo Propagation (" + model + ", N=" + std::to_string(n) + ")";
         out.scalars["mean"] = stats.mean;
@@ -442,8 +504,8 @@ public:
                 {cell_str("Max"), cell_num(stats.maximum)}
             };
             if (check_specs) {
-                t.rows.push_back({cell_str("P(Y < LSL)"), cell_num(static_cast<double>(n_below) / static_cast<double>(std::max<size_t>(1, sorted.size())))});
-                if (usl > lsl) {
+                if (!std::isnan(lsl)) t.rows.push_back({cell_str("P(Y < LSL)"), cell_num(static_cast<double>(n_below) / static_cast<double>(std::max<size_t>(1, sorted.size())))});
+                if (!std::isnan(usl)) {
                     t.rows.push_back({cell_str("P(Y > USL)"), cell_num(static_cast<double>(n_above) / static_cast<double>(std::max<size_t>(1, sorted.size())))});
                 }
                 t.rows.push_back({cell_str("Total P(Out of Spec)"), cell_num(p_oos)});
@@ -484,8 +546,8 @@ public:
             s.color = "#2563EB";
             p.series.push_back(std::move(s));
             if (check_specs) {
-                p.ref_lines.push_back({false, lsl, "LSL", "#DC2626", "dash"});
-                if (usl > lsl) p.ref_lines.push_back({false, usl, "USL", "#DC2626", "dash"});
+                if (!std::isnan(lsl)) p.ref_lines.push_back({false, lsl, "LSL", "#DC2626", "dash"});
+                if (!std::isnan(usl)) p.ref_lines.push_back({false, usl, "USL", "#DC2626", "dash"});
             }
             out.plots.push_back(std::move(p));
         }
@@ -575,37 +637,70 @@ public:
         if (job.is_cancelled()) {
             return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
         }
-        const int horizon = std::clamp(req.option_int("Horizon", 20), 1, 500);
-        const int n_paths = std::clamp(req.option_int("Paths", 500), 10, 50000);
-        const int d_ord = std::clamp(req.option_int("DiffOrder", 0), 0, 2);
+        const int horizon = req.option_int("Horizon", 20);
+        const int n_paths = req.option_int("Paths", 500);
+        const int d_ord = req.option_int("DiffOrder", 0);
+        if (horizon < 1 || horizon > 500 || n_paths < 10 || n_paths > 50000 || d_ord < 0 || d_ord > 2) {
+            return invalid_arg("Horizon must be 1 to 500, paths 10 to 50000 and the integration order 0 to 2");
+        }
         const uint64_t seed = static_cast<uint64_t>(std::max(0, req.option_int("Seed", 42)));
 
-        std::vector<double> phi = parse_double_list(req.option_str("ARCoeffs", "0.7"));
+        const auto phi_res = parse_numbers(req.option_str("ARCoeffs", "0.7"), "AR Coefficients");
+        if (!phi_res) return phi_res.error();
+        std::vector<double> phi = *phi_res;
         double intercept = req.option_double("Constant", 0.0);
-        double sigma = std::max(1e-6, req.option_double("Sigma", 1.0));
+        double sigma = req.option_double("Sigma", 1.0);
+        if (!(sigma >= 0.0)) return invalid_arg("The innovation standard deviation cannot be negative");
         std::vector<double> seed_hist;
+        std::vector<std::string> warnings;
+        // State of the integrated series before the first simulated step
+        double last_obs = 0.0, last_slope = 0.0;
 
-        const std::string col_name = req.input_str("Data");
-        if (!col_name.empty()) {
-            const auto hist = extract_series(databook, req, "Data");
-            if (hist.size() >= 6) {
-                const std::vector<double> work = (d_ord > 0) ? st::math::difference(hist, d_ord, 0) : hist;
-                const int p_fit = std::clamp(req.option_int("AROrder", 1), 1, std::max(1, static_cast<int>(work.size()) - 3));
-                auto fit = st::math::fit_ar(work, p_fit, 1, 0.95, true);
-                if (fit) {
-                    phi = fit->phi;
-                    intercept = fit->intercept;
-                    sigma = std::sqrt(std::max(fit->sigma2, 1e-12));
-                    const size_t keep = std::min(work.size(), phi.size());
-                    seed_hist.assign(work.end() - static_cast<std::ptrdiff_t>(keep), work.end());
-                }
+        if (!req.input_str("Data").empty()) {
+            const auto hist_res = extract_series(databook, req, "Data");
+            if (!hist_res) return hist_res.error();
+            const auto& hist = hist_res->values;
+            warnings = hist_res->warnings;
+            const int p_fit = req.option_int("AROrder", 1);
+            const std::vector<double> work = st::math::difference(hist, d_ord, 0);
+            if (p_fit < 1 || work.size() < static_cast<size_t>(p_fit) + 3) {
+                return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                            "The data column has " + std::to_string(hist.size()) + " values; at least " +
+                                                std::to_string(p_fit + 3 + d_ord) + " are needed to fit this model");
             }
+            const auto [mn, mx] = std::minmax_element(work.begin(), work.end());
+            const double size = std::max(std::abs(*mn), std::abs(*mx));
+            if (*mx - *mn <= 1e-12 * size) {
+                phi = {0.0};
+                intercept = *mn;
+                sigma = 0.0;
+                warnings.push_back(std::string("The data are constant") + (d_ord > 0 ? " after differencing" : "") +
+                                   ", so there is no random variation to simulate: all paths are equal.");
+            } else {
+                const auto fit = st::math::fit_ar(work, p_fit, 1, 0.95, true);
+                if (!fit) return fit.error();
+                phi = fit->phi;
+                intercept = fit->intercept;
+                sigma = std::sqrt(fit->sigma2);
+            }
+            seed_hist.assign(work.end() - static_cast<std::ptrdiff_t>(phi.size()), work.end());
+            last_obs = hist.back();
+            if (d_ord == 2) last_slope = hist.back() - hist[hist.size() - 2];
         }
-        if (phi.empty()) phi = {0.7};
+        if (phi.empty()) return invalid_arg("Enter at least one AR coefficient");
         const size_t p = phi.size();
-        const double init_level = (seed_hist.empty() && !col_name.empty()) ? 0.0 : 0.0;
-        if (seed_hist.size() < p) {
-            seed_hist.assign(p, intercept / std::max(1e-6, 1.0 - std::accumulate(phi.begin(), phi.end(), 0.0)));
+
+        // Stationary when every eigenvalue of the companion matrix lies inside the unit circle
+        Eigen::MatrixXd companion = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(p), static_cast<Eigen::Index>(p));
+        for (size_t j = 0; j < p; ++j) companion(0, static_cast<Eigen::Index>(j)) = phi[j];
+        for (Eigen::Index j = 1; j < companion.rows(); ++j) companion(j, j - 1) = 1.0;
+        const bool stationary = companion.eigenvalues().cwiseAbs().maxCoeff() < 1.0 - 1e-9;
+        if (!stationary) {
+            warnings.push_back("The AR coefficients describe a non-stationary process: the simulated paths have no fixed mean level and spread without limit.");
+        }
+        if (seed_hist.empty()) {
+            // Without data the paths start at the process mean, or at 0 when there is none
+            seed_hist.assign(p, stationary ? intercept / (1.0 - std::accumulate(phi.begin(), phi.end(), 0.0)) : 0.0);
         }
 
         // Simulate paths: store values per step for quantile calculation
@@ -614,17 +709,11 @@ public:
         for (auto& v : by_step) v.reserve(static_cast<size_t>(n_paths));
         std::vector<double> terminal(static_cast<size_t>(n_paths), 0.0);
 
-        // Optional history anchor if Data provided and d > 0
-        double last_obs = init_level;
-        if (!col_name.empty()) {
-            const auto hist = extract_series(databook, req, "Data");
-            if (!hist.empty()) last_obs = hist.back();
-        }
-
         for (int s = 0; s < n_paths; ++s) {
+            if (s % 256 == 0) job.throw_if_cancelled();
             std::vector<double> buf = seed_hist;
             double level = last_obs;
-            double slope = 0.0;
+            double slope = last_slope;
             for (int h = 0; h < horizon; ++h) {
                 double val = intercept + rng.normal(0.0, sigma);
                 for (size_t j = 0; j < p; ++j) {
@@ -670,6 +759,7 @@ public:
         }
 
         ProcedureOutput out;
+        out.warnings = warnings;
         out.procedure_id = "MC_ARIMA";
         out.title = "Monte Carlo ARIMA(" + std::to_string(p) + "," + std::to_string(d_ord) + ",0) Simulation";
         out.scalars["horizon"] = static_cast<double>(horizon);
@@ -752,7 +842,8 @@ public:
 
     std::vector<SaveItemSpec> save_items() const override {
         return {
-            {"mvn_cols", "Simulated Columns", "MVN_1", "One column per dimension"}
+            {"MVN_1", "Simulated Variable 1", "MVN_1", "One column per variable; named SIM_... when source columns are given"},
+            {"MVN_2", "Simulated Variable 2", "MVN_2", ""}
         };
     }
 
@@ -763,7 +854,8 @@ public:
         if (job.is_cancelled()) {
             return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
         }
-        const int n = std::clamp(req.option_int("N", 1000), 10, 200000);
+        const int n = req.option_int("N", 1000);
+        if (n < 10 || n > 200000) return invalid_arg("Sample size must be from 10 to 200000");
         const uint64_t seed = static_cast<uint64_t>(std::max(0, req.option_int("Seed", 42)));
 
         Eigen::VectorXd target_mean;
@@ -795,8 +887,11 @@ public:
             target_mean = M.colwise().mean().transpose();
             target_cov = st::math::covariance_matrix(M);
         } else {
-            const auto mu_vec = parse_double_list(req.option_str("Means", "0,0"));
-            const auto cov_vec = parse_double_list(req.option_str("Covariance", "1,0.5,0.5,1"));
+            const auto mu_res = parse_numbers(req.option_str("Means", "0,0"), "Target Means");
+            if (!mu_res) return mu_res.error();
+            const auto cov_res = parse_numbers(req.option_str("Covariance", "1,0.5,0.5,1"), "Target Covariance");
+            if (!cov_res) return cov_res.error();
+            const auto &mu_vec = *mu_res, &cov_vec = *cov_res;
             const size_t d = mu_vec.size();
             if (d < 1 || cov_vec.size() != d * d) {
                 return st::core::make_error(st::core::ErrorCode::InvalidArgument,
@@ -811,6 +906,24 @@ public:
                     target_cov(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) = cov_vec[i * d + j];
                 }
             }
+        }
+
+        // A covariance matrix must be symmetric with no negative eigenvalue
+        const Eigen::VectorXd sds = target_cov.diagonal().cwiseMax(0.0).cwiseSqrt();
+        for (Eigen::Index i = 0; i < target_cov.rows(); ++i) {
+            if (target_cov(i, i) < 0.0) return invalid_arg("The variance of variable " + std::to_string(i + 1) + " is negative");
+            for (Eigen::Index j = 0; j < i; ++j) {
+                if (std::abs(target_cov(i, j) - target_cov(j, i)) > 1e-9 * sds(i) * sds(j) + 1e-300) {
+                    return invalid_arg("The covariance matrix is not symmetric: entries (" + std::to_string(j + 1) + "," + std::to_string(i + 1) +
+                                       ") = " + fmt_num(target_cov(j, i), 6) + " and (" + std::to_string(i + 1) + "," + std::to_string(j + 1) +
+                                       ") = " + fmt_num(target_cov(i, j), 6) + " differ");
+                }
+            }
+        }
+        const Eigen::VectorXd eig = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(target_cov, Eigen::EigenvaluesOnly).eigenvalues();
+        if (eig.minCoeff() < -1e-10 * std::max(eig.maxCoeff(), 0.0)) {
+            return invalid_arg("The covariance matrix is not positive semi-definite (smallest eigenvalue " + fmt_num(eig.minCoeff(), 4) +
+                               "); no distribution has these covariances");
         }
 
         const Eigen::Index d = target_mean.size();
@@ -897,7 +1010,7 @@ public:
 };
 
 // -----------------------------------------------------------------------------
-// 20. KRIGING — 2D Ordinary Kriging (delegation-ready engine struct)
+// 20. KRIGING — 2D Ordinary Kriging
 // -----------------------------------------------------------------------------
 struct VariogramParams {
     std::string model{"spherical"};  // "spherical", "exponential", "gaussian"
@@ -906,95 +1019,187 @@ struct VariogramParams {
     double range{1.0};  // positive range
 };
 
-// Clean, standalone 2D Ordinary Kriging solver structured for future delegation
-// to GeostatWorkbench (gw::kriging).
+// Correlation-type part of the variogram models: 0 at h = 0, 1 (or close to it) at h = range
+double variogram_shape(const std::string& model, double hr) {
+    if (model == "exponential") return -std::expm1(-3.0 * hr);
+    if (model == "gaussian") return -std::expm1(-3.0 * hr * hr);
+    return hr >= 1.0 ? 1.0 : 1.5 * hr - 0.5 * hr * hr * hr;
+}
+
+struct VariogramLag {
+    double h{0.0};       // mean distance of the pairs
+    double gamma{0.0};   // half the mean squared difference
+    double pairs{0.0};
+};
+
+// Sample variogram in 15 classes up to half the largest distance. Beyond 2000 points an evenly
+// spaced subset is used, since the number of pairs grows with the square.
+std::vector<VariogramLag> sample_variogram(const std::vector<double>& x, const std::vector<double>& y, const std::vector<double>& z,
+                                           double max_lag, const st::core::JobContext& job) {
+    constexpr size_t kLags = 15;
+    std::vector<VariogramLag> lags(kLags);
+    const size_t step = (x.size() + 1999) / 2000;
+    for (size_t i = 0; i < x.size(); i += step) {
+        job.throw_if_cancelled();
+        for (size_t j = i + step; j < x.size(); j += step) {
+            const double h = std::hypot(x[i] - x[j], y[i] - y[j]);
+            if (h > max_lag) continue;
+            auto& lag = lags[std::min(kLags - 1, static_cast<size_t>(h / max_lag * static_cast<double>(kLags)))];
+            lag.h += h;
+            lag.gamma += 0.5 * (z[i] - z[j]) * (z[i] - z[j]);
+            lag.pairs += 1.0;
+        }
+    }
+    std::erase_if(lags, [](const VariogramLag& l) { return l.pairs == 0.0; });
+    for (auto& l : lags) {
+        l.h /= l.pairs;
+        l.gamma /= l.pairs;
+    }
+    return lags;
+}
+
+// Weighted least squares fit of the partial sill and range for a given nugget, in two rounds:
+// weights = pairs, then pairs / fitted^2. A positive `sill` or `range` is kept fixed.
+bool fit_variogram(const std::vector<VariogramLag>& lags, const std::string& model, double nugget, double& sill, double& range,
+                   double max_lag) {
+    const bool fix_sill = sill > 0.0, fix_range = range > 0.0;
+    if (lags.size() < 3) return false;
+    std::vector<double> w;
+    for (const auto& l : lags) w.push_back(l.pairs);
+    double c = 0.0, a = range;
+    for (int round = 0; round < 2; ++round) {
+        const auto partial_sill = [&](double r) {
+            if (fix_sill) return sill - nugget;
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < lags.size(); ++i) {
+                const double f = variogram_shape(model, lags[i].h / r);
+                num += w[i] * f * (lags[i].gamma - nugget);
+                den += w[i] * f * f;
+            }
+            return den > 0.0 ? std::max(0.0, num / den) : 0.0;
+        };
+        const auto sse = [&](double r) {
+            const double ps = partial_sill(r);
+            double s = 0.0;
+            for (size_t i = 0; i < lags.size(); ++i) {
+                s += w[i] * std::pow(lags[i].gamma - nugget - ps * variogram_shape(model, lags[i].h / r), 2);
+            }
+            return s;
+        };
+        if (!fix_range) {
+            // The sum of squares can have several minima: scan, then refine around the best range
+            const double lo = 0.5 * lags.front().h, hi = 3.0 * max_lag;
+            constexpr int kScan = 60;
+            const double ratio = std::pow(hi / lo, 1.0 / kScan);
+            double best = std::numeric_limits<double>::infinity();
+            for (int i = 0; i <= kScan; ++i) {
+                const double r = lo * std::pow(ratio, i);
+                if (const double s = sse(r); s < best) {
+                    best = s;
+                    a = r;
+                }
+            }
+            a = st::math::minimize_1d(sse, std::max(lo, a / ratio), std::min(hi, a * ratio), 1e-10 * a, 200).x[0];
+        }
+        c = partial_sill(a);
+        if (!(c > 0.0)) return false;
+        for (size_t i = 0; i < lags.size(); ++i) {
+            const double g = nugget + c * variogram_shape(model, lags[i].h / a);
+            w[i] = lags[i].pairs / (g * g);
+        }
+    }
+    sill = nugget + c;
+    range = a;
+    return true;
+}
+
+// 2D ordinary kriging. Up to kGlobal points one system with all data is solved; larger data sets
+// use the kNear nearest points of every target.
 struct OrdinaryKrigingEngine {
+    static constexpr size_t kGlobal = 1000;
+    static constexpr size_t kNear = 48;
     std::vector<double> x;
     std::vector<double> y;
     std::vector<double> z;
     VariogramParams params;
-    Eigen::MatrixXd kriging_matrix_inv_source;
-    Eigen::PartialPivLU<Eigen::MatrixXd> lu;
-    Eigen::VectorXd rhs_z;
-    bool ready{false};
+    Eigen::PartialPivLU<Eigen::MatrixXd> lu;  // all-data system
 
-    [[nodiscard]] static double semivariogram(double h, const VariogramParams& vp) {
-        if (h <= 0.0) return 0.0;
-        const double partial_sill = std::max(0.0, vp.sill - vp.nugget);
-        const double r = std::max(vp.range, 1e-12);
-        const double hr = h / r;
-        if (vp.model == "exponential") {
-            return vp.nugget + partial_sill * (1.0 - std::exp(-3.0 * hr));
-        }
-        if (vp.model == "gaussian") {
-            return vp.nugget + partial_sill * (1.0 - std::exp(-3.0 * hr * hr));
-        }
-        // Spherical (default)
-        if (hr >= 1.0) return vp.nugget + partial_sill;
-        return vp.nugget + partial_sill * (1.5 * hr - 0.5 * hr * hr * hr);
+    [[nodiscard]] bool local() const { return x.size() > kGlobal; }
+
+    [[nodiscard]] double covariance(double h) const {
+        if (h <= 0.0) return params.sill;
+        return (params.sill - params.nugget) * (1.0 - variogram_shape(params.model, h / params.range));
     }
 
-    [[nodiscard]] static double covariance(double h, const VariogramParams& vp) {
-        return std::max(0.0, vp.sill - semivariogram(h, vp));
-    }
-
-    bool fit() {
-        const auto n = static_cast<Eigen::Index>(x.size());
-        if (n < 3) return false;
-        Eigen::MatrixXd K(n + 1, n + 1);
-        K.setZero();
-        for (Eigen::Index i = 0; i < n; ++i) {
-            for (Eigen::Index j = i; j < n; ++j) {
-                const double dx = x[static_cast<size_t>(i)] - x[static_cast<size_t>(j)];
-                const double dy = y[static_cast<size_t>(i)] - y[static_cast<size_t>(j)];
-                const double h = std::sqrt(dx * dx + dy * dy);
-                const double c = (i == j) ? (params.sill + 1e-10 * std::max(params.sill, 1.0)) : covariance(h, params);
-                K(i, j) = c;
-                K(j, i) = c;
+    [[nodiscard]] Eigen::MatrixXd system(const std::vector<size_t>& idx) const {
+        const auto m = static_cast<Eigen::Index>(idx.size());
+        Eigen::MatrixXd K = Eigen::MatrixXd::Constant(m + 1, m + 1, 1.0);
+        for (Eigen::Index i = 0; i < m; ++i) {
+            const size_t a = idx[static_cast<size_t>(i)];
+            K(i, i) = params.sill * (1.0 + 1e-10);
+            for (Eigen::Index j = i + 1; j < m; ++j) {
+                const size_t b = idx[static_cast<size_t>(j)];
+                K(i, j) = K(j, i) = covariance(std::hypot(x[a] - x[b], y[a] - y[b]));
             }
-            K(i, n) = 1.0;
-            K(n, i) = 1.0;
         }
-        K(n, n) = 0.0;
-        kriging_matrix_inv_source = K;
-        lu.compute(K);
-        rhs_z.resize(n + 1);
-        for (Eigen::Index i = 0; i < n; ++i) rhs_z(i) = z[static_cast<size_t>(i)];
-        rhs_z(n) = 0.0;
-        ready = true;
-        return true;
+        K(m, m) = 0.0;
+        // The unbiasedness row is scaled with the sill, so the conditioning does not depend on the units of Z
+        K.row(m).head(m) *= params.sill;
+        K.col(m).head(m) *= params.sill;
+        return K;
     }
 
-    [[nodiscard]] std::pair<double, double> predict(double px, double py) const {
-        if (!ready) return {kNaN, kNaN};
-        const auto n = static_cast<Eigen::Index>(x.size());
-        Eigen::VectorXd k0(n + 1);
-        for (Eigen::Index i = 0; i < n; ++i) {
-            const double dx = x[static_cast<size_t>(i)] - px;
-            const double dy = y[static_cast<size_t>(i)] - py;
-            const double h = std::sqrt(dx * dx + dy * dy);
-            k0(i) = covariance(h, params);
+    void fit() {
+        if (local()) return;
+        std::vector<size_t> all(x.size());
+        std::iota(all.begin(), all.end(), size_t{0});
+        lu.compute(system(all));
+    }
+
+    [[nodiscard]] std::pair<double, double> solve_at(double px, double py, const std::vector<size_t>& idx,
+                                                     const Eigen::PartialPivLU<Eigen::MatrixXd>& sys) const {
+        const auto m = static_cast<Eigen::Index>(idx.size());
+        Eigen::VectorXd k0(m + 1);
+        for (Eigen::Index i = 0; i < m; ++i) {
+            k0(i) = covariance(std::hypot(x[idx[static_cast<size_t>(i)]] - px, y[idx[static_cast<size_t>(i)]] - py));
         }
-        k0(n) = 1.0;
-        const Eigen::VectorXd w = lu.solve(k0);
+        k0(m) = params.sill;
+        const Eigen::VectorXd w = sys.solve(k0);
         double est = 0.0;
-        for (Eigen::Index i = 0; i < n; ++i) {
-            est += w(i) * z[static_cast<size_t>(i)];
-        }
-        const double var = std::max(0.0, params.sill - w.dot(k0));
-        return {est, var};
+        for (Eigen::Index i = 0; i < m; ++i) est += w(i) * z[idx[static_cast<size_t>(i)]];
+        return {est, std::max(0.0, params.sill - w.dot(k0))};
     }
 
-    // Leave-one-out cross-validation via Dubrule's exact formula using K^{-1}.
-    [[nodiscard]] std::vector<double> loocv_errors() const {
-        const auto n = static_cast<Eigen::Index>(x.size());
-        std::vector<double> errs(static_cast<size_t>(n), 0.0);
-        if (!ready) return errs;
-        const Eigen::MatrixXd Kinv = lu.inverse();
-        const Eigen::VectorXd alpha = Kinv * rhs_z;
-        for (Eigen::Index i = 0; i < n; ++i) {
-            const double diag = Kinv(i, i);
-            errs[static_cast<size_t>(i)] = (std::abs(diag) > 1e-15) ? (alpha(i) / diag) : 0.0;
+    // Prediction and kriging variance; `skip` leaves one data point out.
+    [[nodiscard]] std::pair<double, double> predict(double px, double py, size_t skip = static_cast<size_t>(-1)) const {
+        std::vector<size_t> idx(x.size());
+        std::iota(idx.begin(), idx.end(), size_t{0});
+        if (!local()) return solve_at(px, py, idx, lu);
+        if (skip < idx.size()) idx.erase(idx.begin() + static_cast<std::ptrdiff_t>(skip));
+        const auto dist2 = [&](size_t i) { return (x[i] - px) * (x[i] - px) + (y[i] - py) * (y[i] - py); };
+        std::nth_element(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(kNear), idx.end(),
+                         [&](size_t a, size_t b) { return dist2(a) < dist2(b); });
+        idx.resize(kNear);
+        return solve_at(px, py, idx, Eigen::PartialPivLU<Eigen::MatrixXd>(system(idx)));
+    }
+
+    // Leave-one-out errors: from the inverse of the all-data system (Dubrule), or by direct
+    // re-prediction with neighbourhoods. Points beyond the first 5000 evenly spaced ones stay NaN.
+    [[nodiscard]] std::vector<double> loocv_errors(const st::core::JobContext& job) const {
+        const size_t n = x.size();
+        std::vector<double> errs(n, kNaN);
+        if (!local()) {
+            const auto m = static_cast<Eigen::Index>(n);
+            const Eigen::MatrixXd Kinv = lu.inverse();
+            Eigen::VectorXd rhs = Eigen::VectorXd::Zero(m + 1);
+            for (Eigen::Index i = 0; i < m; ++i) rhs(i) = z[static_cast<size_t>(i)];
+            const Eigen::VectorXd alpha = Kinv * rhs;
+            for (Eigen::Index i = 0; i < m; ++i) errs[static_cast<size_t>(i)] = alpha(i) / Kinv(i, i);
+            return errs;
+        }
+        for (size_t i = 0; i < n; i += (n + 4999) / 5000) {
+            if (i % 64 == 0) job.throw_if_cancelled();
+            errs[i] = z[i] - predict(x[i], y[i], i).first;
         }
         return errs;
     }
@@ -1031,9 +1236,9 @@ public:
             {"Nugget", "Nugget (C0)", OptionKind::Double, 0.0, 0.0, 1e12, true, {},
              "Nugget effect (0 = exact interpolator)"},
             {"Sill", "Total Sill (C0+C1, 0=auto)", OptionKind::Double, 0.0, 0.0, 1e12, true, {},
-             "Total sill (0 = sample variance)"},
+             "Total sill (0 = fitted to the sample variogram)"},
             {"Range", "Range (a, 0=auto)", OptionKind::Double, 0.0, 0.0, 1e12, true, {},
-             "Effective range (0 = 50% of spatial diameter)"},
+             "Range (0 = fitted to the sample variogram)"},
             {"GridX", "Grid Columns (nx)", OptionKind::Int, 25, 5.0, 100.0, true, {}, ""},
             {"GridY", "Grid Rows (ny)", OptionKind::Int, 25, 5.0, 100.0, true, {}, ""}
         };
@@ -1042,6 +1247,7 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"summary", "Variogram & Cross-Validation Summary", OutputKind::Table, true, {}},
+            {"variogram_plot", "Sample & Model Variogram", OutputKind::Plot, true, {}},
             {"prediction_map", "Kriging Prediction Heatmap", OutputKind::Plot, true, {}},
             {"variance_map", "Kriging Variance Heatmap", OutputKind::Plot, true, {}},
             {"cv_plot", "Cross-Validation Scatter", OutputKind::Plot, true, {}}
@@ -1055,56 +1261,96 @@ public:
         if (job.is_cancelled()) {
             return st::core::make_error(st::core::ErrorCode::Cancelled, "Cancelled");
         }
-        const auto* xc = databook.resolve_column(req.input_str("X"));
-        const auto* yc = databook.resolve_column(req.input_str("Y"));
-        const auto* zc = databook.resolve_column(req.input_str("Z"));
-        if (!xc || !yc || !zc) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "X, Y, and Z columns are required");
-        }
+        const auto xc_res = required_column(databook, req, "X");
+        if (!xc_res) return xc_res.error();
+        const auto yc_res = required_column(databook, req, "Y");
+        if (!yc_res) return yc_res.error();
+        const auto zc_res = required_column(databook, req, "Z");
+        if (!zc_res) return zc_res.error();
+        const auto *xc = *xc_res, *yc = *yc_res, *zc = *zc_res;
         std::vector<std::vector<double>> aligned;
-        if (!extract_aligned_columns({xc, yc, zc}, req, aligned) || aligned[0].size() < 4) {
-            return st::core::make_error(st::core::ErrorCode::InsufficientData,
-                                        "KRIGING requires at least 4 complete (X, Y, Z) points");
-        }
+        (void)extract_aligned_columns({xc, yc, zc}, req, aligned);
+        std::vector<std::string> warnings;
 
+        // Points at the same location make the system singular: replace them by their mean
+        std::map<std::pair<double, double>, std::pair<double, double>> sites;  // location -> sum of z, count
+        for (size_t i = 0; i < aligned[0].size(); ++i) {
+            auto& site = sites[{aligned[0][i], aligned[1][i]}];
+            site.first += aligned[2][i];
+            site.second += 1.0;
+        }
+        if (sites.size() < aligned[0].size()) {
+            warnings.push_back(std::to_string(aligned[0].size() - sites.size()) +
+                               " point(s) share a location with another one; each such location was replaced by its mean value.");
+            aligned.assign(3, {});
+            for (const auto& [loc, sum] : sites) {
+                aligned[0].push_back(loc.first);
+                aligned[1].push_back(loc.second);
+                aligned[2].push_back(sum.first / sum.second);
+            }
+        }
         const size_t n = aligned[0].size();
+        if (n < 4) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "KRIGING requires at least 4 complete (X, Y, Z) points at different locations");
+        }
+        constexpr size_t kMaxPoints = 50000;
+        if (n > kMaxPoints) return invalid_arg("KRIGING handles at most " + std::to_string(kMaxPoints) + " points");
+
         const auto [xmin_it, xmax_it] = std::minmax_element(aligned[0].begin(), aligned[0].end());
         const auto [ymin_it, ymax_it] = std::minmax_element(aligned[1].begin(), aligned[1].end());
         const double xmin = *xmin_it, xmax = *xmax_it;
         const double ymin = *ymin_it, ymax = *ymax_it;
-        const double diag = std::sqrt((xmax - xmin) * (xmax - xmin) + (ymax - ymin) * (ymax - ymin));
+        const double diag = std::hypot(xmax - xmin, ymax - ymin);
         const auto z_stats = st::math::compute_summary_stats(aligned[2]);
 
         VariogramParams vp;
         vp.model = to_lower_copy(req.option_str("Variogram", "Spherical"));
-        vp.nugget = std::max(0.0, req.option_double("Nugget", 0.0));
-        const double opt_sill = req.option_double("Sill", 0.0);
-        const double opt_range = req.option_double("Range", 0.0);
-        vp.sill = (opt_sill > 0.0) ? std::max(opt_sill, vp.nugget + 1e-9) : std::max(z_stats.variance, vp.nugget + 1e-6);
-        vp.range = (opt_range > 0.0) ? opt_range : std::max(0.5 * diag, 1e-6);
+        vp.nugget = req.option_double("Nugget", 0.0);
+        vp.sill = req.option_double("Sill", 0.0);
+        vp.range = req.option_double("Range", 0.0);
+        if (vp.nugget < 0.0 || vp.sill < 0.0 || vp.range < 0.0) return invalid_arg("Nugget, sill and range cannot be negative");
+        if (vp.sill > 0.0 && vp.sill <= vp.nugget) return invalid_arg("The total sill must be larger than the nugget");
+        const auto lags = sample_variogram(aligned[0], aligned[1], aligned[2], 0.5 * diag, job);
+        const bool automatic = !(vp.sill > 0.0) || !(vp.range > 0.0);
+        if (automatic) {
+            if (!(z_stats.maximum > z_stats.minimum)) return invalid_arg("Z has the same value everywhere, so no variogram can be fitted");
+            if (!fit_variogram(lags, vp.model, vp.nugget, vp.sill, vp.range, 0.5 * diag)) {
+                if (!(vp.sill > 0.0)) vp.sill = vp.nugget + z_stats.variance;
+                if (!(vp.range > 0.0)) vp.range = 0.5 * diag;
+                warnings.push_back("The variogram could not be fitted; the sample variance and half the diagonal of the area were used as sill and range.");
+            } else if (!(req.option_double("Range", 0.0) > 0.0) && vp.range > 0.99 * 1.5 * diag) {
+                warnings.push_back("The sample variogram does not level off within the area, so the fitted range is only the largest value tried and the sill is uncertain.");
+            }
+        }
 
         OrdinaryKrigingEngine engine;
         engine.x = std::move(aligned[0]);
         engine.y = std::move(aligned[1]);
         engine.z = std::move(aligned[2]);
         engine.params = vp;
-        if (!engine.fit()) {
-            return st::core::make_error(st::core::ErrorCode::SingularMatrix, "Failed to assemble Kriging matrix");
+        engine.fit();
+        if (engine.local()) {
+            warnings.push_back("With more than " + std::to_string(OrdinaryKrigingEngine::kGlobal) + " points every prediction uses the " +
+                               std::to_string(OrdinaryKrigingEngine::kNear) + " nearest points only.");
         }
 
         // Exactness / LOOCV diagnostics
-        const auto cv_err = engine.loocv_errors();
-        double cv_me = 0.0, cv_mae = 0.0, cv_mse = 0.0;
-        std::vector<double> cv_pred(n);
+        const auto cv_err = engine.loocv_errors(job);
+        double cv_me = 0.0, cv_mae = 0.0, cv_mse = 0.0, n_cv = 0.0;
+        std::vector<double> cv_pred, cv_obs;
         for (size_t i = 0; i < n; ++i) {
-            cv_pred[i] = engine.z[i] - cv_err[i];
+            if (!std::isfinite(cv_err[i])) continue;
+            cv_pred.push_back(engine.z[i] - cv_err[i]);
+            cv_obs.push_back(engine.z[i]);
             cv_me += cv_err[i];
             cv_mae += std::abs(cv_err[i]);
             cv_mse += cv_err[i] * cv_err[i];
+            n_cv += 1.0;
         }
-        cv_me /= static_cast<double>(n);
-        cv_mae /= static_cast<double>(n);
-        cv_mse /= static_cast<double>(n);
+        cv_me /= n_cv;
+        cv_mae /= n_cv;
+        cv_mse /= n_cv;
         const double cv_rmse = std::sqrt(cv_mse);
 
         // Build prediction and kriging variance grids
@@ -1123,6 +1369,7 @@ public:
             col_lbl[static_cast<size_t>(ix)] = fmt_num(gx, 4);
         }
         for (int iy = 0; iy < ny; ++iy) {
+            job.throw_if_cancelled();
             const double gy = ymin + dy * static_cast<double>(iy) / static_cast<double>(ny - 1);
             row_lbl[static_cast<size_t>(iy)] = fmt_num(gy, 4);
             for (int ix = 0; ix < nx; ++ix) {
@@ -1139,6 +1386,7 @@ public:
         const auto [mid_est, mid_var] = engine.predict(0.5 * (xmin + xmax), 0.5 * (ymin + ymax));
 
         ProcedureOutput out;
+        out.warnings = warnings;
         out.procedure_id = "KRIGING";
         out.title = "Ordinary Kriging (" + vp.model + ")";
         out.scalars["n"] = static_cast<double>(n);
@@ -1178,8 +1426,37 @@ public:
                 {cell_str("Grid Pred Max"), cell_num(pred_max)},
                 {cell_str("Max Kriging Variance"), cell_num(var_max)}
             };
-            t.footnotes.push_back("Engine structured via OrdinaryKrigingEngine for seamless GeostatWorkbench delegation.");
+            if (automatic) t.footnotes.push_back("Sill and range marked 0 were fitted to the sample variogram by weighted least squares (weights: pairs and model).");
             out.tables.push_back(std::move(t));
+        }
+
+        if (req.output_enabled("variogram_plot") && !lags.empty()) {
+            PlotSpec p;
+            p.key = "variogram_plot";
+            p.title = "Sample Variogram and Model";
+            p.kind = PlotKind::Scatter;
+            p.x_label = "Distance";
+            p.y_label = "Semivariance";
+            PlotSeries pts;
+            pts.name = "Sample";
+            pts.kind = PlotKind::Scatter;
+            for (const auto& l : lags) {
+                pts.x.push_back(l.h);
+                pts.y.push_back(l.gamma);
+            }
+            pts.show_markers = true; pts.show_line = false; pts.color = "#2563EB";
+            PlotSeries line;
+            line.name = "Model (" + vp.model + ")";
+            line.kind = PlotKind::Line;
+            for (int i = 0; i <= 60; ++i) {
+                const double h = 0.5 * diag * static_cast<double>(i) / 60.0;
+                line.x.push_back(h);
+                line.y.push_back(vp.nugget + (vp.sill - vp.nugget) * variogram_shape(vp.model, h / vp.range));
+            }
+            line.show_line = true; line.show_markers = false; line.color = "#DC2626";
+            p.series.push_back(std::move(pts));
+            p.series.push_back(std::move(line));
+            out.plots.push_back(std::move(p));
         }
 
         if (req.output_enabled("prediction_map")) {
@@ -1221,7 +1498,7 @@ public:
             p.kind = PlotKind::Scatter;
             p.x_label = "Predicted " + zc->name;
             p.y_label = "Observed " + zc->name;
-            PlotSeries s{"LOOCV", PlotKind::Scatter, cv_pred, engine.z};
+            PlotSeries s{"LOOCV", PlotKind::Scatter, cv_pred, cv_obs};
             s.show_markers = true; s.show_line = false; s.color = "#2563EB";
             p.series.push_back(std::move(s));
             out.plots.push_back(std::move(p));
@@ -1241,4 +1518,4 @@ void register_forecast_life_sim(st::engine::ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<KrigingProcedure>());
 }
 
-}  // namespace st::proc::detail
+}  // namespace st::proc::fl_detail

@@ -1,17 +1,19 @@
 #include "st/io/html_publish.hpp"
 
+#include "file_util.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -19,9 +21,7 @@ namespace st::io {
 
 namespace {
 
-using st::core::ErrorCode;
 using st::core::Result;
-using st::core::make_error;
 using st::engine::CellValue;
 using st::engine::PlotKind;
 using st::engine::PlotSeries;
@@ -29,6 +29,8 @@ using st::engine::PlotSpec;
 using st::engine::ProcedureOutput;
 using st::engine::ReferenceLine;
 using st::engine::TableOutput;
+
+constexpr double kPi = 3.14159265358979323846;
 
 constexpr std::array<std::string_view, 10> kPalette{
     "#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED",
@@ -56,6 +58,19 @@ constexpr std::array<std::string_view, 10> kPalette{
     return out;
 }
 
+// Shortens a label to max_chars characters. Counts UTF-8 code points, so a
+// multi-byte character is never cut in half.
+[[nodiscard]] std::string ellipsize(const std::string& text, std::size_t max_chars) {
+    std::size_t chars = 0;
+    std::size_t cut = text.size();
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0U) == 0x80U) continue;
+        ++chars;
+        if (chars == max_chars) cut = i;
+    }
+    return chars > max_chars ? text.substr(0, cut) + "..." : text;
+}
+
 [[nodiscard]] std::string fmt_svg_coord(double v) {
     if (!std::isfinite(v)) return "0";
     std::ostringstream oss;
@@ -65,10 +80,17 @@ constexpr std::array<std::string_view, 10> kPalette{
 
 [[nodiscard]] std::string fmt_label(double v, int sig = 4) {
     if (!std::isfinite(v)) return "NA";
-    if (std::fabs(v) < 1e-12) return "0";
+    if (v == 0.0) return "0";
     std::ostringstream oss;
     oss << std::setprecision(sig) << v;
     return oss.str();
+}
+
+// Tick label with enough digits to tell neighbouring ticks apart.
+[[nodiscard]] std::string fmt_tick(double v, double step) {
+    if (v == 0.0 || !(step > 0.0)) return fmt_label(v);
+    const double digits = std::floor(std::log10(std::fabs(v))) - std::floor(std::log10(step)) + 1.0;
+    return fmt_label(v, static_cast<int>(std::clamp(digits, 4.0, 15.0)));
 }
 
 [[nodiscard]] std::string dash_array(std::string_view style) {
@@ -113,9 +135,14 @@ struct NiceAxis {
         max_v = 1.0;
     }
     if (min_v > max_v) std::swap(min_v, max_v);
-    if (std::fabs(max_v - min_v) < 1e-12) {
+    constexpr double kLimit = 4e307;  // keeps max_v - min_v finite
+    min_v = std::clamp(min_v, -kLimit, kLimit);
+    max_v = std::clamp(max_v, -kLimit, kLimit);
+    // "Constant" is judged relative to the values, so data around 1e-15 keep their shape.
+    const double magnitude = std::max(std::fabs(min_v), std::fabs(max_v));
+    if (max_v - min_v <= magnitude * 1e-12) {
         if (pad_zero_span) {
-            const double delta = (std::fabs(min_v) > 1e-6) ? std::fabs(min_v) * 0.2 : 1.0;
+            const double delta = magnitude > 0.0 ? magnitude * 0.2 : 1.0;
             min_v -= delta;
             max_v += delta;
         } else {
@@ -148,11 +175,11 @@ struct PlotBox {
     [[nodiscard]] double inner_w() const noexcept { return std::max(20.0, width - left - right); }
     [[nodiscard]] double inner_h() const noexcept { return std::max(20.0, height - top - bottom); }
     [[nodiscard]] double x_to_px(double x, double x0, double x1) const noexcept {
-        const double span = (std::fabs(x1 - x0) > 1e-15) ? (x1 - x0) : 1.0;
+        const double span = (x1 != x0) ? (x1 - x0) : 1.0;
         return left + (x - x0) / span * inner_w();
     }
     [[nodiscard]] double y_to_px(double y, double y0, double y1) const noexcept {
-        const double span = (std::fabs(y1 - y0) > 1e-15) ? (y1 - y0) : 1.0;
+        const double span = (y1 != y0) ? (y1 - y0) : 1.0;
         return top + inner_h() - (y - y0) / span * inner_h();
     }
 };
@@ -199,7 +226,7 @@ void svg_draw_axes_grid(std::ostringstream& svg, const PlotBox& box,
             << "\" stroke=\"#E2E8F0\" stroke-width=\"1\"/>\n";
         svg << "<text x=\"" << fmt_svg_coord(box.left - 8.0) << "\" y=\"" << fmt_svg_coord(py + 3.5)
             << "\" text-anchor=\"end\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#475569\">"
-            << xml_escape(fmt_label(yt)) << "</text>\n";
+            << xml_escape(fmt_tick(yt, y_ax.step)) << "</text>\n";
     }
 
     // X grid + ticks
@@ -211,7 +238,7 @@ void svg_draw_axes_grid(std::ostringstream& svg, const PlotBox& box,
                 << "\" stroke=\"#E2E8F0\" stroke-width=\"1\"/>\n";
             svg << "<text x=\"" << fmt_svg_coord(px) << "\" y=\"" << fmt_svg_coord(box.top + box.inner_h() + 15.0)
                 << "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#475569\">"
-                << xml_escape(fmt_label(xt)) << "</text>\n";
+                << xml_escape(fmt_tick(xt, x_ax.step)) << "</text>\n";
         }
     }
 
@@ -285,10 +312,9 @@ void svg_draw_legend(std::ostringstream& svg, const PlotBox& box, const PlotSpec
         if (ly > box.top + box.inner_h()) break;
         svg << "<rect x=\"" << fmt_svg_coord(lx) << "\" y=\"" << fmt_svg_coord(ly - 8.0)
             << "\" width=\"10\" height=\"10\" rx=\"2\" fill=\"" << xml_escape(col) << "\"/>\n";
-        const std::string truncated = (name.size() > 16) ? (name.substr(0, 15) + "...") : name;
         svg << "<text x=\"" << fmt_svg_coord(lx + 15.0) << "\" y=\"" << fmt_svg_coord(ly + 1.0)
             << "\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#334155\">"
-            << xml_escape(truncated) << "</text>\n";
+            << xml_escape(ellipsize(name, 16)) << "</text>\n";
         ly += 16.0;
     }
 }
@@ -547,6 +573,20 @@ void render_xy_plot(std::ostringstream& svg, const PlotBox& box, const PlotSpec&
         }
     }
 
+    // Diagrams carry captions as series without markers.
+    if (spec.kind == PlotKind::Diagram) {
+        for (const auto& s : spec.series) {
+            if (s.show_markers || s.show_line) continue;
+            for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.labels.size()}); ++i) {
+                if (!std::isfinite(s.x[i]) || !std::isfinite(s.y[i])) continue;
+                svg << "<text x=\"" << fmt_svg_coord(box.x_to_px(s.x[i], x_ax.lo, x_ax.hi))
+                    << "\" y=\"" << fmt_svg_coord(box.y_to_px(s.y[i], y_ax.lo, y_ax.hi))
+                    << "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#334155\">"
+                    << xml_escape(s.labels[i]) << "</text>\n";
+            }
+        }
+    }
+
     svg_draw_legend(svg, box, spec);
     svg_draw_annotations(svg, box, spec.annotations);
 }
@@ -708,7 +748,7 @@ void render_histogram(std::ostringstream& svg, const PlotBox& box, const PlotSpe
         double default_bw = (x_ax.hi - x_ax.lo) / static_cast<double>(std::max<std::size_t>(1, n));
         if (s.x.size() >= 2) {
             const double diff = std::fabs(s.x[1] - s.x[0]);
-            if (diff > 1e-12) default_bw = diff;
+            if (diff > 0.0) default_bw = diff;
         }
 
         for (std::size_t i = 0; i < n; ++i) {
@@ -747,17 +787,50 @@ void render_bar_chart(std::ostringstream& svg, const PlotBox& box, const PlotSpe
         svg_empty_notice(svg, box, "No bar data");
         return;
     }
+    const std::size_t n_ser = spec.series.size();
+    const auto is_overlay = [&](std::size_t si) { return si > 0 && spec.series[si].show_line; };
+
+    // Vertical extent of every bar. Stacked series share one slot per category; positive
+    // and negative values stack separately unless the series states the segment ends itself.
+    struct Segment { double lo; double hi; };
     std::size_t n_cats = 0;
+    for (const auto& s : spec.series) n_cats = std::max({n_cats, s.y.size(), s.labels.size()});
+    std::vector<double> pos(n_cats, 0.0), neg(n_cats, 0.0);
+    std::vector<std::vector<Segment>> bars(n_ser);
+    std::vector<std::size_t> slot(n_ser, 0);
+    std::size_t n_slots = 0, stack_slot = n_ser;
     double y_min = 0.0, y_max = 0.0;
     bool any_val = false;
-    for (const auto& s : spec.series) {
-        n_cats = std::max(n_cats, s.y.size());
-        n_cats = std::max(n_cats, s.labels.size());
-        for (double v : s.y) {
-            if (!std::isfinite(v)) continue;
-            y_min = std::min(y_min, v);
-            y_max = std::max(y_max, v);
-            any_val = true;
+    const auto include = [&](double v) {
+        if (!std::isfinite(v)) return;
+        y_min = std::min(y_min, v);
+        y_max = std::max(y_max, v);
+        any_val = true;
+    };
+    for (std::size_t si = 0; si < n_ser; ++si) {
+        const auto& s = spec.series[si];
+        if (is_overlay(si)) {
+            for (double v : s.y) include(v);
+            continue;
+        }
+        if (!s.stacked) slot[si] = n_slots++;
+        else if (stack_slot != n_ser) slot[si] = stack_slot;
+        else slot[si] = stack_slot = n_slots++;
+        const bool has_ends = s.stacked && s.lower.size() == s.y.size() && s.upper.size() == s.y.size();
+        for (std::size_t ci = 0; ci < s.y.size(); ++ci) {
+            const double v = s.y[ci];
+            Segment seg{std::min(0.0, v), std::max(0.0, v)};
+            if (has_ends) {
+                seg = {s.lower[ci], s.upper[ci]};
+            } else if (s.stacked && std::isfinite(v)) {
+                double& edge = v >= 0.0 ? pos[ci] : neg[ci];
+                seg = {std::min(edge, edge + v), std::max(edge, edge + v)};
+                edge += v;
+            }
+            if (!std::isfinite(v)) seg = {v, v};
+            include(seg.lo);
+            include(seg.hi);
+            bars[si].push_back(seg);
         }
     }
     if (n_cats == 0 || !any_val) {
@@ -769,28 +842,37 @@ void render_bar_chart(std::ostringstream& svg, const PlotBox& box, const PlotSpe
     const NiceAxis y_ax = make_nice_axis(y_min, y_max, 6);
     svg_draw_axes_grid(svg, box, x_ax, y_ax, spec.x_label, spec.y_label, false);
 
-    const std::size_t n_ser = spec.series.size();
     const double slot_w = box.inner_w() / static_cast<double>(n_cats);
     const double group_w = slot_w * 0.78;
-    const double bar_w = group_w / static_cast<double>(std::max<std::size_t>(1, n_ser));
-    const double zero_py = box.y_to_px(0.0, y_ax.lo, y_ax.hi);
+    const double bar_w = group_w / static_cast<double>(std::max<std::size_t>(1, n_slots));
 
     for (std::size_t si = 0; si < n_ser; ++si) {
         const auto& s = spec.series[si];
         const std::string col = series_color(s, si);
+        std::ostringstream line;
         for (std::size_t ci = 0; ci < s.y.size(); ++ci) {
-            const double v = s.y[ci];
-            if (!std::isfinite(v)) continue;
-            const double gx = box.left + (static_cast<double>(ci) + 0.5) * slot_w - group_w * 0.5;
-            const double bx = gx + static_cast<double>(si) * bar_w;
-            const double vy = box.y_to_px(v, y_ax.lo, y_ax.hi);
-            const double top_y = std::min(zero_py, vy);
-            const double h = std::max(1.0, std::fabs(zero_py - vy));
-            svg << "<rect x=\"" << fmt_svg_coord(bx) << "\" y=\"" << fmt_svg_coord(top_y)
+            const double cx = box.left + (static_cast<double>(ci) + 0.5) * slot_w;
+            if (is_overlay(si)) {
+                if (std::isfinite(s.y[ci])) {
+                    line << fmt_svg_coord(cx) << "," << fmt_svg_coord(box.y_to_px(s.y[ci], y_ax.lo, y_ax.hi)) << " ";
+                }
+                continue;
+            }
+            const Segment& seg = bars[si][ci];
+            if (!std::isfinite(seg.lo) || !std::isfinite(seg.hi)) continue;
+            if (s.stacked && seg.lo == seg.hi) continue;
+            const double top_y = box.y_to_px(seg.hi, y_ax.lo, y_ax.hi);
+            const double h = std::max(1.0, box.y_to_px(seg.lo, y_ax.lo, y_ax.hi) - top_y);
+            svg << "<rect x=\"" << fmt_svg_coord(cx - group_w * 0.5 + static_cast<double>(slot[si]) * bar_w)
+                << "\" y=\"" << fmt_svg_coord(top_y)
                 << "\" width=\"" << fmt_svg_coord(std::max(1.0, bar_w - 1.5))
                 << "\" height=\"" << fmt_svg_coord(h)
                 << "\" fill=\"" << xml_escape(col)
-                << "\" fill-opacity=\"0.85\" rx=\"2\"/>\n";
+                << "\" fill-opacity=\"0.85\"" << (s.stacked ? "" : " rx=\"2\"") << "/>\n";
+        }
+        if (!line.str().empty()) {
+            svg << "<polyline fill=\"none\" stroke=\"" << xml_escape(col) << "\" stroke-width=\"2.0\""
+                << dash_array(s.line_style) << " points=\"" << line.str() << "\"/>\n";
         }
     }
 
@@ -801,7 +883,7 @@ void render_bar_chart(std::ostringstream& svg, const PlotBox& box, const PlotSpe
         if (ci < spec.col_labels.size()) lbl = spec.col_labels[ci];
         else if (ci < spec.series[0].labels.size()) lbl = spec.series[0].labels[ci];
         else lbl = std::to_string(ci + 1);
-        if (lbl.size() > 12) lbl = lbl.substr(0, 11) + "..";
+        lbl = ellipsize(lbl, 12);
         const double cx = box.left + (static_cast<double>(ci) + 0.5) * slot_w;
         svg << "<text x=\"" << fmt_svg_coord(cx)
             << "\" y=\"" << fmt_svg_coord(box.top + box.inner_h() + 15.0)
@@ -876,8 +958,7 @@ void render_pareto(std::ostringstream& svg, PlotBox box, const PlotSpec& spec) {
             << "\" fill=\"" << xml_escape(bar_col) << "\" fill-opacity=\"0.82\" rx=\"2\"/>\n";
 
         if (i < bar_s.labels.size()) {
-            std::string lbl = bar_s.labels[i];
-            if (lbl.size() > 10) lbl = lbl.substr(0, 9) + "..";
+            const std::string lbl = ellipsize(bar_s.labels[i], 10);
             svg << "<text x=\"" << fmt_svg_coord(cx)
                 << "\" y=\"" << fmt_svg_coord(box.top + box.inner_h() + 15.0)
                 << "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"9.5\" fill=\"#475569\">"
@@ -907,8 +988,10 @@ struct ComputedBoxStats {
     double whisker_hi{0.0};
     double mean{0.0};
     std::vector<double> outliers;
+    std::vector<std::pair<double, double>> density;  // violin outline: value, density
     std::string label;
     std::string color;
+    double x{0.0};  // position stated by the procedure; overlay series refer to it
 };
 
 [[nodiscard]] double linear_quantile(const std::vector<double>& sorted, double p) {
@@ -923,13 +1006,21 @@ struct ComputedBoxStats {
 
 void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
     std::vector<ComputedBoxStats> boxes;
+    double max_density = 0.0;
+    // Once a series says it is a box, the others (outside points, means) are drawn over the boxes.
+    const auto is_box = [](const PlotSeries& s) {
+        return s.kind == PlotKind::BoxWhisker || s.kind == PlotKind::Violin;
+    };
+    const bool typed = std::any_of(spec.series.begin(), spec.series.end(), is_box);
     for (std::size_t si = 0; si < spec.series.size(); ++si) {
         const auto& s = spec.series[si];
+        if (typed && !is_box(s)) continue;
         const std::string col = series_color(s, si);
 
-        // Pre-computed summary boxes: lower = Q1, upper = Q3, extra = median, x/y = whiskers or raw
+        // Pre-computed summary boxes: lower = Q1, upper = Q3, extra = median, size/z = whisker
+        // ends (or extra[1], extra[2] when there is a single box).
         if (!s.lower.empty() && s.lower.size() == s.upper.size() &&
-            s.lower.size() == s.extra.size()) {
+            s.extra.size() >= s.lower.size()) {
             for (std::size_t i = 0; i < s.lower.size(); ++i) {
                 if (!std::isfinite(s.lower[i]) || !std::isfinite(s.upper[i]) ||
                     !std::isfinite(s.extra[i])) {
@@ -942,6 +1033,11 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
                 bs.mean = (i < s.y.size() && std::isfinite(s.y[i])) ? s.y[i] : bs.median;
                 bs.whisker_lo = (i < s.size.size() && std::isfinite(s.size[i])) ? s.size[i] : bs.q1;
                 bs.whisker_hi = (i < s.z.size() && std::isfinite(s.z[i])) ? s.z[i] : bs.q3;
+                if (s.lower.size() == 1 && s.extra.size() >= 3 &&
+                    std::isfinite(s.extra[1]) && std::isfinite(s.extra[2])) {
+                    bs.whisker_lo = s.extra[1];
+                    bs.whisker_hi = s.extra[2];
+                }
                 bs.whisker_lo = std::min(bs.whisker_lo, bs.q1);
                 bs.whisker_hi = std::max(bs.whisker_hi, bs.q3);
                 if (i < s.labels.size()) bs.label = s.labels[i];
@@ -949,6 +1045,16 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
                 else if (!s.name.empty() && s.lower.size() == 1) bs.label = s.name;
                 else bs.label = "G" + std::to_string(i + 1);
                 bs.color = col;
+                bs.x = (s.x.size() == s.lower.size()) ? s.x[i] : static_cast<double>(boxes.size() + 1);
+                // The density trace of a violin: x = value, y = density.
+                if (spec.kind == PlotKind::Violin && s.lower.size() == 1 && s.x.size() > 2 &&
+                    s.x.size() == s.y.size()) {
+                    for (std::size_t k = 0; k < s.x.size(); ++k) {
+                        if (!std::isfinite(s.x[k]) || !std::isfinite(s.y[k])) continue;
+                        bs.density.emplace_back(s.x[k], std::max(0.0, s.y[k]));
+                        max_density = std::max(max_density, s.y[k]);
+                    }
+                }
                 boxes.push_back(std::move(bs));
             }
             continue;
@@ -984,6 +1090,7 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
         bs.mean = sum / static_cast<double>(vals.size());
         bs.label = s.name.empty() ? ("G" + std::to_string(si + 1)) : s.name;
         bs.color = col;
+        bs.x = static_cast<double>(boxes.size() + 1);
         boxes.push_back(std::move(bs));
     }
 
@@ -1001,6 +1108,20 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
             y_min = std::min(y_min, o);
             y_max = std::max(y_max, o);
         }
+        for (const auto& [value, density] : b.density) {
+            y_min = std::min(y_min, value);
+            y_max = std::max(y_max, value);
+        }
+    }
+    if (typed) {
+        for (const auto& s : spec.series) {
+            if (is_box(s)) continue;
+            for (double v : s.y) {
+                if (!std::isfinite(v)) continue;
+                y_min = std::min(y_min, v);
+                y_max = std::max(y_max, v);
+            }
+        }
     }
     for (const auto& rl : spec.ref_lines) {
         if (rl.horizontal && std::isfinite(rl.value)) {
@@ -1015,11 +1136,27 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
     svg_draw_ref_lines(svg, box, spec.ref_lines, x_ax.lo, x_ax.hi, y_ax.lo, y_ax.hi);
 
     const double slot_w = box.inner_w() / static_cast<double>(boxes.size());
-    const double bw = std::min(56.0, slot_w * 0.5);
+    const double box_w = std::min(56.0, slot_w * 0.5);
 
     for (std::size_t i = 0; i < boxes.size(); ++i) {
         const auto& b = boxes[i];
         const double cx = box.left + (static_cast<double>(i) + 0.5) * slot_w;
+        const bool violin = !b.density.empty() && max_density > 0.0;
+        const double bw = violin ? box_w * 0.25 : box_w;
+        if (violin) {
+            const double half = std::min(110.0, slot_w * 0.42);
+            svg << "<polygon class=\"st-violin\" points=\"";
+            for (const auto& [value, density] : b.density) {
+                svg << fmt_svg_coord(cx + half * density / max_density) << ","
+                    << fmt_svg_coord(box.y_to_px(value, y_ax.lo, y_ax.hi)) << " ";
+            }
+            for (auto it = b.density.rbegin(); it != b.density.rend(); ++it) {
+                svg << fmt_svg_coord(cx - half * it->second / max_density) << ","
+                    << fmt_svg_coord(box.y_to_px(it->first, y_ax.lo, y_ax.hi)) << " ";
+            }
+            svg << "\" fill=\"" << xml_escape(b.color) << "\" fill-opacity=\"0.25\" stroke=\""
+                << xml_escape(b.color) << "\" stroke-width=\"1.2\"/>\n";
+        }
         const double y_wlo = box.y_to_px(b.whisker_lo, y_ax.lo, y_ax.hi);
         const double y_q1 = box.y_to_px(b.q1, y_ax.lo, y_ax.hi);
         const double y_med = box.y_to_px(b.median, y_ax.lo, y_ax.hi);
@@ -1065,6 +1202,33 @@ void render_box_whisker(std::ostringstream& svg, const PlotBox& box, const PlotS
             << "\" y=\"" << fmt_svg_coord(box.top + box.inner_h() + 16.0)
             << "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"10\" fill=\"#475569\">"
             << xml_escape(b.label) << "</text>\n";
+    }
+
+    // Outside points, group means and other series placed on the boxes' x positions
+    for (std::size_t si = 0; typed && si < spec.series.size(); ++si) {
+        const auto& s = spec.series[si];
+        if (is_box(s)) continue;
+        const std::string col = series_color(s, si);
+        std::ostringstream line;
+        for (std::size_t i = 0; i < std::min(s.x.size(), s.y.size()); ++i) {
+            if (!std::isfinite(s.x[i]) || !std::isfinite(s.y[i])) continue;
+            std::size_t nearest = 0;
+            for (std::size_t k = 1; k < boxes.size(); ++k) {
+                if (std::fabs(boxes[k].x - s.x[i]) < std::fabs(boxes[nearest].x - s.x[i])) nearest = k;
+            }
+            const double offset = std::clamp(s.x[i] - boxes[nearest].x, -0.5, 0.5);
+            const double px = box.left + (static_cast<double>(nearest) + 0.5 + offset) * slot_w;
+            const double py = box.y_to_px(s.y[i], y_ax.lo, y_ax.hi);
+            line << fmt_svg_coord(px) << "," << fmt_svg_coord(py) << " ";
+            if (s.show_markers) {
+                svg << "<circle cx=\"" << fmt_svg_coord(px) << "\" cy=\"" << fmt_svg_coord(py)
+                    << "\" r=\"3.2\" fill=\"none\" stroke=\"" << xml_escape(col) << "\" stroke-width=\"1.4\"/>\n";
+            }
+        }
+        if (s.show_line && !line.str().empty()) {
+            svg << "<polyline fill=\"none\" stroke=\"" << xml_escape(col) << "\" stroke-width=\"1.6\""
+                << dash_array(s.line_style) << " points=\"" << line.str() << "\"/>\n";
+        }
     }
     svg_draw_annotations(svg, box, spec.annotations);
 }
@@ -1128,7 +1292,7 @@ void render_heatmap(std::ostringstream& svg, PlotBox box, const PlotSpec& spec) 
         v_min = -mx;
         v_max = mx;
     }
-    const double span = (std::fabs(v_max - v_min) > 1e-12) ? (v_max - v_min) : 1.0;
+    const double span = (v_max > v_min) ? (v_max - v_min) : 1.0;
 
     const double cw = box.inner_w() / static_cast<double>(ncols);
     const double ch = box.inner_h() / static_cast<double>(nrows);
@@ -1164,7 +1328,7 @@ void render_heatmap(std::ostringstream& svg, PlotBox box, const PlotSpec& spec) 
     // Row labels
     for (std::size_t r = 0; r < std::min(nrows, spec.row_labels.size()); ++r) {
         std::string lbl = spec.row_labels[r];
-        if (lbl.size() > 12) lbl = lbl.substr(0, 11) + "..";
+        lbl = ellipsize(lbl, 12);
         svg << "<text x=\"" << fmt_svg_coord(box.left - 8.0)
             << "\" y=\"" << fmt_svg_coord(box.top + (static_cast<double>(r) + 0.5) * ch + 3.5)
             << "\" text-anchor=\"end\" font-family=\"system-ui,sans-serif\" font-size=\"9.5\" fill=\"#475569\">"
@@ -1173,7 +1337,7 @@ void render_heatmap(std::ostringstream& svg, PlotBox box, const PlotSpec& spec) 
     // Col labels
     for (std::size_t c = 0; c < std::min(ncols, spec.col_labels.size()); ++c) {
         std::string lbl = spec.col_labels[c];
-        if (lbl.size() > 12) lbl = lbl.substr(0, 11) + "..";
+        lbl = ellipsize(lbl, 12);
         svg << "<text x=\"" << fmt_svg_coord(box.left + (static_cast<double>(c) + 0.5) * cw)
             << "\" y=\"" << fmt_svg_coord(box.top + box.inner_h() + 16.0)
             << "\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"9.5\" fill=\"#475569\">"
@@ -1219,7 +1383,6 @@ void render_pie(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spe
     const double cx = box.left + box.inner_w() * 0.36;
     const double cy = box.top + box.inner_h() * 0.5;
     const double radius = std::min(box.inner_w() * 0.33, box.inner_h() * 0.44);
-    constexpr double kPi = 3.14159265358979323846;
 
     double angle = -kPi * 0.5;
     double leg_y = box.top + 16.0;
@@ -1263,6 +1426,395 @@ void render_pie(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spe
         }
         angle += sweep;
     }
+}
+
+// --- Small drawing helpers for the geometric plots below --------------------
+
+using Points = std::vector<std::pair<double, double>>;  // pixel coordinates
+
+void svg_text(std::ostringstream& svg, double x, double y, std::string_view text,
+              std::string_view anchor = "middle", double font_size = 10.0) {
+    if (text.empty()) return;
+    svg << "<text x=\"" << fmt_svg_coord(x) << "\" y=\"" << fmt_svg_coord(y)
+        << "\" text-anchor=\"" << anchor
+        << "\" font-family=\"system-ui,sans-serif\" font-size=\"" << font_size << "\" fill=\"#475569\">"
+        << xml_escape(text) << "</text>\n";
+}
+
+void svg_line(std::ostringstream& svg, double x1, double y1, double x2, double y2,
+              std::string_view color, double width = 1.0) {
+    svg << "<line x1=\"" << fmt_svg_coord(x1) << "\" y1=\"" << fmt_svg_coord(y1)
+        << "\" x2=\"" << fmt_svg_coord(x2) << "\" y2=\"" << fmt_svg_coord(y2)
+        << "\" stroke=\"" << xml_escape(color) << "\" stroke-width=\"" << fmt_svg_coord(width) << "\"/>\n";
+}
+
+void svg_circle(std::ostringstream& svg, double x, double y, double r,
+                std::string_view fill, std::string_view stroke) {
+    svg << "<circle cx=\"" << fmt_svg_coord(x) << "\" cy=\"" << fmt_svg_coord(y)
+        << "\" r=\"" << fmt_svg_coord(r) << "\" fill=\"" << xml_escape(fill)
+        << "\" stroke=\"" << xml_escape(stroke) << "\" stroke-width=\"0.8\"/>\n";
+}
+
+void svg_points(std::ostringstream& svg, const Points& pts) {
+    svg << " points=\"";
+    for (std::size_t i = 0; i < pts.size(); ++i) {
+        if (i > 0) svg << " ";
+        svg << fmt_svg_coord(pts[i].first) << "," << fmt_svg_coord(pts[i].second);
+    }
+    svg << "\"";
+}
+
+void svg_polygon(std::ostringstream& svg, const Points& pts, std::string_view cls,
+                 std::string_view fill, double opacity, std::string_view stroke, double width) {
+    if (pts.empty()) return;
+    svg << "<polygon class=\"" << cls << "\"";
+    svg_points(svg, pts);
+    svg << " fill=\"" << xml_escape(fill) << "\" fill-opacity=\"" << fmt_svg_coord(opacity)
+        << "\" stroke=\"" << xml_escape(stroke) << "\" stroke-width=\"" << fmt_svg_coord(width) << "\"/>\n";
+}
+
+void svg_polyline(std::ostringstream& svg, const Points& pts, const PlotSeries& s, std::string_view color) {
+    if (pts.size() < 2) return;
+    svg << "<polyline fill=\"none\" stroke=\"" << xml_escape(color)
+        << "\" stroke-width=\"" << fmt_svg_coord(std::max(1.0, s.line_width)) << "\""
+        << dash_array(s.line_style);
+    svg_points(svg, pts);
+    svg << "/>\n";
+}
+
+// Floating bars: each bar spans the running total before and after its step.
+void render_waterfall(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    if (spec.series.empty() || spec.series[0].y.empty()) {
+        svg_empty_notice(svg, box, "No waterfall data");
+        return;
+    }
+    const auto& s = spec.series[0];
+    const std::size_t n = s.y.size();
+    std::vector<double> lo(n, 0.0), hi(n, 0.0);
+    double running = 0.0, y_min = 0.0, y_max = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double start = running;
+        if (std::isfinite(s.y[i])) running += s.y[i];
+        lo[i] = std::min(start, running);
+        hi[i] = std::max(start, running);
+        if (s.lower.size() == n && s.upper.size() == n &&
+            std::isfinite(s.lower[i]) && std::isfinite(s.upper[i])) {
+            lo[i] = s.lower[i];
+            hi[i] = s.upper[i];
+        }
+        y_min = std::min(y_min, lo[i]);
+        y_max = std::max(y_max, hi[i]);
+    }
+    const NiceAxis x_ax{0.0, static_cast<double>(n), 1.0, {}};
+    const NiceAxis y_ax = make_nice_axis(y_min, y_max, 6);
+    svg_draw_axes_grid(svg, box, x_ax, y_ax, spec.x_label, spec.y_label, false);
+
+    const double slot_w = box.inner_w() / static_cast<double>(n);
+    const double bar_w = std::max(1.0, slot_w * 0.68);
+    const std::size_t label_step = (n + 11) / 12;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double cx = box.left + (static_cast<double>(i) + 0.5) * slot_w;
+        const double top_y = box.y_to_px(hi[i], y_ax.lo, y_ax.hi);
+        const double bottom_y = box.y_to_px(lo[i], y_ax.lo, y_ax.hi);
+        svg << "<rect class=\"st-waterfall\" x=\"" << fmt_svg_coord(cx - bar_w * 0.5)
+            << "\" y=\"" << fmt_svg_coord(top_y) << "\" width=\"" << fmt_svg_coord(bar_w)
+            << "\" height=\"" << fmt_svg_coord(std::max(1.0, bottom_y - top_y))
+            << "\" fill=\"" << (s.y[i] < 0.0 ? "#DC2626" : "#059669") << "\" fill-opacity=\"0.85\"/>\n";
+        if (i % label_step == 0) {
+            svg_text(svg, cx, box.top + box.inner_h() + 15.0,
+                     i < s.labels.size() ? ellipsize(s.labels[i], 12) : std::to_string(i + 1));
+        }
+    }
+    svg_draw_ref_lines(svg, box, spec.ref_lines, x_ax.lo, x_ax.hi, y_ax.lo, y_ax.hi);
+    svg_draw_annotations(svg, box, spec.annotations);
+}
+
+// upper = high, lower = low, y = close, extra = open (optional).
+void render_candlestick(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    double x_min = 0.0, x_max = 1.0, y_min = 0.0, y_max = 1.0;
+    bool any_data = false;
+    collect_xy_bounds(spec, false, x_min, x_max, y_min, y_max, any_data);
+    if (!any_data) {
+        svg_empty_notice(svg, box, "No price data");
+        return;
+    }
+    const NiceAxis x_ax = make_nice_axis(x_min - 0.5, x_max + 0.5, 6);
+    const NiceAxis y_ax = make_nice_axis(y_min, y_max, 6);
+    svg_draw_axes_grid(svg, box, x_ax, y_ax, spec.x_label, spec.y_label);
+    const auto px = [&](double v) { return box.x_to_px(v, x_ax.lo, x_ax.hi); };
+    const auto py = [&](double v) { return box.y_to_px(v, y_ax.lo, y_ax.hi); };
+    const double body_w = std::max(2.0, box.inner_w() / (x_ax.hi - x_ax.lo) * 0.56);
+
+    for (std::size_t si = 0; si < spec.series.size(); ++si) {
+        const auto& s = spec.series[si];
+        const std::size_t n = s.y.size();
+        const bool prices = n > 0 && s.lower.size() == n && s.upper.size() == n;
+        Points line;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double xv = (i < s.x.size()) ? s.x[i] : static_cast<double>(i + 1);
+            const double close = s.y[i];
+            if (!std::isfinite(xv) || !std::isfinite(close)) continue;
+            if (!prices) {
+                line.emplace_back(px(xv), py(close));
+                continue;
+            }
+            if (!std::isfinite(s.lower[i]) || !std::isfinite(s.upper[i])) continue;
+            const bool has_open = i < s.extra.size() && std::isfinite(s.extra[i]);
+            const double open = has_open ? s.extra[i] : close;
+            const std::string_view col = !has_open ? "#334155" : (close >= open ? "#059669" : "#DC2626");
+            svg_line(svg, px(xv), py(s.lower[i]), px(xv), py(s.upper[i]), col, 1.3);
+            if (has_open) {
+                svg << "<rect class=\"st-candle\" x=\"" << fmt_svg_coord(px(xv) - body_w * 0.5)
+                    << "\" y=\"" << fmt_svg_coord(py(std::max(open, close)))
+                    << "\" width=\"" << fmt_svg_coord(body_w)
+                    << "\" height=\"" << fmt_svg_coord(std::max(1.0, std::fabs(py(open) - py(close))))
+                    << "\" fill=\"" << col << "\"/>\n";
+            } else {
+                svg_line(svg, px(xv), py(close), px(xv) + body_w * 0.5, py(close), col, 1.8);
+            }
+        }
+        svg_polyline(svg, line, s, series_color(s, si));
+    }
+    svg_draw_ref_lines(svg, box, spec.ref_lines, x_ax.lo, x_ax.hi, y_ax.lo, y_ax.hi);
+    svg_draw_legend(svg, box, spec);
+    svg_draw_annotations(svg, box, spec.annotations);
+}
+
+// Series carry Cartesian coordinates: x = r cos(theta), y = r sin(theta).
+void render_polar(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    double r_max = -1.0;
+    for (const auto& s : spec.series) {
+        for (std::size_t i = 0; i < std::min(s.x.size(), s.y.size()); ++i) {
+            const double r = std::hypot(s.x[i], s.y[i]);
+            if (std::isfinite(r)) r_max = std::max(r_max, r);
+        }
+    }
+    if (r_max < 0.0) {
+        svg_empty_notice(svg, box, "No polar data");
+        return;
+    }
+    const NiceAxis r_ax = make_nice_axis(0.0, r_max > 0.0 ? r_max : 1.0, 5);
+    const double cx = box.left + box.inner_w() * 0.5;
+    const double cy = box.top + box.inner_h() * 0.5;
+    const double radius = std::min(box.inner_w(), box.inner_h()) * 0.5 - 12.0;
+    const double scale = radius / r_ax.hi;
+
+    for (int deg = 0; deg < 360; deg += 45) {
+        const double th = static_cast<double>(deg) * kPi / 180.0;
+        svg_line(svg, cx, cy, cx + radius * std::cos(th), cy - radius * std::sin(th), "#CBD5E1");
+        svg_text(svg, cx + (radius + 16.0) * std::cos(th), cy - (radius + 12.0) * std::sin(th) + 3.5,
+                 std::to_string(deg) + "\xC2\xB0");
+    }
+    for (double t : r_ax.ticks) {
+        if (t <= 0.0) continue;
+        svg_circle(svg, cx, cy, t * scale, "none", "#CBD5E1");
+        svg_text(svg, cx + 3.0, cy - t * scale - 2.0, fmt_tick(t, r_ax.step), "start", 9.0);
+    }
+    for (std::size_t si = 0; si < spec.series.size(); ++si) {
+        const auto& s = spec.series[si];
+        const std::string col = series_color(s, si);
+        Points line;
+        const auto flush = [&] {
+            if (s.show_line) svg_polyline(svg, line, s, col);
+            line.clear();
+        };
+        for (std::size_t i = 0; i < std::min(s.x.size(), s.y.size()); ++i) {
+            if (!std::isfinite(s.x[i]) || !std::isfinite(s.y[i])) {
+                flush();
+                continue;
+            }
+            line.emplace_back(cx + s.x[i] * scale, cy - s.y[i] * scale);
+            if (s.show_markers) svg_circle(svg, line.back().first, line.back().second, 3.2, col, "#FFFFFF");
+        }
+        flush();
+    }
+    svg_draw_legend(svg, box, spec);
+    svg_draw_annotations(svg, box, spec.annotations);
+}
+
+// One spoke per variable; y holds the value on each spoke.
+void render_radar(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    std::size_t n_axes = 0;
+    double v_max = 0.0;
+    for (const auto& s : spec.series) {
+        n_axes = std::max(n_axes, s.y.size());
+        for (double v : s.y) if (std::isfinite(v)) v_max = std::max(v_max, v);
+    }
+    if (n_axes == 0) {
+        svg_empty_notice(svg, box, "No radar data");
+        return;
+    }
+    if (!(v_max > 0.0)) v_max = 1.0;
+    const double cx = box.left + box.inner_w() * 0.5;
+    const double cy = box.top + box.inner_h() * 0.5;
+    const double radius = std::min(box.inner_w(), box.inner_h()) * 0.5 - 14.0;
+    const auto at = [&](std::size_t i, double r) {
+        const double th = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(n_axes);
+        return std::pair{cx + r * std::sin(th), cy - r * std::cos(th)};
+    };
+    for (int k = 1; k <= 4; ++k) svg_circle(svg, cx, cy, radius * k / 4.0, "none", "#CBD5E1");
+    for (std::size_t i = 0; i < n_axes; ++i) {
+        const auto edge = at(i, radius);
+        const auto lp = at(i, radius + 10.0);
+        svg_line(svg, cx, cy, edge.first, edge.second, "#CBD5E1");
+        const auto& series_labels = spec.series[0].labels;
+        const std::string name = i < spec.col_labels.size() ? spec.col_labels[i]
+                               : (i < series_labels.size() ? series_labels[i] : std::to_string(i + 1));
+        const double dx = lp.first - cx;
+        svg_text(svg, lp.first, lp.second + 3.5, ellipsize(name, 16),
+                 std::fabs(dx) < 1.0 ? "middle" : (dx > 0.0 ? "start" : "end"));
+    }
+    for (std::size_t si = 0; si < spec.series.size(); ++si) {
+        const auto& s = spec.series[si];
+        const std::string col = series_color(s, si);
+        Points pts;
+        for (std::size_t i = 0; i < s.y.size(); ++i) {
+            if (std::isfinite(s.y[i])) pts.push_back(at(i, radius * std::max(0.0, s.y[i]) / v_max));
+        }
+        svg_polygon(svg, pts, "st-radar", col, 0.12, col, 1.8);
+    }
+    svg_draw_legend(svg, box, spec);
+    svg_draw_annotations(svg, box, spec.annotations);
+}
+
+// Two encodings are in use. Mixture designs give the three proportions in x, y, z.
+// TERNARYPLOT gives the position in a unit triangle, x = b + c/2 and y = c*sqrt(3)/2,
+// with z = a and the component names in col_labels.
+void render_ternary(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    const double kH = std::sqrt(3.0) * 0.5;
+    bool cartesian = true;
+    bool proportions = true;
+    bool any_data = false;
+    for (const auto& s : spec.series) {
+        for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.z.size()}); ++i) {
+            if (!std::isfinite(s.x[i]) || !std::isfinite(s.y[i]) || !std::isfinite(s.z[i])) continue;
+            any_data = true;
+            if (std::fabs(s.z[i] + s.x[i] + s.y[i] / std::sqrt(3.0) - 1.0) > 1e-6) cartesian = false;
+            if (std::fabs(s.z[i] + s.x[i] + s.y[i] - 1.0) > 1e-6) proportions = false;
+        }
+    }
+    if (!any_data) {
+        svg_empty_notice(svg, box, "No ternary data");
+        return;
+    }
+    // Points that all lie on one edge fit both; only TERNARYPLOT names the components.
+    if (cartesian && proportions) cartesian = spec.col_labels.size() == 3;
+
+    const double side = std::min(box.inner_w(), (box.inner_h() - 16.0) / kH);
+    const double x0 = box.left + (box.inner_w() - side) * 0.5;
+    const double y0 = box.top + 14.0 + side * kH;
+    // Weights of the left, right and top vertex to pixels.
+    const auto at = [&](double left, double right, double top) {
+        const double sum = left + right + top;
+        return std::pair{x0 + side * (right + 0.5 * top) / sum, y0 - side * kH * top / sum};
+    };
+    svg_polygon(svg, {at(1, 0, 0), at(0, 1, 0), at(0, 0, 1)}, "st-ternary", "#F8FAFC", 1.0, "#334155", 1.4);
+    for (int k = 1; k < 5; ++k) {
+        const double f = k / 5.0, g = 1.0 - f;
+        const std::array<std::pair<std::pair<double, double>, std::pair<double, double>>, 3> grid{{
+            {at(f, g, 0), at(f, 0, g)}, {at(g, f, 0), at(0, f, g)}, {at(g, 0, f), at(0, g, f)}}};
+        for (const auto& [a, b] : grid) svg_line(svg, a.first, a.second, b.first, b.second, "#CBD5E1");
+    }
+    // Vertex names: left, right, top.
+    std::array<std::string, 3> names{spec.y_label, spec.z_label, spec.x_label};
+    if (spec.col_labels.size() == 3) {
+        const auto& c = spec.col_labels;
+        names = cartesian ? std::array{c[0], c[1], c[2]} : std::array{c[1], c[2], c[0]};
+    }
+    svg_text(svg, x0, y0 + 16.0, names[0]);
+    svg_text(svg, x0 + side, y0 + 16.0, names[1]);
+    svg_text(svg, x0 + side * 0.5, y0 - side * kH - 5.0, names[2]);
+
+    for (std::size_t si = 0; si < spec.series.size(); ++si) {
+        const auto& s = spec.series[si];
+        const std::string col = series_color(s, si);
+        for (std::size_t i = 0; i < std::min({s.x.size(), s.y.size(), s.z.size()}); ++i) {
+            const auto pt = cartesian ? std::pair{x0 + side * s.x[i], y0 - side * s.y[i]}
+                                      : at(s.y[i], s.z[i], s.x[i]);
+            if (std::isfinite(pt.first) && std::isfinite(pt.second)) {
+                svg_circle(svg, pt.first, pt.second, 4.0, col, "#FFFFFF");
+            }
+        }
+    }
+    svg_draw_legend(svg, box, spec);
+    svg_draw_annotations(svg, box, spec.annotations);
+}
+
+// matrix[row = y][column = x] as a surface seen from above one corner.
+void render_surface(std::ostringstream& svg, const PlotBox& box, const PlotSpec& spec) {
+    const auto& m = spec.matrix;
+    std::size_t cols = m.empty() ? 0 : m[0].size();
+    double v_min = std::numeric_limits<double>::infinity();
+    double v_max = -v_min;
+    for (const auto& row : m) {
+        cols = std::min(cols, row.size());
+        for (double v : row) {
+            if (!std::isfinite(v)) continue;
+            v_min = std::min(v_min, v);
+            v_max = std::max(v_max, v);
+        }
+    }
+    const std::size_t rows = m.size();
+    if (rows < 2 || cols < 2 || !std::isfinite(v_min)) {
+        render_heatmap(svg, box, spec);
+        return;
+    }
+    const double span = v_max > v_min ? v_max - v_min : 1.0;
+    const double sx = box.inner_w() * 0.42;
+    const double sy = box.inner_h() * 0.26;
+    const double sz = box.inner_h() * 0.44;
+    const double ox = box.left + box.inner_w() * 0.5;
+    const double oy = box.top + sz + 8.0;
+    // u runs along the columns, v along the rows, w is up; all in [0, 1].
+    const auto project = [&](double u, double v, double w) {
+        return std::pair{ox + (u - v) * sx, oy + (u + v) * sy - w * sz};
+    };
+    const auto at = [&](std::size_t r, std::size_t c) {
+        return project(static_cast<double>(c) / static_cast<double>(cols - 1),
+                       static_cast<double>(r) / static_cast<double>(rows - 1), (m[r][c] - v_min) / span);
+    };
+    svg_polygon(svg, {project(0, 0, 0), project(1, 0, 0), project(1, 1, 0), project(0, 1, 0)},
+                "st-floor", "#F8FAFC", 1.0, "#94A3B8", 1.0);
+    const auto edge = [&](std::pair<double, double> a, std::pair<double, double> b) {
+        svg_line(svg, a.first, a.second, b.first, b.second, "#94A3B8");
+    };
+    edge(project(0, 0, 0), project(0, 0, 1));
+    edge(project(1, 0, 0), project(1, 0, 1));
+    edge(project(0, 1, 0), project(0, 1, 1));
+    edge(project(0, 0, 1), project(1, 0, 1));
+    edge(project(0, 0, 1), project(0, 1, 1));
+
+    // Far patches first, so that near ones cover them.
+    for (std::size_t d = 0; d + 2 < rows + cols; ++d) {
+        for (std::size_t r = 0; r + 1 < rows && r <= d; ++r) {
+            const std::size_t c = d - r;
+            if (c + 1 >= cols) continue;
+            const double mean = 0.25 * (m[r][c] + m[r][c + 1] + m[r + 1][c] + m[r + 1][c + 1]);
+            if (!std::isfinite(mean)) continue;
+            svg_polygon(svg, {at(r, c), at(r, c + 1), at(r + 1, c + 1), at(r + 1, c)}, "st-surface",
+                        heat_color((mean - v_min) / span, false), 0.95, "#475569", 0.5);
+        }
+    }
+
+    const auto label = [&](std::pair<double, double> p, double dx, double dy, std::string_view text,
+                           std::string_view anchor = "middle") {
+        svg_text(svg, p.first + dx, p.second + dy, text, anchor);
+    };
+    // Columns vary along the front left edge (v = 1), rows along the front right edge (u = 1).
+    if (spec.col_labels.size() >= cols) {
+        label(project(0.05, 1, 0), -8.0, 14.0, spec.col_labels[0], "end");
+        label(project(0.95, 1, 0), -8.0, 14.0, spec.col_labels[cols - 1], "end");
+    }
+    if (spec.row_labels.size() >= rows) {
+        label(project(1, 0.05, 0), 8.0, 14.0, spec.row_labels[0], "start");
+        label(project(1, 0.95, 0), 8.0, 14.0, spec.row_labels[rows - 1], "start");
+    }
+    label(project(0.5, 1, 0), -20.0, 18.0, spec.x_label, "end");
+    label(project(1, 0.5, 0), 20.0, 18.0, spec.y_label, "start");
+    label(project(0, 1, 0), -6.0, -2.0, fmt_label(v_min), "end");
+    label(project(0, 1, 1), -6.0, 4.0, fmt_label(v_max), "end");
+    label(project(0, 1, 1), 0.0, -8.0, spec.z_label);
+    svg_draw_annotations(svg, box, spec.annotations);
 }
 
 [[nodiscard]] std::string format_cell(const CellValue& cell, bool& out_numeric) {
@@ -1341,6 +1893,39 @@ void append_html_table(std::ostringstream& html, const TableOutput& t) {
     return "<span class=\"st-badge st-badge-ok\">OK</span>";
 }
 
+[[nodiscard]] std::string base64_encode(std::string_view bytes) {
+    constexpr std::string_view kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        const std::size_t n = std::min<std::size_t>(3, bytes.size() - i);
+        std::uint32_t v = 0;
+        for (std::size_t k = 0; k < 3; ++k) {
+            v = (v << 8U) | (k < n ? static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[i + k])) : 0U);
+        }
+        for (std::size_t k = 0; k < 4; ++k) {
+            out.push_back(k <= n ? kAlphabet[(v >> (18U - 6U * k)) & 63U] : '=');
+        }
+    }
+    return out;
+}
+
+// Pictures written by user scripts are untrusted. Browsers do not run scripts or load external
+// files for an SVG inside <img>; as inline markup they would.
+void append_image(std::ostringstream& html, const st::engine::ImageOutput& image) {
+    const std::string title = xml_escape(!image.title.empty() ? image.title : image.key);
+    html << "<figure class=\"st-card st-plot-card\">\n";
+    if (image.mime == "image/png" || image.mime == "image/svg+xml") {
+        html << "<img class=\"st-plot\" alt=\"" << title << "\" src=\"data:" << image.mime << ";base64,"
+             << base64_encode(image.bytes) << "\"/>\n";
+    } else {
+        html << "<p class=\"st-muted\">Image not shown: unsupported type " << xml_escape(image.mime) << "</p>\n";
+    }
+    if (!title.empty()) html << "<figcaption>" << title << "</figcaption>\n";
+    html << "</figure>\n";
+}
+
 void append_procedure_body(std::ostringstream& html, const ProcedureOutput& out) {
     html << "<div class=\"st-proc-meta\">"
          << alert_badge_html(out.alert_status);
@@ -1377,13 +1962,14 @@ void append_procedure_body(std::ostringstream& html, const ProcedureOutput& out)
         append_html_table(html, t);
     }
 
-    if (!out.plots.empty()) {
+    if (!out.plots.empty() || !out.images.empty()) {
         html << "<div class=\"st-plots-grid\">\n";
         for (const auto& p : out.plots) {
             html << "<figure class=\"st-card st-plot-card\">\n"
                  << render_plot_svg(p)
                  << "</figure>\n";
         }
+        for (const auto& image : out.images) append_image(html, image);
         html << "</div>\n";
     }
 }
@@ -1451,8 +2037,29 @@ std::string render_plot_svg(const PlotSpec& spec, int width, int height) {
 
     switch (spec.kind) {
         case PlotKind::Bar:
-        case PlotKind::Waterfall:
             render_bar_chart(svg, box, spec);
+            break;
+        case PlotKind::Waterfall:
+            render_waterfall(svg, box, spec);
+            break;
+        case PlotKind::Candlestick:
+            render_candlestick(svg, box, spec);
+            break;
+        case PlotKind::Polar:
+            render_polar(svg, box, spec);
+            break;
+        case PlotKind::Radar:
+            render_radar(svg, box, spec);
+            break;
+        case PlotKind::Ternary:
+            render_ternary(svg, box, spec);
+            break;
+        case PlotKind::Surface3D:
+            render_surface(svg, box, spec);
+            break;
+        case PlotKind::Diagram:
+            if (!spec.series.empty() && spec.series[0].kind == PlotKind::Radar) render_radar(svg, box, spec);
+            else render_xy_plot(svg, box, spec);
             break;
         case PlotKind::Histogram:
             render_histogram(svg, box, spec);
@@ -1512,19 +2119,7 @@ std::string export_output_html(const ProcedureOutput& out, const std::string& ti
 Result<void> write_output_html(const ProcedureOutput& out,
                                const std::filesystem::path& path,
                                const std::string& title) {
-    const std::string html = export_output_html(out, title);
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return make_error(ErrorCode::IoError,
-                          "Failed to open HTML output file: " + path.string());
-    }
-    ofs.write(html.data(), static_cast<std::streamsize>(html.size()));
-    ofs.flush();
-    if (!ofs.good()) {
-        return make_error(ErrorCode::IoError,
-                          "Failed to write HTML output file: " + path.string());
-    }
-    return {};
+    return detail::write_file_atomic(path, export_output_html(out, title));
 }
 
 std::string export_session_html(const std::vector<ProcedureOutput>& outputs,

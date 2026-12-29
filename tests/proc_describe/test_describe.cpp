@@ -25,11 +25,11 @@ ProcedureRegistry make_registry() {
 
 }  // namespace
 
-TEST_CASE("All 23 proc_describe procedures are registered", "[proc_describe]") {
+TEST_CASE("All 22 proc_describe procedures are registered", "[proc_describe]") {
     auto reg = make_registry();
     const std::vector<std::string> expected = {
         "ONEVAR", "MULTVAR", "TABULATION", "FTABLE", "CROSSTABS",
-        "CONTINGENCY", "PARETO", "ROWSTATS", "SUBSET", "OUTLIERS",
+        "CONTINGENCY", "ROWSTATS", "SUBSET", "OUTLIERS",
         "TOLERANCE", "TOLERANCELIMS", "DISTFIT", "CENSORED", "CENSOREDONEVAR",
         "MIXTURE_UNIV", "MIXTURE_BIV", "MIXTURE_NONNORM", "PROBDIST",
         "SAMPDIST", "SIXSIGMA", "BOXCOXREG", "POWERTRANS"
@@ -112,27 +112,6 @@ TEST_CASE("CONTINGENCY chi-squared and Fisher exact 2x2", "[proc_describe]") {
     CHECK(res->scalars.at("odds_ratio") == Approx(25.0).epsilon(1e-5));
     CHECK(res->scalars.at("p_value") < 0.005);
     CHECK(res->scalars.at("fisher_pvalue") < 0.005);
-}
-
-TEST_CASE("PARETO sorts descending and accumulates 100%", "[proc_describe]") {
-    auto reg = make_registry();
-    DataBook db;
-    db.active_sheet().add_column(Column::make_text("Defect", {"Scratch", "Dent", "Crack", "Paint"}));
-    db.active_sheet().add_column(Column::make_numeric("Count", {15.0, 50.0, 10.0, 25.0}));
-
-    ProcedureRequest req;
-    req.inputs["Category"] = "Defect";
-    req.inputs["Counts"] = "Count";
-    st::core::JobContext job;
-    auto res = reg.find("PARETO")->run(db, req, job);
-    REQUIRE(res.has_value());
-    CHECK(res->scalars.at("total") == Approx(100.0));
-    CHECK(res->scalars.at("top_category_pct") == Approx(50.0));
-    const auto* tbl = res->find_table("table");
-    REQUIRE(tbl != nullptr);
-    REQUIRE(tbl->rows.size() == 4);
-    CHECK(std::get<std::string>(tbl->rows[0][1]) == "Dent");
-    CHECK(std::get<double>(tbl->rows[3][5]) == Approx(100.0));
 }
 
 TEST_CASE("OUTLIERS detects extreme observation via Grubbs and IQR", "[proc_describe]") {
@@ -220,6 +199,8 @@ TEST_CASE("SIXSIGMA computes DPMO, yield, and sigma level", "[proc_describe]") {
     auto reg = make_registry();
     DataBook db;
     ProcedureRequest req;
+    req.options["metric"] = "DefectCounts";
+    req.options["specifications"] = "UpperOnly";
     req.options["units"] = 1000.0;
     req.options["opportunities"] = 10.0;
     req.options["defects"] = 34.0;
@@ -235,7 +216,7 @@ TEST_CASE("SIXSIGMA computes DPMO, yield, and sigma level", "[proc_describe]") {
     CHECK(res->scalars.at("sigma_level") == Approx(4.206).margin(0.05));
 }
 
-TEST_CASE("BOXCOXREG finds lambda near 0 for lognormal-like data", "[proc_describe]") {
+TEST_CASE("POWERTRANS finds lambda near 0 for lognormal-like data", "[proc_describe]") {
     auto reg = make_registry();
     DataBook db;
     // exp(symmetric values) -> optimal Box-Cox lambda should be ~0
@@ -248,9 +229,9 @@ TEST_CASE("BOXCOXREG finds lambda near 0 for lognormal-like data", "[proc_descri
     ProcedureRequest req;
     req.inputs["Data"] = "Y";
     st::core::JobContext job;
-    auto res = reg.find("BOXCOXREG")->run(db, req, job);
+    auto res = reg.find("POWERTRANS")->run(db, req, job);
     REQUIRE(res.has_value());
-    CHECK(res->scalars.at("lambda") == Approx(0.0).margin(0.25));
-    CHECK(std::abs(res->scalars.at("skew_after")) < std::abs(res->scalars.at("skew_before")));
-    REQUIRE(res->saveable_columns.size() == 1);
+    // Symmetric logs: lambda = 0 is a stationary point of the profile likelihood.
+    CHECK(res->scalars.at("lambda") == Approx(0.0).margin(1e-6));
+    REQUIRE(res->saveable_columns.size() == 2);
 }

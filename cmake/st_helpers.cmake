@@ -60,6 +60,15 @@ function(st_add_optional_subdirectory dir)
     endif()
 endfunction()
 
+# ---- UTF-8 process code page (Windows) ----------------------------------------
+# Narrow paths and argv are then UTF-8 on Windows 10 1903 and later.
+set(ST_UTF8_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/utf8.manifest")
+function(st_use_utf8_code_page target)
+    if(MSVC)
+        target_sources(${target} PRIVATE "${ST_UTF8_MANIFEST}")
+    endif()
+endfunction()
+
 # ---- test registration ------------------------------------------------------
 include(CTest)
 set(ST_TEST_ENV "OMP_NUM_THREADS=1")

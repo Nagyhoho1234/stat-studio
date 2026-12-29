@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -26,9 +28,72 @@ using namespace st::proc::ps;
 
 // Helper to compute exact mean CI half-width using Student-t.
 double mean_ci_hw(const st::math::SummaryStats& s, double conf) {
-    if (s.count < 2 || s.std_error <= 0.0) return 0.0;
+    if (s.count < 2) return kNaN;  // no interval from a single value
     const double alpha = 1.0 - conf;
     return st::math::t_quantile(1.0 - alpha * 0.5, static_cast<double>(s.count - 1)) * s.std_error;
+}
+
+// Category weights: non-negative numbers; a missing weight drops the row, a negative one is an error.
+struct Weighted {
+    std::vector<std::string> order;
+    std::map<std::string, double> totals;
+    double grand{0.0};
+    std::size_t dropped{0};
+};
+st::core::Result<Weighted> weigh_categories(const CatCol& cat, const st::model::Column* wc) {
+    if (wc && wc->type == st::model::ColumnType::Text) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Column is not numeric: " + wc->name);
+    }
+    Weighted w;
+    w.dropped = cat.missing_count;
+    for (std::size_t i = 0; i < cat.values.size(); ++i) {
+        double v = 1.0;
+        if (wc) {
+            v = wc->as_double(cat.row_indices[i]);
+            if (!st::core::is_finite_data(v)) {
+                ++w.dropped;
+                continue;
+            }
+            if (v < 0.0) {
+                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                            "Negative value in '" + wc->name + "' (row " +
+                                                std::to_string(cat.row_indices[i] + 1) + "); counts must be 0 or more.");
+            }
+        }
+        if (w.totals.find(cat.values[i]) == w.totals.end()) w.order.push_back(cat.values[i]);
+        w.totals[cat.values[i]] += v;
+        w.grand += v;
+    }
+    if (w.grand <= 0.0) {
+        return st::core::make_error(st::core::ErrorCode::InsufficientData, "The counts must add up to more than 0.");
+    }
+    return w;
+}
+
+// Data columns plus an optional X column, all complete rows only. Without X, x = 1..n.
+struct SeriesWithX {
+    MultiNum mn;               // the data columns only
+    std::vector<double> x;
+    std::string x_name{"Index"};
+};
+st::core::Result<SeriesWithX> get_series_with_x(const st::model::DataBook& db, const ProcedureRequest& req,
+                                                std::vector<std::string> data, const std::string& x_name) {
+    if (data.empty()) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "No numeric columns specified.");
+    if (!x_name.empty()) data.push_back(x_name);
+    auto mn = get_multi_numeric(db, req, data);
+    if (!mn) return mn.error();
+    if (mn->row_indices.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No complete rows.");
+    SeriesWithX s;
+    s.mn = std::move(*mn);
+    if (!x_name.empty()) {
+        s.x = std::move(s.mn.cols.back());
+        s.x_name = s.mn.names.back();
+        s.mn.cols.pop_back();
+        s.mn.names.pop_back();
+    } else {
+        for (std::size_t i = 0; i < s.mn.row_indices.size(); ++i) s.x.push_back(static_cast<double>(i + 1));
+    }
+    return s;
 }
 
 // ============================================================================
@@ -71,8 +136,8 @@ public:
         const std::size_t n = xs.size();
         if (n < 2) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 2 (X,Y) pairs.");
 
-        const double r = st::math::correlation_pearson(xs, ys);
-        const double rho = st::math::spearman_rho(xs, ys);
+        const double r = pearson_or_nan(xs, ys);
+        const double rho = spearman_or_nan(xs, ys);
         const auto sx = st::math::compute_summary_stats(xs);
         const auto sy = st::math::compute_summary_stats(ys);
 
@@ -83,6 +148,7 @@ public:
             X(static_cast<Eigen::Index>(i), 1) = xs[i];
             vy(static_cast<Eigen::Index>(i)) = ys[i];
         }
+        const bool x_varies = !is_constant(xs);
         auto ols = st::math::fit_ols(X, vy, true);
 
         ProcedureOutput out;
@@ -92,10 +158,13 @@ public:
         out.scalars["r"] = r;
         out.scalars["r_squared"] = r * r;
         out.scalars["spearman_rho"] = rho;
-        if (ols) {
+        if (x_varies && ols) {
             out.scalars["intercept"] = ols->beta(0);
             out.scalars["slope"] = ols->beta(1);
         }
+
+        if (!x_varies) out.warnings.push_back("X is constant: the correlation and the trend line are not computable.");
+        else if (is_constant(ys)) out.warnings.push_back("Y is constant: the correlation is not computable.");
 
         TableOutput tbl;
         tbl.key = "summary";
@@ -107,10 +176,10 @@ public:
         tbl.rows.push_back({"Pearson r", r});
         tbl.rows.push_back({"R-Squared", r * r});
         tbl.rows.push_back({"Spearman rho", rho});
-        if (ols) {
+        if (x_varies && ols) {
             tbl.rows.push_back({"Intercept", ols->beta(0)});
             tbl.rows.push_back({"Slope", ols->beta(1)});
-            tbl.rows.push_back({"OLS p-value", ols->f_pvalue});
+            tbl.rows.push_back({"OLS p-value", n > 2 ? st::math::f_sf(ols->f_stat, 1.0, static_cast<double>(n) - 2.0) : kNaN});
         }
         out.tables.push_back(std::move(tbl));
 
@@ -128,15 +197,12 @@ public:
         pts.y = ys;
         pts.row_indices = mn->row_indices;
         pts.color = palette_color(0);
-        const auto lbl_name = pick_input(req, {"Labels", "Label"});
-        if (!lbl_name.empty()) {
-            if (const auto* lc = db.resolve_column(lbl_name)) {
-                for (std::size_t ri : mn->row_indices) pts.labels.push_back(lc->as_string(ri));
-            }
-        }
+        const auto lc = resolve_optional(db, req, {"Labels", "Label"});
+        if (!lc) return lc.error();
+        if (*lc) for (std::size_t ri : mn->row_indices) pts.labels.push_back((*lc)->as_string(ri));
         p.series.push_back(std::move(pts));
 
-        if (req.option_bool("fit_line", true) && ols) {
+        if (req.option_bool("fit_line", true) && x_varies && ols) {
             PlotSeries line;
             line.name = "OLS Fit";
             line.kind = PlotKind::Line;
@@ -171,6 +237,9 @@ public:
             {"X", "X Variable", InputKind::NumericColumn, true, "Common X variable", {}},
             {"Y", "Y Variables", InputKind::NumericColumnList, true, "One or more Y variables", {}}
         };
+    }
+    std::vector<OptionSpec> options() const override {
+        return {{"connect_points", "Connect Points", OptionKind::Bool, false, 0, 0, false, {}, "Join the points of each series with a line"}};
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
@@ -212,7 +281,7 @@ public:
         for (std::size_t j = 1; j < mn->cols.size(); ++j) {
             const auto& ys = mn->cols[j];
             const auto sy = st::math::compute_summary_stats(ys);
-            const double r = st::math::correlation_pearson(xs, ys);
+            const double r = pearson_or_nan(xs, ys);
             tbl.rows.push_back({mn->names[j], sy.mean, sy.stddev, r});
 
             PlotSeries s;
@@ -301,7 +370,7 @@ public:
             s.y = mn->cols[1];
             s.z = mn->cols[j];
             s.size.reserve(s.z.size());
-            const double span = sz.range > 1e-12 ? sz.range : 1.0;
+            const double span = sz.range > 0.0 ? sz.range : 1.0;
             for (double v : s.z) {
                 s.size.push_back(6.0 + 18.0 * (v - sz.minimum) / span);
             }
@@ -418,8 +487,10 @@ public:
         auto col = get_numeric_col(db, req, pick_input(req, {"Data", "X", "Y"}));
         if (!col) return col.error();
         if (col->values.size() < 2) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 2 observations.");
+        const auto bins = bounded_int(req, "bins", 0, 0, 200);
+        if (!bins) return bins.error();
         const auto s = st::math::compute_summary_stats(col->values);
-        const auto h = st::math::compute_histogram(col->values, req.option_int("bins", 0));
+        const auto h = st::math::compute_histogram(col->values, *bins);
 
         ProcedureOutput out;
         out.procedure_id = "HISTOGRAM";
@@ -456,7 +527,7 @@ public:
         bars.color = palette_color(0);
         p.series.push_back(std::move(bars));
 
-        const double scale = static_cast<double>(s.count) * std::max(h.bin_width, 1e-12);
+        const double scale = static_cast<double>(s.count) * h.bin_width;
         if (req.option_bool("show_kde", true)) {
             auto kde = st::math::compute_kde(col->values, 96);
             PlotSeries ks;
@@ -469,7 +540,7 @@ public:
             for (double d : kde.density) ks.y.push_back(d * scale);
             p.series.push_back(std::move(ks));
         }
-        if (req.option_bool("show_normal", true) && s.stddev > 1e-12) {
+        if (req.option_bool("show_normal", true) && s.stddev > 0.0) {
             PlotSeries ns;
             ns.name = "Normal Fit";
             ns.kind = PlotKind::Line;
@@ -518,15 +589,18 @@ public:
                                           st::core::JobContext&) const override {
         const auto group_name = pick_input(req, {"Group", "Factor", "Code"});
         const auto data_list = pick_input_list(req, {"Data", "Columns"});
+        std::size_t missing = 0;
         std::vector<std::pair<std::string, std::vector<double>>> sets;
         if (!group_name.empty() && data_list.size() == 1) {
             auto gd = get_grouped_numeric(db, req, data_list[0], group_name);
             if (!gd) return gd.error();
+            missing = gd->missing_count;
             for (const auto& k : gd->order) sets.emplace_back(k, gd->groups.at(k));
         } else {
             for (const auto& cn : data_list) {
                 auto col = get_numeric_col(db, req, cn);
                 if (!col) return col.error();
+                missing += col->missing_count;
                 if (!col->values.empty()) sets.emplace_back(col->name, col->values);
             }
         }
@@ -534,6 +608,7 @@ public:
 
         ProcedureOutput out;
         out.procedure_id = "MBOXPLOT";
+        note_dropped(out, missing);
         out.title = "Multiple Box-and-Whisker Plot";
         out.scalars["n_groups"] = static_cast<double>(sets.size());
 
@@ -551,14 +626,16 @@ public:
         box.name = "Boxes";
         box.kind = PlotKind::BoxWhisker;
         box.color = palette_color(0);
+        auto outside = make_outside_series();
 
         for (std::size_t i = 0; i < sets.size(); ++i) {
             const auto s = st::math::compute_summary_stats(sets[i].second);
             tbl.rows.push_back({sets[i].first, static_cast<std::int64_t>(s.count),
                                 s.minimum, s.q1, s.median, s.mean, s.q3, s.maximum, s.iqr});
-            append_box_point(box, static_cast<double>(i + 1), sets[i].first, sets[i].second);
+            append_box_point(box, outside, static_cast<double>(i + 1), sets[i].first, sets[i].second);
         }
         p.series.push_back(std::move(box));
+        if (!outside.x.empty()) p.series.push_back(std::move(outside));
         out.tables.push_back(std::move(tbl));
         out.plots.push_back(std::move(p));
         out.analysis_summary = "Box-and-whisker comparison across " + std::to_string(sets.size()) + " group(s).";
@@ -603,7 +680,10 @@ public:
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
                                           st::core::JobContext&) const override {
-        const double conf = normalize_conf_level(req.option_double("confidence", 95.0));
+        const auto conf_r = confidence_level(req);
+        if (!conf_r) return conf_r.error();
+        const double conf = *conf_r;
+        std::size_t missing = 0;
         std::vector<std::pair<std::string, std::vector<double>>> sets;
         if (multi_) {
             const auto gname = pick_input(req, {"Group", "Factor"});
@@ -611,23 +691,27 @@ public:
             if (!gname.empty() && dlist.size() == 1) {
                 auto gd = get_grouped_numeric(db, req, dlist[0], gname);
                 if (!gd) return gd.error();
+                missing = gd->missing_count;
                 for (const auto& k : gd->order) sets.emplace_back(k, gd->groups.at(k));
             } else {
                 for (const auto& cn : dlist) {
                     auto c = get_numeric_col(db, req, cn);
                     if (!c) return c.error();
+                    missing += c->missing_count;
                     if (!c->values.empty()) sets.emplace_back(c->name, c->values);
                 }
             }
         } else {
             auto c = get_numeric_col(db, req, pick_input(req, {"Data", "X", "Y"}));
             if (!c) return c.error();
+            missing = c->missing_count;
             if (!c->values.empty()) sets.emplace_back(c->name, c->values);
         }
         if (sets.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No valid data for diamond plot.");
 
         ProcedureOutput out;
         out.procedure_id = multi_ ? "MDIAMONDPLOT" : "DIAMONDPLOT";
+        note_dropped(out, missing);
         out.title = multi_ ? "Multiple Diamond Plot" : ("Diamond Plot: " + sets[0].first);
         out.scalars["n_groups"] = static_cast<double>(sets.size());
 
@@ -658,13 +742,16 @@ public:
             const auto s = st::math::compute_summary_stats(sets[i].second);
             const double hw = mean_ci_hw(s, conf);
             const double pos = static_cast<double>(i + 1);
+            if (s.count < 2) out.warnings.push_back("'" + sets[i].first + "' has a single value: no confidence interval.");
             tbl.rows.push_back({sets[i].first, static_cast<std::int64_t>(s.count),
-                                s.mean, s.stddev, s.mean - hw, s.mean + hw});
-            eb.x.push_back(pos);
-            eb.y.push_back(s.mean);
-            eb.lower.push_back(s.mean - hw);
-            eb.upper.push_back(s.mean + hw);
-            eb.labels.push_back(sets[i].first);
+                                s.mean, s.count < 2 ? kNaN : s.stddev, s.mean - hw, s.mean + hw});
+            if (s.count >= 2) {
+                eb.x.push_back(pos);
+                eb.y.push_back(s.mean);
+                eb.lower.push_back(s.mean - hw);
+                eb.upper.push_back(s.mean + hw);
+                eb.labels.push_back(sets[i].first);
+            }
             if (i == 0) {
                 out.scalars["mean"] = s.mean;
                 out.scalars["ci_lower"] = s.mean - hw;
@@ -720,6 +807,7 @@ public:
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
                                           st::core::JobContext&) const override {
+        std::size_t missing = 0;
         std::vector<std::pair<std::string, std::vector<double>>> sets;
         if (multi_) {
             const auto gname = pick_input(req, {"Group", "Factor"});
@@ -727,17 +815,20 @@ public:
             if (!gname.empty() && dlist.size() == 1) {
                 auto gd = get_grouped_numeric(db, req, dlist[0], gname);
                 if (!gd) return gd.error();
+                missing = gd->missing_count;
                 for (const auto& k : gd->order) sets.emplace_back(k, gd->groups.at(k));
             } else {
                 for (const auto& cn : dlist) {
                     auto c = get_numeric_col(db, req, cn);
                     if (!c) return c.error();
+                    missing += c->missing_count;
                     if (!c->values.empty()) sets.emplace_back(c->name, c->values);
                 }
             }
         } else {
             auto c = get_numeric_col(db, req, pick_input(req, {"Data", "X", "Y"}));
             if (!c) return c.error();
+            missing = c->missing_count;
             if (!c->values.empty()) sets.emplace_back(c->name, c->values);
         }
         if (sets.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No numeric data.");
@@ -752,10 +843,11 @@ public:
                 gmax = std::max(gmax, v);
             }
         }
-        const double bw = std::max(1e-9, (gmax - gmin) / 30.0);
+        const double bw = gmax > gmin ? (gmax - gmin) / 30.0 : 1.0;
 
         ProcedureOutput out;
         out.procedure_id = multi_ ? "MDOTDIAGRAM" : "DOTDIAGRAM";
+        note_dropped(out, missing);
         out.title = multi_ ? "Multiple Dot Diagram" : ("Dot Diagram: " + sets[0].first);
         out.scalars["n_groups"] = static_cast<double>(sets.size());
 
@@ -826,9 +918,13 @@ public:
         if (!col) return col.error();
         if (col->values.size() < 3) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 3 observations.");
         const auto s = st::math::compute_summary_stats(col->values);
+        if (is_constant(col->values)) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData, "All values are identical; a density cannot be estimated.");
+        }
         const double bw_scale = req.option_double("bandwidth_scale", 1.0);
+        if (!(bw_scale > 0.0)) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Bandwidth scale must be positive.");
         auto kde0 = st::math::compute_kde(col->values, 96);
-        auto kde = st::math::compute_kde(col->values, 96, std::max(1e-6, kde0.bandwidth * bw_scale));
+        auto kde = st::math::compute_kde(col->values, 96, kde0.bandwidth * bw_scale);
 
         ProcedureOutput out;
         out.procedure_id = "VIOLINPLOT";
@@ -863,6 +959,10 @@ public:
         v.lower = {s.q1};
         v.upper = {s.q3};
         v.extra = {s.median};
+        double lo = s.q1, hi = s.q3;
+        whisker_ends(col->values, s.q1, s.q3, lo, hi);
+        v.size = {lo};
+        v.z = {hi};
         v.color = palette_color(0);
         p.series.push_back(std::move(v));
         out.plots.push_back(std::move(p));
@@ -901,27 +1001,19 @@ public:
         if (!cat) return cat.error();
         if (cat->values.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No category data.");
 
-        const auto wt_name = pick_input(req, {"Count", "Weights", "Values", "Frequency"});
-        const st::model::Column* wc = wt_name.empty() ? nullptr : db.resolve_column(wt_name);
+        const auto wc_r = resolve_optional(db, req, {"Count", "Weights", "Values", "Frequency"});
+        if (!wc_r) return wc_r.error();
+        const st::model::Column* wc = *wc_r;
 
-        std::map<std::string, double> totals;
-        std::vector<std::string> order;
-        double grand = 0.0;
-        for (std::size_t i = 0; i < cat->values.size(); ++i) {
-            double w = 1.0;
-            if (wc) {
-                const double wv = wc->as_double(cat->row_indices[i]);
-                if (!st::core::is_finite_data(wv) || wv < 0.0) continue;
-                w = wv;
-            }
-            if (totals.find(cat->values[i]) == totals.end()) order.push_back(cat->values[i]);
-            totals[cat->values[i]] += w;
-            grand += w;
-        }
-        if (grand <= 0.0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Total weight must be positive.");
+        auto w = weigh_categories(*cat, wc);
+        if (!w) return w.error();
+        auto& totals = w->totals;
+        const auto& order = w->order;
+        const double grand = w->grand;
 
         ProcedureOutput out;
         out.procedure_id = "PIECHART";
+        note_dropped(out, w->dropped);
         out.title = "Pie Chart: " + cat->name;
         out.scalars["n_categories"] = static_cast<double>(order.size());
         out.scalars["total"] = grand;
@@ -988,8 +1080,9 @@ public:
         if (mn->row_indices.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No complete rows.");
 
         std::vector<std::string> labels;
-        const auto lname = pick_input(req, {"Labels", "Category", "X"});
-        const st::model::Column* lc = lname.empty() ? nullptr : db.resolve_column(lname);
+        const auto lc_r = resolve_optional(db, req, {"Labels", "Category", "X"});
+        if (!lc_r) return lc_r.error();
+        const st::model::Column* lc = *lc_r;
         for (std::size_t i = 0; i < mn->row_indices.size(); ++i) {
             labels.push_back(lc ? lc->as_string(mn->row_indices[i]) : std::to_string(i + 1));
         }
@@ -1017,7 +1110,7 @@ public:
         p.key = "plot";
         p.title = req.option_bool("stacked", false) ? "Multiple Bar Chart (Stacked)" : "Multiple Bar Chart";
         p.kind = PlotKind::Bar;
-        p.x_label = lname.empty() ? "Category" : lname;
+        p.x_label = lc ? lc->name : "Category";
         p.y_label = "Value";
         for (std::size_t j = 0; j < mn->cols.size(); ++j) {
             PlotSeries s;
@@ -1029,6 +1122,7 @@ public:
             s.color = palette_color(j);
             p.series.push_back(std::move(s));
         }
+        if (req.option_bool("stacked", false)) stack_from_zero(p.series);
         out.plots.push_back(std::move(p));
         out.analysis_summary = "Multiple bar chart with " + std::to_string(mn->cols.size()) +
                                " series across " + std::to_string(labels.size()) + " categories.";
@@ -1141,8 +1235,13 @@ public:
         const std::size_t n = sorted.size();
         if (n < 3) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need at least 3 observations.");
 
-        const auto dist = normal_only_ ? st::math::DistKind::Normal
-                                       : parse_dist_kind(req.option_str("distribution", "Normal"));
+        const auto dist_r = parse_dist_kind(normal_only_ ? "Normal" : req.option_str("distribution", "Normal"));
+        if (!dist_r) return dist_r.error();
+        const auto dist = *dist_r;
+        if (is_constant(sorted)) {
+            return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                        "All values are identical; no distribution can be fitted.");
+        }
         auto fit = st::math::fit_distribution(dist, sorted);
         if (!fit) return fit.error();
 
@@ -1164,17 +1263,20 @@ public:
             tbl.rows.push_back({fit->param_names[i], fit->params[i]});
         }
         tbl.rows.push_back({"KS Statistic", fit->ks_stat});
-        tbl.rows.push_back({"KS p-value", fit->ks_pvalue});
+        tbl.rows.push_back({"KS p-value (upper bound)", fit->ks_pvalue});
         tbl.rows.push_back({"Anderson-Darling A^2", fit->ad_stat});
         if (dist == st::math::DistKind::Normal) {
-            const auto sw = st::math::shapiro_wilk_test(sorted);
-            const auto adn = st::math::anderson_darling_normal(sorted);
-            tbl.rows.push_back({"Shapiro-Wilk W", sw.statistic});
-            tbl.rows.push_back({"Shapiro-Wilk p-value", sw.p_value});
-            tbl.rows.push_back({"AD* p-value", adn.p_value});
-            out.scalars["shapiro_w"] = sw.statistic;
-            out.scalars["shapiro_pvalue"] = sw.p_value;
+            const auto nt = normality_tests(sorted);
+            tbl.rows.push_back({"Shapiro-Wilk W", nt.w});
+            tbl.rows.push_back({"Shapiro-Wilk p-value", nt.w_p});
+            tbl.rows.push_back({"AD* p-value", nt.a2_p});
+            out.scalars["shapiro_w"] = nt.w;
+            out.scalars["shapiro_pvalue"] = nt.w_p;
+            out.scalars["ad_pvalue"] = nt.a2_p;
+            if (!nt.note.empty()) out.warnings.push_back(nt.note);
         }
+        tbl.footnotes.push_back("The KS p-value ignores that the parameters were estimated from the same data, so it is too large; "
+                                "treat it as an upper bound.");
         out.tables.push_back(std::move(tbl));
 
         PlotSpec p;
@@ -1204,7 +1306,7 @@ public:
         p.series.push_back(std::move(ref));
         out.plots.push_back(std::move(p));
         out.analysis_summary = out.title + " (KS = " + fmt_num(fit->ks_stat, 4) +
-                               ", p = " + fmt_num(fit->ks_pvalue, 4) + ").";
+                               ", p <= " + fmt_num(fit->ks_pvalue, 4) + ").";
         return out;
     }
 
@@ -1218,9 +1320,11 @@ private:
 class ParetoProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
-        return make_meta("PARETO", "Dynamic Pareto Chart", "Plot/Business Charts/Dynamic Pareto Chart", "Plot",
+        auto meta = make_meta("PARETO", "Dynamic Pareto Chart", "Plot/Business Charts/Dynamic Pareto Chart", "Plot",
                          "Sorted category frequency bar chart with cumulative percentage Pareto curve.",
                          {"pareto", "80-20", "quality"});
+        meta.aliases.push_back("PARETOCHART");
+        return meta;
     }
     std::vector<InputFieldSpec> inputs() const override {
         return {
@@ -1239,30 +1343,26 @@ public:
                                           st::core::JobContext&) const override {
         auto cat = get_category_col(db, req, pick_input(req, {"Category", "Data", "Labels"}));
         if (!cat) return cat.error();
-        const auto cnt_name = pick_input(req, {"Count", "Counts", "Frequencies", "Values"});
-        const st::model::Column* cc = cnt_name.empty() ? nullptr : db.resolve_column(cnt_name);
+        const auto cc_r = resolve_optional(db, req, {"Count", "Counts", "Frequencies", "Values"});
+        if (!cc_r) return cc_r.error();
+        const st::model::Column* cc = *cc_r;
 
-        std::map<std::string, double> counts;
-        double total = 0.0;
-        for (std::size_t i = 0; i < cat->values.size(); ++i) {
-            double w = 1.0;
-            if (cc) {
-                const double wv = cc->as_double(cat->row_indices[i]);
-                if (!st::core::is_finite_data(wv) || wv < 0.0) continue;
-                w = wv;
-            }
-            counts[cat->values[i]] += w;
-            total += w;
-        }
-        if (counts.empty() || total <= 0.0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No valid Pareto data.");
-
-        std::vector<std::pair<std::string, double>> sorted(counts.begin(), counts.end());
-        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        auto w = weigh_categories(*cat, cc);
+        if (!w) return w.error();
+        const double total = w->grand;
+        std::vector<std::pair<std::string, double>> sorted;
+        for (const auto& k : w->order) sorted.emplace_back(k, w->totals.at(k));
+        std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
 
         ProcedureOutput out;
         out.procedure_id = "PARETO";
+        note_dropped(out, w->dropped);
         out.title = "Pareto Chart: " + cat->name;
         out.scalars["n_categories"] = static_cast<double>(sorted.size());
+        out.scalars["num_categories"] = static_cast<double>(sorted.size());
+        out.scalars["top_category_pct"] = 100.0 * sorted.front().second / total;
         out.scalars["total"] = total;
         out.scalars["top_pct"] = 100.0 * sorted.front().second / total;
 
@@ -1326,7 +1426,8 @@ public:
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"corr", "Correlation Matrix", OutputKind::Table, true, {}},
-            {"plot", "Matrix Plot", OutputKind::Plot, true, {}}
+            {"plot", "Correlation Heat Map", OutputKind::Plot, true, {}},
+            {"scatter", "Scatterplot Matrix", OutputKind::Plot, true, {}}
         };
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
@@ -1369,7 +1470,8 @@ public:
             std::vector<CellValue> row;
             row.push_back(mn->names[r]);
             for (std::size_t c = 0; c < k; ++c) {
-                const double val = R(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(c));
+                const bool defined = !is_constant(mn->cols[r]) && !is_constant(mn->cols[c]);
+                const double val = !defined ? kNaN : (r == c ? 1.0 : R(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(c)));
                 row.push_back(val);
                 p.matrix[r][c] = val;
             }
@@ -1377,8 +1479,73 @@ public:
         }
         out.tables.push_back(std::move(tbl));
         out.plots.push_back(std::move(p));
+        out.plots.push_back(scatter_matrix(*mn, out.warnings));
         out.analysis_summary = "Pairwise matrix plot for " + std::to_string(k) + " variables (n = " + std::to_string(n) + ").";
         return out;
+    }
+
+private:
+    // k x k cells of size 1, each holding one scatterplot scaled to 90% of the cell; names on the diagonal.
+    static PlotSpec scatter_matrix(const MultiNum& mn, std::vector<std::string>& warnings) {
+        constexpr std::size_t kMaxVars = 12;
+        constexpr std::size_t kMaxPoints = 1000;
+        const std::size_t k = std::min(mn.cols.size(), kMaxVars);
+        const std::size_t n = mn.row_indices.size();
+        const std::size_t step = n > kMaxPoints ? (n + kMaxPoints - 1) / kMaxPoints : 1;
+        if (k < mn.cols.size()) {
+            warnings.push_back("The scatterplot matrix shows the first " + std::to_string(k) + " of " +
+                               std::to_string(mn.cols.size()) + " variables.");
+        }
+        if (step > 1) {
+            warnings.push_back("The scatterplot matrix shows every " + std::to_string(step) + "th row of " + std::to_string(n) + ".");
+        }
+        std::vector<st::math::SummaryStats> st_v;
+        for (std::size_t j = 0; j < k; ++j) st_v.push_back(st::math::compute_summary_stats(mn.cols[j]));
+        auto scaled = [&](std::size_t j, std::size_t i) {
+            const double span = st_v[j].range > 0.0 ? st_v[j].range : 1.0;
+            return st_v[j].range > 0.0 ? 0.05 + 0.9 * (mn.cols[j][i] - st_v[j].minimum) / span : 0.5;
+        };
+        PlotSpec p;
+        p.key = "scatter";
+        p.title = "Scatterplot Matrix";
+        p.kind = PlotKind::Diagram;
+        p.show_legend = false;
+        PlotSeries names;
+        names.name = "Variables";
+        names.kind = PlotKind::Scatter;
+        names.show_markers = false;
+        for (std::size_t r = 0; r < k; ++r) {
+            for (std::size_t c = 0; c < k; ++c) {
+                const double x0 = static_cast<double>(c), y0 = static_cast<double>(k - 1 - r);
+                PlotSeries frame;
+                frame.kind = PlotKind::Line;
+                frame.show_line = true;
+                frame.show_markers = false;
+                frame.color = "#94A3B8";
+                frame.line_width = 1.0;
+                frame.x = {x0, x0 + 1.0, x0 + 1.0, x0, x0};
+                frame.y = {y0, y0, y0 + 1.0, y0 + 1.0, y0};
+                p.series.push_back(std::move(frame));
+                if (r == c) {
+                    names.x.push_back(x0 + 0.5);
+                    names.y.push_back(y0 + 0.5);
+                    names.labels.push_back(mn.names[r]);
+                    continue;
+                }
+                PlotSeries pts;
+                pts.name = mn.names[r] + " vs " + mn.names[c];
+                pts.kind = PlotKind::Scatter;
+                pts.marker_size = 3.0;
+                pts.color = palette_color(0);
+                for (std::size_t i = 0; i < n; i += step) {
+                    pts.x.push_back(x0 + scaled(c, i));
+                    pts.y.push_back(y0 + scaled(r, i));
+                }
+                p.series.push_back(std::move(pts));
+            }
+        }
+        p.series.push_back(std::move(names));
+        return p;
     }
 };
 
@@ -1417,8 +1584,9 @@ public:
         if (n == 0 || k == 0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No data for heat map.");
 
         const bool stdz = req.option_bool("standardize", false);
-        const auto lname = pick_input(req, {"Labels", "RowLabels"});
-        const st::model::Column* lc = lname.empty() ? nullptr : db.resolve_column(lname);
+        const auto lc_r = resolve_optional(db, req, {"Labels", "RowLabels"});
+        if (!lc_r) return lc_r.error();
+        const st::model::Column* lc = *lc_r;
 
         PlotSpec p;
         p.key = "plot";
@@ -1435,7 +1603,7 @@ public:
             const auto s = st::math::compute_summary_stats(mn->cols[j]);
             tbl.rows.push_back({mn->names[j], s.minimum, s.mean, s.maximum, s.stddev});
             for (std::size_t i = 0; i < n; ++i) {
-                p.matrix[i][j] = (stdz && s.stddev > 1e-12) ? (mn->cols[j][i] - s.mean) / s.stddev : mn->cols[j][i];
+                p.matrix[i][j] = !stdz ? mn->cols[j][i] : (s.stddev > 0.0 ? (mn->cols[j][i] - s.mean) / s.stddev : kNaN);
             }
         }
         for (std::size_t i = 0; i < n; ++i) {
@@ -1483,11 +1651,11 @@ public:
     }
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
-                                          st::core::JobContext&) const override {
+                                          st::core::JobContext& job) const override {
         auto mn = get_multi_numeric(db, req, {pick_input(req, {"X"}), pick_input(req, {"Y"}), pick_input(req, {"Z", "Data"})});
         if (!mn) return mn.error();
         const std::size_t g = static_cast<std::size_t>(std::clamp(req.option_int("grid_size", 20), 5, 60));
-        auto grid = compute_ordinary_kriging(mn->cols[0], mn->cols[1], mn->cols[2], g, g);
+        auto grid = compute_ordinary_kriging(mn->cols[0], mn->cols[1], mn->cols[2], g, g, -1.0, -1.0, -1.0, &job);
         if (!grid) return grid.error();
 
         ProcedureOutput out;
@@ -1513,8 +1681,10 @@ public:
         tbl.headers = {"Metric", "Value"};
         tbl.rows = {
             {"Input Points", static_cast<std::int64_t>(mn->row_indices.size())},
+            {"Points Used per Grid Node", static_cast<std::int64_t>(grid->neighbours)},
             {"Grid Size", static_cast<std::int64_t>(g)},
             {"Predicted Min", zmin}, {"Predicted Max", zmax},
+            {"Variogram Source", grid->fitted ? "Fitted (weighted least squares)" : "Default values (not fitted)"},
             {"Variogram Nugget", grid->nugget}, {"Variogram Sill", grid->sill},
             {"Variogram Range", grid->range}
         };
@@ -1538,7 +1708,7 @@ public:
 
         out.plots.push_back(std::move(sp));
         out.plots.push_back(std::move(cp));
-        out.analysis_summary = "Surface and contour interpolation over " + std::to_string(g) + "x" + std::to_string(g) + " grid.";
+        out.analysis_summary = "Surface and contour interpolation over " + std::to_string(g) + "x" + std::to_string(g) + " grid by ordinary kriging.";
         return out;
     }
 };
@@ -1658,31 +1828,26 @@ public:
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
                                           st::core::JobContext&) const override {
-        auto y = get_numeric_col(db, req, pick_input(req, {"Data", "Y"}));
-        if (!y) return y.error();
-        if (y->values.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No data.");
-        const auto s = st::math::compute_summary_stats(y->values);
+        const auto data_name = pick_input(req, {"Data", "Y"});
+        if (data_name.empty()) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Specify a data column.");
+        auto sx = get_series_with_x(db, req, {data_name}, pick_input(req, {"Time", "X"}));
+        if (!sx) return sx.error();
+        const auto& yv = sx->mn.cols[0];
+        const std::string& yname = sx->mn.names[0];
+        const auto s = st::math::compute_summary_stats(yv);
         const double base = req.option_bool("use_custom_baseline", false) ? req.option_double("baseline", 0.0) : s.mean;
-
-        const auto tname = pick_input(req, {"Time", "X"});
-        const st::model::Column* tc = tname.empty() ? nullptr : db.resolve_column(tname);
-        std::vector<double> tx(y->values.size(), 0.0);
-        for (std::size_t i = 0; i < y->values.size(); ++i) {
-            tx[i] = (tc && st::core::is_finite_data(tc->as_double(y->row_indices[i])))
-                        ? tc->as_double(y->row_indices[i])
-                        : static_cast<double>(i + 1);
-        }
 
         std::int64_t n_above = 0, n_below = 0;
         double sum_pos = 0.0, sum_neg = 0.0;
-        for (double v : y->values) {
+        for (double v : yv) {
             if (v >= base) { ++n_above; sum_pos += (v - base); }
             else { ++n_below; sum_neg += (base - v); }
         }
 
         ProcedureOutput out;
         out.procedure_id = "BASELINEPLOT";
-        out.title = "Baseline Plot: " + y->name;
+        note_dropped(out, sx->mn.dropped_rows);
+        out.title = "Baseline Plot: " + yname;
         out.scalars["baseline"] = base;
         out.scalars["n_above"] = static_cast<double>(n_above);
         out.scalars["n_below"] = static_cast<double>(n_below);
@@ -1701,19 +1866,19 @@ public:
         p.key = "plot";
         p.title = out.title;
         p.kind = PlotKind::Line;
-        p.x_label = tc ? tc->name : "Index";
-        p.y_label = y->name;
+        p.x_label = sx->x_name;
+        p.y_label = yname;
         PlotSeries ser;
-        ser.name = y->name;
+        ser.name = yname;
         ser.kind = PlotKind::Line;
         ser.show_line = true;
-        ser.x = tx;
-        ser.y = y->values;
+        ser.x = sx->x;
+        ser.y = yv;
         ser.color = palette_color(0);
         p.series.push_back(std::move(ser));
         p.ref_lines.push_back({true, base, "Baseline (" + fmt_num(base, 4) + ")", "#DC2626", "dash"});
         out.plots.push_back(std::move(p));
-        out.analysis_summary = "Baseline plot for " + y->name + " relative to " + fmt_num(base, 4) + ".";
+        out.analysis_summary = "Baseline plot for " + yname + " relative to " + fmt_num(base, 4) + ".";
         return out;
     }
 };
@@ -1743,26 +1908,16 @@ public:
     st::core::Result<ProcedureOutput> run(const st::model::DataBook& db,
                                           const ProcedureRequest& req,
                                           st::core::JobContext&) const override {
-        auto mn = get_multi_numeric(db, req, pick_input_list(req, {"Data", "Columns"}));
-        if (!mn) return mn.error();
+        auto sx = get_series_with_x(db, req, pick_input_list(req, {"Data", "Columns"}), pick_input(req, {"X", "Time"}));
+        if (!sx) return sx.error();
+        const MultiNum* mn = &sx->mn;
         const std::size_t n = mn->row_indices.size();
         const std::size_t k = mn->cols.size();
-        if (n == 0 || k == 0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No complete rows.");
-
-        std::vector<double> tx(n, 0.0);
-        const auto xname = pick_input(req, {"X", "Time"});
-        const st::model::Column* xc = xname.empty() ? nullptr : db.resolve_column(xname);
-        for (std::size_t i = 0; i < n; ++i) {
-            tx[i] = (xc && st::core::is_finite_data(xc->as_double(mn->row_indices[i])))
-                        ? xc->as_double(mn->row_indices[i])
-                        : static_cast<double>(i + 1);
-        }
-
         PlotSpec p;
         p.key = "plot";
         p.title = "Component Line Chart";
         p.kind = PlotKind::Line;
-        p.x_label = xc ? xc->name : "Index";
+        p.x_label = sx->x_name;
         p.y_label = "Cumulative Value";
 
         TableOutput tbl;
@@ -1778,14 +1933,14 @@ public:
             grand += col_sums[j];
         }
         for (std::size_t j = 0; j < k; ++j) {
-            const double share = std::abs(grand) > 1e-12 ? 100.0 * col_sums[j] / grand : 0.0;
+            const double share = grand != 0.0 ? 100.0 * col_sums[j] / grand : kNaN;
             tbl.rows.push_back({mn->names[j], col_sums[j], share, col_sums[j] / static_cast<double>(n)});
             for (std::size_t i = 0; i < n; ++i) cum[i] += mn->cols[j][i];
             PlotSeries s;
             s.name = mn->names[j] + " (cum)";
             s.kind = PlotKind::Line;
             s.show_line = true;
-            s.x = tx;
+            s.x = sx->x;
             s.y = cum;
             s.color = palette_color(j);
             p.series.push_back(std::move(s));
@@ -1841,6 +1996,20 @@ public:
         const std::size_t n = mn->row_indices.size();
         if (n == 0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No valid HLC rows.");
 
+        std::size_t outside = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double hi = mn->cols[0][i], lo = mn->cols[1][i];
+            if (hi < lo) {
+                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                            "High is below Low in row " + std::to_string(mn->row_indices[i] + 1) + ".");
+            }
+            for (std::size_t j = 2; j < mn->cols.size(); ++j) {
+                if (mn->cols[j][i] > hi || mn->cols[j][i] < lo) {
+                    ++outside;
+                    break;
+                }
+            }
+        }
         const auto sc = st::math::compute_summary_stats(mn->cols[2]);
         double max_h = mn->cols[0][0], min_l = mn->cols[1][0];
         for (std::size_t i = 0; i < n; ++i) {
@@ -1851,6 +2020,7 @@ public:
         ProcedureOutput out;
         out.procedure_id = "HIGHLOWCLOSE";
         out.title = "High-Low-Close Plot";
+        if (outside > 0) out.warnings.push_back(std::to_string(outside) + " period(s) have an open or close outside the high-low range.");
         out.scalars["n"] = static_cast<double>(n);
         out.scalars["high_max"] = max_h;
         out.scalars["low_min"] = min_l;
@@ -1881,7 +2051,7 @@ public:
         s.upper = mn->cols[0];
         s.lower = mn->cols[1];
         s.y = mn->cols[2];
-        s.extra = (mn->cols.size() >= 4) ? mn->cols[3] : mn->cols[2];
+        if (mn->cols.size() >= 4) s.extra = mn->cols[3];
         p.series.push_back(std::move(s));
         out.plots.push_back(std::move(p));
         out.analysis_summary = "High-Low-Close plot across " + std::to_string(n) + " periods.";
@@ -1924,15 +2094,16 @@ public:
         if (!col) return col.error();
         if (col->values.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No data.");
 
-        const auto lname = pick_input(req, {"Labels", "Category"});
-        const st::model::Column* lc = lname.empty() ? nullptr : db.resolve_column(lname);
+        const auto lc_r = resolve_optional(db, req, {"Labels", "Category"});
+        if (!lc_r) return lc_r.error();
+        const st::model::Column* lc = *lc_r;
 
         std::vector<std::pair<std::string, double>> items;
         for (std::size_t i = 0; i < col->values.size(); ++i) {
             items.emplace_back(lc ? lc->as_string(col->row_indices[i]) : ("Step " + std::to_string(i + 1)), col->values[i]);
         }
         if (ordered_) {
-            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return std::abs(a.second) > std::abs(b.second); });
         }
 
         ProcedureOutput out;
@@ -2040,7 +2211,7 @@ class TornadoPlotProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("TORNADOPLOT", "Tornado and Butterfly Plots", "Plot/Business Charts/Tornado and Butterfly Plots", "Plot",
-                         "Horizontal diverging bar chart comparing left and right values across categories.",
+                         "Diverging bars comparing two non-negative samples (counts or percentages) across categories.",
                          {"tornado", "butterfly", "sensitivity"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -2049,6 +2220,9 @@ public:
             {"Right", "Right Series", InputKind::NumericColumn, true, "Right/high value", {}},
             {"Labels", "Category Labels", InputKind::AnyColumn, false, "Optional label column", {}}
         };
+    }
+    std::vector<OptionSpec> options() const override {
+        return {{"sort", "Sort Bars by Total", OptionKind::Bool, true, 0, 0, false, {}, "Largest sum of both samples first"}};
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
@@ -2064,22 +2238,29 @@ public:
         const std::size_t n = mn->row_indices.size();
         if (n == 0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No data.");
 
-        const auto lname = pick_input(req, {"Labels", "Category"});
-        const st::model::Column* lc = lname.empty() ? nullptr : db.resolve_column(lname);
-        struct Item { std::string label; double left; double right; double span; };
+        const auto lc_r = resolve_optional(db, req, {"Labels", "Category"});
+        if (!lc_r) return lc_r.error();
+        const st::model::Column* lc = *lc_r;
+        struct Item { std::string label; double left; double right; double total; };
         std::vector<Item> items;
         for (std::size_t i = 0; i < n; ++i) {
             const double l = mn->cols[0][i];
             const double r = mn->cols[1][i];
+            if (l < 0.0 || r < 0.0) {
+                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                            "Tornado plots need non-negative values (row " + std::to_string(mn->row_indices[i] + 1) + ").");
+            }
             items.push_back({lc ? lc->as_string(mn->row_indices[i]) : ("Item " + std::to_string(i + 1)),
-                             l, r, std::abs(r - l)});
+                             l, r, l + r});
         }
-        std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.span > b.span; });
+        if (req.option_bool("sort", true)) {
+            std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.total > b.total; });
+        }
 
         TableOutput tbl;
         tbl.key = "table";
-        tbl.title = "Sensitivity / Butterfly Summary";
-        tbl.headers = {"Category", mn->names[0], mn->names[1], "Span"};
+        tbl.title = "Tornado Plot Data";
+        tbl.headers = {"Category", mn->names[0], mn->names[1], "Total"};
         PlotSpec p;
         p.key = "plot";
         p.title = "Tornado Plot";
@@ -2094,26 +2275,36 @@ public:
         s_right.kind = PlotKind::Bar;
         s_right.color = "#2563EB";
         for (std::size_t i = 0; i < items.size(); ++i) {
-            tbl.rows.push_back({items[i].label, items[i].left, items[i].right, items[i].span});
+            tbl.rows.push_back({items[i].label, items[i].left, items[i].right, items[i].total});
             const double pos = static_cast<double>(i + 1);
             s_left.x.push_back(pos);
-            s_left.y.push_back(-std::abs(items[i].left));
+            s_left.y.push_back(-items[i].left);
             s_left.labels.push_back(items[i].label);
             s_right.x.push_back(pos);
-            s_right.y.push_back(std::abs(items[i].right));
+            s_right.y.push_back(items[i].right);
             s_right.labels.push_back(items[i].label);
         }
         p.series.push_back(std::move(s_left));
         p.series.push_back(std::move(s_right));
+        stack_from_zero(p.series);
+        p.ref_lines.push_back({true, 0.0, "0", "#334155", "solid"});
 
         ProcedureOutput out;
         out.procedure_id = "TORNADOPLOT";
         out.title = "Tornado Plot";
-        out.scalars["max_span"] = items.front().span;
+        double top = 0.0;
+        std::string top_label;
+        for (const auto& it : items) {
+            if (top_label.empty() || it.total > top) {
+                top = it.total;
+                top_label = it.label;
+            }
+        }
+        out.scalars["max_total"] = top;
         out.tables.push_back(std::move(tbl));
         out.plots.push_back(std::move(p));
-        out.analysis_summary = "Tornado plot sorted by span; top driver '" + items.front().label +
-                               "' (span = " + fmt_num(items.front().span, 4) + ").";
+        out.analysis_summary = "Tornado plot of " + std::to_string(items.size()) + " categories; largest total: '" + top_label +
+                               "' (" + fmt_num(top, 4) + ").";
         return out;
     }
 };
@@ -2129,11 +2320,28 @@ public:
                          {"likert", "survey", "ordinal"});
     }
     std::vector<InputFieldSpec> inputs() const override {
-        return {{"Data", "Response Columns", InputKind::AnyColumnList, true, "One or more survey item columns", {}}};
+        return {
+            {"Data", "Data Columns", InputKind::AnyColumnList, true,
+             "Count columns, one per scale level in order; or columns of raw responses, one per question", {}},
+            {"Categories", "Categories", InputKind::AnyColumn, false, "Row labels (count data)", {}},
+            {"NoResponse", "No Response", InputKind::NumericColumn, false, "Number of non-responses (count data)", {}},
+            {"Grouping", "Grouping", InputKind::AnyColumn, false, "Optional group of each category (count data)", {}}
+        };
+    }
+    std::vector<OptionSpec> options() const override {
+        return {
+            {"layout", "Data Layout", OptionKind::Enum, "auto", 0, 0, false, {"auto", "counts", "responses"},
+             "auto: three or more numeric columns are counts, anything else is raw responses"},
+            {"levels", "Level Order", OptionKind::String, "", 0, 0, false, {},
+             "Raw responses only: scale levels from lowest to highest, separated by semicolons"},
+            {"from", "Value of First Level", OptionKind::Double, 1.0, 0, 0, false, {}, "Used for mean, median and SD"},
+            {"by", "Increment Between Levels", OptionKind::Double, 1.0, 0, 0, false, {}, "May be negative"}
+        };
     }
     std::vector<OutputPaneSpec> outputs() const override {
         return {
             {"table", "Response Breakdown (%)", OutputKind::Table, true, {}},
+            {"stats", "Summary Statistics", OutputKind::Table, true, {}},
             {"plot", "Likert Plot", OutputKind::Plot, true, {}}
         };
     }
@@ -2142,63 +2350,248 @@ public:
                                           st::core::JobContext&) const override {
         const auto names = pick_input_list(req, {"Data", "Columns", "Items"});
         if (names.empty()) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Specify at least one Likert column.");
-
-        std::set<std::string> all_levels;
-        std::vector<CatCol> cols;
+        bool all_numeric = true;
         for (const auto& name : names) {
-            auto c = get_category_col(db, req, name);
-            if (!c) return c.error();
-            for (const auto& v : c->values) all_levels.insert(v);
-            cols.push_back(std::move(*c));
+            const auto* c = db.resolve_column(name);
+            if (!c) return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Column not found: " + name);
+            all_numeric = all_numeric && c->type == st::model::ColumnType::Numeric;
         }
-        std::vector<std::string> levels(all_levels.begin(), all_levels.end());
+        const std::string layout = to_lower_ascii(req.option_str("layout", "auto"));
+        if (layout != "auto" && layout != "counts" && layout != "responses") {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Unknown data layout: " + layout);
+        }
+        const bool counts = layout == "counts" || (layout == "auto" && all_numeric && names.size() >= 3);
+        const double from = req.option_double("from", 1.0);
+        const double by = req.option_double("by", 1.0);
+        if (!std::isfinite(from) || !std::isfinite(by) || by == 0.0) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "The increment between levels must not be 0.");
+        }
 
-        TableOutput tbl;
+        ProcedureOutput out;
+        out.procedure_id = "LIKERT";
+        out.title = "Likert Plot";
+        std::vector<std::string> levels;
+        std::vector<Row> rows;
+        bool has_nr = false;
+        if (counts) {
+            if (auto e = read_counts(db, req, names, levels, rows, has_nr, out.warnings)) return *e;
+        } else {
+            if (auto e = read_responses(db, req, names, levels, rows, out.warnings)) return *e;
+        }
+        if (rows.empty()) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No responses to plot.");
+
+        const std::size_t k = levels.size();
+        TableOutput tbl, stats;
         tbl.key = "table";
         tbl.title = "Likert Percentage Distribution";
-        tbl.headers.push_back("Item");
+        tbl.headers = {"Item", "Total Count"};
         for (const auto& lv : levels) tbl.headers.push_back(lv + " (%)");
+        if (has_nr) tbl.headers.push_back("No Response (%)");
+        stats.key = "stats";
+        stats.title = "Summary Statistics";
+        stats.headers = {"Item", "Count", "Mean", "Median", "Mode", "Std. Deviation"};
+        stats.footnotes = {"No responses are excluded. The standard deviation divides by the count."};
 
         PlotSpec p;
         p.key = "plot";
         p.title = "Likert Plot";
         p.kind = PlotKind::Bar;
         p.x_label = "Item";
-        p.y_label = "Percentage (%)";
-        std::vector<PlotSeries> sers(levels.size());
-        for (std::size_t l = 0; l < levels.size(); ++l) {
-            sers[l].name = levels[l];
-            sers[l].kind = PlotKind::Bar;
-            sers[l].color = palette_color(l);
+        p.y_label = "Percentage (scale centre at 0)";
+        p.ref_lines.push_back({true, 0.0, "0", "#334155", "solid"});
+        for (std::size_t l = 0; l < k; ++l) {
+            PlotSeries s;
+            s.name = levels[l];
+            s.kind = PlotKind::Bar;
+            s.color = palette_color(l);
+            p.series.push_back(std::move(s));
         }
 
-        for (std::size_t i = 0; i < cols.size(); ++i) {
-            std::map<std::string, std::size_t> cnt;
-            for (const auto& v : cols[i].values) ++cnt[v];
-            const double total = static_cast<double>(std::max<std::size_t>(1, cols[i].values.size()));
-            std::vector<CellValue> row;
-            row.push_back(cols[i].name);
-            for (std::size_t l = 0; l < levels.size(); ++l) {
-                const double pct = 100.0 * static_cast<double>(cnt[levels[l]]) / total;
-                row.push_back(pct);
-                sers[l].x.push_back(static_cast<double>(i + 1));
-                sers[l].y.push_back(pct);
-                sers[l].labels.push_back(cols[i].name);
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const Row& r = rows[i];
+            double answered = 0.0;
+            for (double c : r.counts) answered += c;
+            const double total = answered + r.no_response;
+            std::vector<CellValue> cells = {r.label, total};
+            std::vector<double> pct(k, 0.0);
+            for (std::size_t l = 0; l < k; ++l) {
+                pct[l] = 100.0 * r.counts[l] / total;
+                cells.push_back(pct[l]);
             }
-            tbl.rows.push_back(std::move(row));
-        }
-        for (auto& s : sers) p.series.push_back(std::move(s));
+            if (has_nr) cells.push_back(100.0 * r.no_response / total);
+            tbl.rows.push_back(std::move(cells));
 
-        ProcedureOutput out;
-        out.procedure_id = "LIKERT";
-        out.title = "Likert Plot";
-        out.scalars["n_items"] = static_cast<double>(cols.size());
-        out.scalars["n_levels"] = static_cast<double>(levels.size());
+            // The middle of the scale sits at 0: levels below it extend left, a middle level straddles 0.
+            double edge = 0.0;
+            for (std::size_t l = 0; l < k / 2; ++l) edge -= pct[l];
+            if (k % 2 == 1) edge -= 0.5 * pct[k / 2];
+            for (std::size_t l = 0; l < k; ++l) {
+                auto& s = p.series[l];
+                s.x.push_back(static_cast<double>(i + 1));
+                s.y.push_back(pct[l]);
+                s.lower.push_back(edge);
+                edge += pct[l];
+                s.upper.push_back(edge);
+                s.labels.push_back(r.label);
+            }
+            add_stats(stats, r, answered, from, by);
+        }
+        for (auto& s : p.series) s.stacked = true;
+
+        out.scalars["n_items"] = static_cast<double>(rows.size());
+        out.scalars["n_levels"] = static_cast<double>(k);
         out.tables.push_back(std::move(tbl));
+        out.tables.push_back(std::move(stats));
         out.plots.push_back(std::move(p));
-        out.analysis_summary = "Likert chart summarizing " + std::to_string(cols.size()) + " item(s) across " +
-                               std::to_string(levels.size()) + " response level(s).";
+        out.analysis_summary = "Likert chart of " + std::to_string(rows.size()) + " item(s) across " + std::to_string(k) +
+                               " levels, read as " + (counts ? "counts per level." : "raw responses.");
         return out;
+    }
+
+private:
+    struct Row {
+        std::string label;
+        std::vector<double> counts;
+        double no_response{0.0};
+    };
+
+    static void add_stats(TableOutput& t, const Row& r, double answered, double from, double by) {
+        if (answered <= 0.0) {
+            t.rows.push_back({r.label, 0.0, kNaN, kNaN, kNaN, kNaN});
+            return;
+        }
+        auto value = [&](std::size_t l) { return from + by * static_cast<double>(l); };
+        double mean = 0.0, ss = 0.0;
+        std::size_t mode = 0;
+        for (std::size_t l = 0; l < r.counts.size(); ++l) {
+            mean += value(l) * r.counts[l] / answered;
+            if (r.counts[l] > r.counts[mode]) mode = l;
+        }
+        for (std::size_t l = 0; l < r.counts.size(); ++l) ss += r.counts[l] * (value(l) - mean) * (value(l) - mean);
+        // Median: average of the two middle responses when the split falls exactly between two levels.
+        double median = value(r.counts.size() - 1), cum = 0.0;
+        for (std::size_t l = 0; l < r.counts.size(); ++l) {
+            cum += r.counts[l];
+            if (cum > 0.5 * answered) {
+                median = value(l);
+                break;
+            }
+            if (cum == 0.5 * answered) {
+                std::size_t next = l + 1;
+                while (next < r.counts.size() && r.counts[next] == 0.0) ++next;
+                median = 0.5 * (value(l) + value(std::min(next, r.counts.size() - 1)));
+                break;
+            }
+        }
+        t.rows.push_back({r.label, answered, mean, median, value(mode), std::sqrt(ss / answered)});
+    }
+
+    using MaybeError = std::optional<st::core::Error>;
+
+    static MaybeError read_counts(const st::model::DataBook& db, const ProcedureRequest& req,
+                                  const std::vector<std::string>& names, std::vector<std::string>& levels,
+                                  std::vector<Row>& rows, bool& has_nr, std::vector<std::string>& warnings) {
+        auto all = names;
+        const auto nr = pick_input(req, {"NoResponse"});
+        has_nr = !nr.empty();
+        if (has_nr) all.push_back(nr);
+        auto mn = get_multi_numeric(db, req, all);
+        if (!mn) return mn.error();
+        const auto lc = resolve_optional(db, req, {"Categories", "Labels"});
+        if (!lc) return lc.error();
+        const auto gc = resolve_optional(db, req, {"Grouping"});
+        if (!gc) return gc.error();
+        levels.assign(mn->names.begin(), mn->names.begin() + static_cast<std::ptrdiff_t>(names.size()));
+        if (mn->dropped_rows > 0) warnings.push_back(std::to_string(mn->dropped_rows) + " row(s) with missing counts ignored.");
+        for (std::size_t i = 0; i < mn->row_indices.size(); ++i) {
+            const std::size_t r = mn->row_indices[i];
+            Row row;
+            row.label = *lc ? (*lc)->as_string(r) : "Row " + std::to_string(r + 1);
+            if (*gc) row.label = (*gc)->as_string(r) + ": " + row.label;
+            double total = 0.0;
+            for (std::size_t j = 0; j < all.size(); ++j) {
+                const double v = mn->cols[j][i];
+                if (v < 0.0) {
+                    return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                                "Negative count in '" + mn->names[j] + "' (row " + std::to_string(r + 1) + ").");
+                }
+                total += v;
+                if (j < names.size()) row.counts.push_back(v);
+                else row.no_response = v;
+            }
+            if (total > 0.0) rows.push_back(std::move(row));
+            else warnings.push_back("'" + row.label + "' has no responses and is not shown.");
+        }
+        return std::nullopt;
+    }
+
+    static MaybeError read_responses(const st::model::DataBook& db, const ProcedureRequest& req,
+                                     const std::vector<std::string>& names, std::vector<std::string>& levels,
+                                     std::vector<Row>& rows, std::vector<std::string>& warnings) {
+        std::vector<CatCol> cols;
+        std::vector<std::string> seen;
+        for (const auto& name : names) {
+            auto c = get_category_col(db, req, name);
+            if (!c) return c.error();
+            for (const auto& v : c->values) {
+                if (std::find(seen.begin(), seen.end(), v) == seen.end()) seen.push_back(v);
+            }
+            cols.push_back(std::move(*c));
+        }
+        std::istringstream in(req.option_str("levels", ""));
+        for (std::string lv; std::getline(in, lv, ';');) {
+            const auto b = lv.find_first_not_of(" \t");
+            if (b != std::string::npos) levels.push_back(lv.substr(b, lv.find_last_not_of(" \t") - b + 1));
+        }
+        if (levels.empty()) levels = order_levels(seen, warnings);
+        for (const auto& v : seen) {
+            if (std::find(levels.begin(), levels.end(), v) == levels.end()) {
+                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                            "Response '" + v + "' is not in the 'levels' option.");
+            }
+        }
+        for (const auto& c : cols) {
+            if (c.values.empty()) {
+                warnings.push_back("'" + c.name + "' has no responses and is not shown.");
+                continue;
+            }
+            Row row;
+            row.label = c.name;
+            row.counts.assign(levels.size(), 0.0);
+            for (const auto& v : c.values) {
+                row.counts[static_cast<std::size_t>(std::find(levels.begin(), levels.end(), v) - levels.begin())] += 1.0;
+            }
+            rows.push_back(std::move(row));
+        }
+        return std::nullopt;
+    }
+
+    // Numbers in numeric order, common agreement scales in their usual order, otherwise order of appearance.
+    static std::vector<std::string> order_levels(std::vector<std::string> seen, std::vector<std::string>& warnings) {
+        auto as_number = [](const std::string& s) {
+            char* end = nullptr;
+            const double v = std::strtod(s.c_str(), &end);
+            return end != s.c_str() && *end == '\0' ? v : kNaN;
+        };
+        if (std::all_of(seen.begin(), seen.end(), [&](const auto& s) { return std::isfinite(as_number(s)); })) {
+            std::sort(seen.begin(), seen.end(), [&](const auto& a, const auto& b) { return as_number(a) < as_number(b); });
+            return seen;
+        }
+        static const std::map<std::string, int> kRank = {
+            {"strongly disagree", 1}, {"disagree", 2}, {"somewhat disagree", 3}, {"slightly disagree", 3},
+            {"neutral", 4}, {"no opinion", 4}, {"undecided", 4}, {"neither agree nor disagree", 4},
+            {"somewhat agree", 5}, {"slightly agree", 5}, {"agree", 6}, {"strongly agree", 7}
+        };
+        auto rank = [&](const std::string& s) {
+            const auto it = kRank.find(to_lower_ascii(s));
+            return it == kRank.end() ? 0 : it->second;
+        };
+        if (std::all_of(seen.begin(), seen.end(), [&](const auto& s) { return rank(s) > 0; })) {
+            std::stable_sort(seen.begin(), seen.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
+            return seen;
+        }
+        warnings.push_back("The order of the scale levels is unknown; order of appearance is used. Set 'levels' to fix it.");
+        return seen;
     }
 };
 
@@ -2237,12 +2630,14 @@ public:
         if (c1->values.empty() || c2->values.empty()) {
             return st::core::make_error(st::core::ErrorCode::InsufficientData, "Both groups must contain numeric data.");
         }
-        const int nbins = std::clamp(req.option_int("bins", 10), 2, 100);
+        const auto nb = bounded_int(req, "bins", 10, 2, 100);
+        if (!nb) return nb.error();
+        const int nbins = *nb;
         const auto s1 = st::math::compute_summary_stats(c1->values);
         const auto s2 = st::math::compute_summary_stats(c2->values);
         const double gmin = std::min(s1.minimum, s2.minimum);
         const double gmax = std::max(s1.maximum, s2.maximum);
-        const double bw = std::max(1e-9, (gmax - gmin) / static_cast<double>(nbins));
+        const double bw = gmax > gmin ? (gmax - gmin) / static_cast<double>(nbins) : 1.0;
 
         std::vector<std::int64_t> h1(static_cast<std::size_t>(nbins), 0);
         std::vector<std::int64_t> h2(static_cast<std::size_t>(nbins), 0);
@@ -2275,6 +2670,8 @@ public:
             const double hi = lo + bw;
             tbl.rows.push_back({lo, hi, h1[static_cast<std::size_t>(b)], h2[static_cast<std::size_t>(b)]});
             const double mid = 0.5 * (lo + hi);
+            s_l.labels.push_back(fmt_num(lo, 4) + " - " + fmt_num(hi, 4));
+            s_r.labels.push_back(s_l.labels.back());
             s_l.x.push_back(mid);
             s_l.y.push_back(-static_cast<double>(h1[static_cast<std::size_t>(b)]));
             s_r.x.push_back(mid);
@@ -2282,9 +2679,13 @@ public:
         }
         p.series.push_back(std::move(s_l));
         p.series.push_back(std::move(s_r));
+        stack_from_zero(p.series);
+        p.ref_lines.push_back({true, 0.0, "0", "#334155", "solid"});
 
         ProcedureOutput out;
         out.procedure_id = "POPPYRAMID";
+        note_dropped(out, c1->missing_count, c1->name);
+        note_dropped(out, c2->missing_count, c2->name);
         out.title = p.title;
         out.scalars["n_left"] = static_cast<double>(c1->values.size());
         out.scalars["n_right"] = static_cast<double>(c2->values.size());
@@ -2303,7 +2704,7 @@ class SunflowerPlotProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("SUNFLOWERPLOT", "Sunflower Plot", "Plot/Scatterplots/Sunflower Plot", "Plot",
-                         "Aggregates dense or overplotted (X, Y) points into binned cells scaled by count.",
+                         "Aggregates overplotted (X, Y) points into rectangular cells drawn as bubbles sized by count (petals are not drawn).",
                          {"sunflower", "overplot", "density"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -2328,11 +2729,13 @@ public:
         if (!mn) return mn.error();
         const std::size_t n = mn->row_indices.size();
         if (n < 2) return st::core::make_error(st::core::ErrorCode::InsufficientData, "Need >=2 points.");
-        const int bins = std::clamp(req.option_int("bins", 12), 4, 50);
+        const auto nb = bounded_int(req, "bins", 12, 4, 50);
+        if (!nb) return nb.error();
+        const int bins = *nb;
         const auto sx = st::math::compute_summary_stats(mn->cols[0]);
         const auto sy = st::math::compute_summary_stats(mn->cols[1]);
-        const double dx = std::max(1e-9, sx.range / static_cast<double>(bins));
-        const double dy = std::max(1e-9, sy.range / static_cast<double>(bins));
+        const double dx = sx.range > 0.0 ? sx.range / static_cast<double>(bins) : 1.0;
+        const double dy = sy.range > 0.0 ? sy.range / static_cast<double>(bins) : 1.0;
 
         std::map<std::pair<int, int>, std::int64_t> cell_counts;
         for (std::size_t i = 0; i < n; ++i) {
@@ -2388,7 +2791,7 @@ class CustomChartProc final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("CUSTOMCHART", "Custom Chart", "Plot/Business Charts/Custom Chart", "Plot",
-                         "Flexible chart builder supporting scatter, line, bar, bubble, and area layers.",
+                         "Flexible chart builder supporting scatter, line, bar and bubble charts.",
                          {"custom", "chart", "builder"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -2415,25 +2818,29 @@ public:
                                           const ProcedureRequest& req,
                                           st::core::JobContext&) const override {
         const auto y_list = pick_input_list(req, {"Y", "Data", "Columns"});
-        auto mn = get_multi_numeric(db, req, y_list);
-        if (!mn) return mn.error();
-        const std::size_t n = mn->row_indices.size();
-        if (n == 0) return st::core::make_error(st::core::ErrorCode::InsufficientData, "No data.");
-
-        const auto xname = pick_input(req, {"X"});
-        const st::model::Column* xc = xname.empty() ? nullptr : db.resolve_column(xname);
-        std::vector<double> tx(n, 0.0);
-        for (std::size_t i = 0; i < n; ++i) {
-            tx[i] = (xc && st::core::is_finite_data(xc->as_double(mn->row_indices[i])))
-                        ? xc->as_double(mn->row_indices[i])
-                        : static_cast<double>(i + 1);
+        auto cols_in = y_list;
+        const auto size_name = pick_input(req, {"Size"});
+        if (!size_name.empty() && !y_list.empty()) cols_in.push_back(size_name);
+        auto sx = get_series_with_x(db, req, cols_in, pick_input(req, {"X"}));
+        if (!sx) return sx.error();
+        std::vector<double> sizes;
+        if (!size_name.empty()) {
+            sizes = std::move(sx->mn.cols.back());
+            sx->mn.cols.pop_back();
+            sx->mn.names.pop_back();
         }
+        const MultiNum* mn = &sx->mn;
+        const std::size_t n = mn->row_indices.size();
 
         const std::string ctype = to_lower_ascii(req.option_str("chart_type", "scatter"));
         PlotKind kind = PlotKind::Scatter;
         if (ctype == "line") kind = PlotKind::Line;
         else if (ctype == "bar") kind = PlotKind::Bar;
         else if (ctype == "bubble") kind = PlotKind::Bubble;
+        else if (ctype != "scatter") {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                        "Unknown chart type '" + ctype + "'; use scatter, line, bar or bubble.");
+        }
 
         TableOutput tbl;
         tbl.key = "summary";
@@ -2444,11 +2851,9 @@ public:
         p.key = "plot";
         p.title = req.option_str("title", "Custom Chart");
         p.kind = kind;
-        p.x_label = xc ? xc->name : "Index";
+        p.x_label = sx->x_name;
         p.y_label = mn->names.size() == 1 ? mn->names[0] : "Value";
 
-        const auto sname = pick_input(req, {"Size"});
-        const st::model::Column* sc = sname.empty() ? nullptr : db.resolve_column(sname);
         for (std::size_t j = 0; j < mn->cols.size(); ++j) {
             const auto st_s = st::math::compute_summary_stats(mn->cols[j]);
             tbl.rows.push_back({mn->names[j], static_cast<std::int64_t>(st_s.count),
@@ -2456,17 +2861,12 @@ public:
             PlotSeries ser;
             ser.name = mn->names[j];
             ser.kind = kind;
-            ser.x = tx;
+            ser.x = sx->x;
             ser.y = mn->cols[j];
             ser.show_line = (kind == PlotKind::Line);
             ser.show_markers = (kind != PlotKind::Bar);
             ser.color = palette_color(j);
-            if (sc) {
-                for (std::size_t ri : mn->row_indices) {
-                    const double sv = sc->as_double(ri);
-                    ser.size.push_back(st::core::is_finite_data(sv) ? std::max(2.0, sv) : 6.0);
-                }
-            }
+            for (double sv : sizes) ser.size.push_back(std::max(2.0, sv));
             p.series.push_back(std::move(ser));
         }
 

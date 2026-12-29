@@ -8,6 +8,7 @@
 #include "st/model/datasheet.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -33,10 +34,14 @@ struct EvalResult {
 // Evaluate an expression against a DataBook.
 // When target_rows > 0 and the expression produces a scalar, column is broadcast
 // to target_rows elements while is_scalar remains true.
+// random_seed is SystemPreferences::random_seed: 0 draws new random numbers each time;
+// otherwise RNORMAL(...), RANDOM(k) etc. repeat for the same expression text and seed.
+// A seed argument in the expression takes precedence.
 [[nodiscard]] st::core::Result<EvalResult> evaluate_expression(
     const st::model::DataBook& databook,
     std::string_view expr,
-    std::size_t target_rows = 0);
+    std::size_t target_rows = 0,
+    std::uint64_t random_seed = 0);
 
 // Evaluate a row-selection (boolean) expression against a DataBook.
 // Enables select-only helpers: FIRST(k), LAST(k), RANDOM(k), ROWS(from, to).
@@ -44,7 +49,8 @@ struct EvalResult {
 [[nodiscard]] st::core::Result<std::vector<bool>> evaluate_select(
     const st::model::DataBook& databook,
     std::string_view select_expr,
-    std::size_t row_count);
+    std::size_t row_count,
+    std::uint64_t random_seed = 0);
 
 // Return formatted signatures for built-in operators and functions (for UI).
 [[nodiscard]] std::vector<std::string> list_builtin_operators();

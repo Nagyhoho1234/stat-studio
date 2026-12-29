@@ -1,10 +1,13 @@
 #include "spc_common.hpp"
 
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
-#include <unordered_map>
 
 namespace st::proc::spc {
 
@@ -22,8 +25,6 @@ struct RowConst {
     double D3;
     double D4;
 };
-
-constexpr double kPi = 3.14159265358979323846;
 
 constexpr std::array<RowConst, 24> kTable = {{
     // n=2
@@ -103,17 +104,85 @@ double approx_d2(int n) noexcept {
     return sum * h;
 }
 
-double approx_d3(int n, double d2) noexcept {
-    // For large n, approximate using asymptotic variance of extreme order statistics
-    // or double-free relation via Tippett formula. Use fast 1D-reduced approximation:
-    // Var(R) ~ 2 * Var(X_(n)) * (1 - corr). For normal extremes, SD(X_(n)) ~ pi / (sqrt(6) * a_n)
-    // where a_n = sqrt(2 ln n).
+// Var(R) = 2 * integral over x < y of [1 - F(y)^n - (1-F(x))^n + (F(y)-F(x))^n] - d2^2.
+// The 0.04 grid is accurate to 2e-4 (d3(25) = 0.7086, table 0.708).
+double integrate_d3(int n, double d2) {
+    constexpr int kSteps = 400;
+    constexpr double kLow = -8.0;
+    constexpr double h = 16.0 / kSteps;
     const double dn = static_cast<double>(n);
-    if (n <= 25) return kTable[static_cast<size_t>(n - 2)].d3;
-    const double an = std::sqrt(2.0 * std::log(dn));
-    // Calibrated mildly so it smoothly joins d3(25)=0.708
-    const double sd_est = std::sqrt(2.0) * (kPi / std::sqrt(6.0)) / an;
-    return (d2 > 0.0) ? std::max(0.1, sd_est) : 0.7;
+    std::vector<double> cdf(kSteps), cdf_pow(kSteps), sf_pow(kSteps);
+    for (int i = 0; i < kSteps; ++i) {
+        const double x = kLow + (i + 0.5) * h;
+        cdf[static_cast<size_t>(i)] = st::math::normal_cdf(x);
+        cdf_pow[static_cast<size_t>(i)] = std::pow(cdf[static_cast<size_t>(i)], dn);
+        sf_pow[static_cast<size_t>(i)] = std::pow(st::math::normal_cdf(-x), dn);
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < static_cast<size_t>(kSteps); ++i) {
+        sum += 0.5 * (1.0 - cdf_pow[i] - sf_pow[i]);
+        for (size_t j = i + 1; j < static_cast<size_t>(kSteps); ++j) {
+            sum += 1.0 - cdf_pow[j] - sf_pow[i] + std::pow(cdf[j] - cdf[i], dn);
+        }
+    }
+    return std::sqrt(std::max(0.0, 2.0 * sum * h * h - d2 * d2));
+}
+
+// Standard error of the median of n standard normal values times sqrt(n). For even n the
+// median averages order statistics m and m+1, so the joint density is integrated.
+double integrate_median_factor(int n) {
+    constexpr size_t kSteps = 3200;
+    constexpr double kLow = -8.0;
+    constexpr double h = 16.0 / static_cast<double>(kSteps);
+    const double dn = static_cast<double>(n);
+    const double m = static_cast<double>(n % 2 == 1 ? (n - 1) / 2 : n / 2);
+    std::vector<double> x(kSteps + 1), f(kSteps + 1), lf(kSteps + 1), ls(kSteps + 1);
+    for (size_t i = 0; i <= kSteps; ++i) {
+        x[i] = kLow + static_cast<double>(i) * h;
+        f[i] = st::math::normal_pdf(x[i]);
+        lf[i] = std::log(st::math::normal_cdf(x[i]));
+        ls[i] = std::log(st::math::normal_cdf(-x[i]));
+    }
+    double variance = 0.0;
+    if (n % 2 == 1) {
+        const double lc = std::lgamma(dn + 1.0) - 2.0 * std::lgamma(m + 1.0);
+        for (size_t i = 0; i <= kSteps; ++i) {
+            variance += x[i] * x[i] * f[i] * std::exp(lc + m * (lf[i] + ls[i])) * h;
+        }
+    } else {
+        const double lc = 0.5 * (std::lgamma(dn + 1.0) - 2.0 * std::lgamma(m));
+        double g0 = 0.0, g1 = 0.0, g2 = 0.0;  // integrals of y^j * upper part over y > x
+        double prev = f[kSteps] * std::exp(lc + (m - 1.0) * ls[kSteps]);
+        for (size_t i = kSteps; i-- > 0;) {
+            const double cur = f[i] * std::exp(lc + (m - 1.0) * ls[i]);
+            g0 += 0.5 * h * (cur + prev);
+            g1 += 0.5 * h * (cur * x[i] + prev * x[i + 1]);
+            g2 += 0.5 * h * (cur * x[i] * x[i] + prev * x[i + 1] * x[i + 1]);
+            prev = cur;
+            variance += f[i] * std::exp(lc + (m - 1.0) * lf[i]) *
+                        (x[i] * x[i] * g0 + 2.0 * x[i] * g1 + g2) * 0.25 * h;
+        }
+    }
+    return std::sqrt(dn * variance);
+}
+
+// Integrals above cost up to a millisecond; keep one result per subgroup size.
+double cached(std::map<int, double>& cache, int n, double (*compute)(int)) {
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto it = cache.find(n);
+    if (it != cache.end()) return it->second;
+    return cache.emplace(n, compute(n)).first->second;
+}
+
+double d2_large(int n) {
+    static std::map<int, double> cache;
+    return cached(cache, n, [](int k) { return approx_d2(k); });
+}
+
+double d3_large(int n) {
+    static std::map<int, double> cache;
+    return cached(cache, n, [](int k) { return integrate_d3(k, approx_d2(k)); });
 }
 
 }  // namespace
@@ -137,8 +206,8 @@ ChartConstants chart_constants(int n) noexcept {
     }
     const double dn = static_cast<double>(n);
     c.c4 = approx_c4(n);
-    c.d2 = approx_d2(n);
-    c.d3 = approx_d3(n, c.d2);
+    c.d2 = d2_large(n);
+    c.d3 = d3_large(n);
     c.A2 = 3.0 / (c.d2 * std::sqrt(dn));
     c.A3 = 3.0 / (c.c4 * std::sqrt(dn));
     const double b_term = 3.0 * std::sqrt(std::max(0.0, 1.0 - c.c4 * c.c4)) / c.c4;
@@ -162,224 +231,308 @@ double const_D4(int n) noexcept { return chart_constants(n).D4; }
 double const_E2(int n) noexcept { return chart_constants(n).E2; }
 
 double const_m3_median_factor(int n) noexcept {
-    // Factor for X-tilde +/- A2_median * R_bar (Montgomery / ASTM):
-    // Approximately m3 * A2 where m3 = sqrt(pi/2) * sqrt(1 + ...) ~ 1.2533 for large odd n
-    static constexpr std::array<double, 9> kM3 = {
-        1.000, 1.160, 1.092, 1.198, 1.135, 1.214, 1.160, 1.223, 1.176
-    };  // n = 2..10
-    if (n <= 2) return kM3[0];
-    if (n <= 10) return kM3[static_cast<size_t>(n - 2)];
-    return (n % 2 == 1) ? 1.2533 : 1.21;
+    static std::map<int, double> cache;
+    return cached(cache, std::max(n, 2), [](int k) { return integrate_median_factor(k); });
 }
+
+// ---- Options ------------------------------------------------------------------
+
+std::optional<double> parse_finite_number(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.remove_suffix(1);
+    if (!text.empty() && text.front() == '+') text.remove_prefix(1);
+    double v = 0.0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+    if (ec != std::errc{} || end != text.data() + text.size() || !std::isfinite(v)) return std::nullopt;
+    return v;
+}
+
+std::string option_text(const st::engine::ProcedureRequest& request, const std::string& key) {
+    if (request.options.is_object() && request.options.contains(key)) {
+        const auto& v = request.options[key];
+        if (v.is_string()) return v.get<std::string>();
+        if (!v.is_null()) return v.dump();
+    }
+    return {};
+}
+
+void OptionReader::fail(std::string message) {
+    if (!error_) error_ = st::core::make_error(st::core::ErrorCode::InvalidArgument, std::move(message));
+}
+
+std::optional<double> OptionReader::parse(const std::string& key) {
+    std::string text;
+    if (request_.options.is_object() && request_.options.contains(key)) {
+        const auto& v = request_.options[key];
+        if (v.is_number()) {
+            const double d = v.get<double>();
+            if (!std::isfinite(d)) {
+                fail("Option " + key + " must be a finite number.");
+                return std::nullopt;
+            }
+            return d;
+        }
+        if (v.is_string()) {
+            text = v.get<std::string>();
+        } else if (!v.is_null()) {
+            fail("Option " + key + " must be a number.");
+            return std::nullopt;
+        }
+    }
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return std::nullopt;
+    const auto d = parse_finite_number(text);
+    if (!d) fail("Option " + key + ": '" + text + "' is not a number (use a decimal point).");
+    return d;
+}
+
+double OptionReader::number(const std::string& key, double fallback, double lo, double hi) {
+    const auto v = parse(key);
+    if (!v) return fallback;
+    if (*v < lo || *v > hi) {
+        fail("Option " + key + " = " + fmt_num(*v, 6) + " is outside the allowed range " +
+             fmt_num(lo, 6) + " to " + fmt_num(hi, 6) + ".");
+        return fallback;
+    }
+    return *v;
+}
+
+int OptionReader::integer(const std::string& key, int fallback, int lo, int hi) {
+    const double v = number(key, fallback, lo, hi);
+    if (v != std::floor(v)) {
+        fail("Option " + key + " must be a whole number.");
+        return fallback;
+    }
+    return static_cast<int>(v);
+}
+
+std::optional<double> OptionReader::optional(const std::string& key) {
+    if (request_.options.is_object() && request_.options.contains(key)) return parse(key);
+    // Older scripts pass these values in the input fields.
+    const std::string text = request_.input_str(key);
+    if (text.empty()) return std::nullopt;
+    const auto d = parse_finite_number(text);
+    if (!d) fail(key + ": '" + text + "' is not a number (use a decimal point).");
+    return d;
+}
+
+std::optional<double> OptionReader::optional_positive(const std::string& key) {
+    const auto v = optional(key);
+    if (v && *v <= 0.0) fail("Option " + key + " must be greater than 0.");
+    return v;
+}
+
+double OptionReader::required(const std::string& key, const std::string& label) {
+    const auto v = optional(key);
+    if (!v) fail(label + " is required (option " + key + ").");
+    return v.value_or(0.0);
+}
+
+std::string OptionReader::choice(const std::string& key, const std::string& fallback,
+                                 const std::vector<std::string>& choices) {
+    const std::string text = option_text(request_, key);
+    if (text.empty()) return fallback;
+    std::string list;
+    for (const auto& c : choices) {
+        if (st::model::Datasheet::name_eq(c, text)) return c;
+        list += (list.empty() ? "" : ", ") + c;
+    }
+    fail("Option " + key + ": '" + text + "' is not one of " + list + ".");
+    return fallback;
+}
+
+bool OptionReader::flag(const std::string& key, bool fallback) {
+    return request_.option_bool(key, fallback);
+}
+
+RunsOptions read_runs_options(OptionReader& options) {
+    RunsOptions r(options.flag("RunsRules", true));
+    r.extended = r.enabled && options.flag("ExtendedRunsRules", false);
+    return r;
+}
+
+st::engine::OptionSpec extended_runs_option() {
+    return {"ExtendedRunsRules", "Apply Additional Runs Rules", st::engine::OptionKind::Bool, false, 0.0, 0.0,
+            false, {}, "Also test for 15 points within 1 sigma, 8 points beyond 2 sigma and 8 alternating points."};
+}
+
+// ---- Runs rules ---------------------------------------------------------------
+
+void RunsAnalysis::add(size_t index, int rule, std::string side, std::string message) {
+    switch (rule) {
+        case 1:
+            ++rule1_count;
+            if (ooc_indices.empty() || ooc_indices.back() != index) ooc_indices.push_back(index);
+            break;
+        case 2: ++rule2_count; break;
+        case 3: ++rule3_count; break;
+        case 4: ++rule4_count; break;
+        case 5: ++rule5_count; break;
+        case 6: ++rule6_count; break;
+        case 7: ++rule7_count; break;
+        case 8: ++rule8_count; break;
+        default: ++rule9_count; break;
+    }
+    violations.push_back({index, rule, std::move(side), std::move(message)});
+}
+
+namespace {
+
+// Rules 2 to 8. `side` holds value - center (0 = on the line); `z` holds the value in
+// units of one third of a control-limit distance, or is empty when no zones exist.
+void apply_pattern_rules(RunsAnalysis& res, const std::vector<double>& values,
+                         const std::vector<double>& side, const std::vector<double>& z,
+                         const RunsOptions& opt) {
+    const size_t n = values.size();
+    const auto zone_rule = [&](int rule, size_t window, int needed, double limit, const std::string& text) {
+        for (size_t i = window - 1; i < n; ++i) {
+            // The point being judged must itself be beyond the zone line.
+            if (!std::isfinite(z[i]) || std::abs(z[i]) <= limit) continue;
+            const double sign = (z[i] > 0.0) ? 1.0 : -1.0;
+            int count = 0;
+            for (size_t j = i + 1 - window; j <= i; ++j) {
+                if (sign * z[j] > limit) ++count;
+            }
+            if (count >= needed) {
+                res.add(i, rule, sign > 0.0 ? "upper" : "lower",
+                        text + (sign > 0.0 ? "+" : "-") + (rule == 2 ? "2 sigma" : "1 sigma"));
+            }
+        }
+    };
+    if (opt.zones && !z.empty()) {
+        zone_rule(2, 3, 2, 2.0, "Rule 2: 2 of 3 points beyond ");
+        zone_rule(3, 5, 4, 1.0, "Rule 3: 4 of 5 points beyond ");
+    }
+
+    int same = 0, trend = 0, inside = 0, outside = 0, alternating = 0;
+    double last_side = 0.0, last_step = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double s = std::isfinite(side[i]) ? side[i] : 0.0;
+        same = (s == 0.0) ? 0 : ((s > 0.0) == (last_side > 0.0) && last_side != 0.0 ? same + 1 : 1);
+        last_side = s;
+        if (same >= 8) {
+            res.add(i, 4, s > 0.0 ? "upper" : "lower",
+                    s > 0.0 ? "Rule 4: 8+ consecutive points above CL" : "Rule 4: 8+ consecutive points below CL");
+        }
+
+        const double step = (i > 0 && std::isfinite(values[i] - values[i - 1])) ? values[i] - values[i - 1] : 0.0;
+        const bool same_direction = step != 0.0 && last_step != 0.0 && (step > 0.0) == (last_step > 0.0);
+        const bool reversed = step != 0.0 && last_step != 0.0 && !same_direction;
+        // Both runs are counted in points: one step already joins two of them.
+        trend = same_direction ? trend + 1 : (step != 0.0 ? 2 : 1);
+        alternating = reversed ? alternating + 1 : (step != 0.0 ? 2 : 1);
+        last_step = step;
+        if (trend >= 8) {
+            res.add(i, 5, step > 0.0 ? "upper" : "lower",
+                    step > 0.0 ? "Rule 5: 8+ consecutive increasing points" : "Rule 5: 8+ consecutive decreasing points");
+        }
+        if (!opt.extended) continue;
+        if (opt.zones && !z.empty()) {
+            const double a = std::abs(z[i]);
+            inside = (std::isfinite(a) && a < 1.0) ? inside + 1 : 0;
+            outside = (std::isfinite(a) && a > 2.0) ? outside + 1 : 0;
+            if (inside >= 15) res.add(i, 6, "both", "Rule 6: 15+ consecutive points within 1 sigma");
+            if (outside >= 8) res.add(i, 7, "both", "Rule 7: 8+ consecutive points beyond 2 sigma");
+        }
+        if (alternating >= 8) res.add(i, 8, "both", "Rule 8: 8+ consecutive points alternating up and down");
+    }
+}
+
+// Difference from the center line, with rounding noise treated as "on the line".
+double offset_from_center(double value, double center) {
+    const double d = value - center;
+    return (std::abs(d) <= 1e-12 * std::max(std::abs(value), std::abs(center))) ? 0.0 : d;
+}
+
+}  // namespace
 
 RunsAnalysis check_runs_rules(
     const std::vector<double>& values,
-    double center,
+    const CenterLine& center,
     const std::vector<double>& sigma_per_point,
     double k_sigma,
-    bool check_rules_2_to_4) {
+    const RunsOptions& options) {
     RunsAnalysis res;
     const size_t n = values.size();
     if (n == 0 || sigma_per_point.size() != n) return res;
 
+    std::vector<double> side(n, 0.0);
     std::vector<double> z(n, std::numeric_limits<double>::quiet_NaN());
     for (size_t i = 0; i < n; ++i) {
         if (!st::core::is_finite_data(values[i])) continue;
+        side[i] = offset_from_center(values[i], center.at(i));
         const double s = sigma_per_point[i];
-        if (!std::isfinite(s) || s <= 0.0) {
-            z[i] = (values[i] == center) ? 0.0 : (values[i] > center ? 1e9 : -1e9);
+        if (std::isfinite(s) && s > 0.0) {
+            z[i] = side[i] / s;
         } else {
-            z[i] = (values[i] - center) / s;
+            z[i] = (side[i] == 0.0) ? 0.0 : (side[i] > 0.0 ? 1e9 : -1e9);
         }
-    }
-
-    std::set<size_t> ooc;
-    for (size_t i = 0; i < n; ++i) {
-        if (!std::isfinite(z[i])) continue;
         if (std::abs(z[i]) > k_sigma) {
-            const std::string side = (z[i] > 0.0) ? "upper" : "lower";
-            res.violations.push_back({i, 1, side,
-                "Rule 1: point beyond " + fmt_num(k_sigma, 2) + " sigma (" + side + ")"});
-            ooc.insert(i);
-            ++res.rule1_count;
+            const std::string name = (z[i] > 0.0) ? "upper" : "lower";
+            res.add(i, 1, name, "Rule 1: point beyond " + fmt_num(k_sigma, 3) + " sigma (" + name + ")");
         }
+        z[i] *= 3.0 / k_sigma;
     }
-
-    if (check_rules_2_to_4) {
-        const double t2 = (2.0 / 3.0) * k_sigma;
-        const double t1 = (1.0 / 3.0) * k_sigma;
-
-        // Rule 2: 2 of 3 consecutive points beyond 2 sigma on same side
-        for (size_t i = 2; i < n; ++i) {
-            int pos = 0, neg = 0;
-            bool ok = true;
-            for (size_t j = i - 2; j <= i; ++j) {
-                if (!std::isfinite(z[j])) { ok = false; break; }
-                if (z[j] > t2) ++pos;
-                else if (z[j] < -t2) ++neg;
-            }
-            if (!ok) continue;
-            if (pos >= 2) {
-                res.violations.push_back({i, 2, "upper", "Rule 2: 2 of 3 points beyond +2 sigma"});
-                ++res.rule2_count;
-            } else if (neg >= 2) {
-                res.violations.push_back({i, 2, "lower", "Rule 2: 2 of 3 points beyond -2 sigma"});
-                ++res.rule2_count;
-            }
-        }
-
-        // Rule 3: 4 of 5 consecutive points beyond 1 sigma on same side
-        for (size_t i = 4; i < n; ++i) {
-            int pos = 0, neg = 0;
-            bool ok = true;
-            for (size_t j = i - 4; j <= i; ++j) {
-                if (!std::isfinite(z[j])) { ok = false; break; }
-                if (z[j] > t1) ++pos;
-                else if (z[j] < -t1) ++neg;
-            }
-            if (!ok) continue;
-            if (pos >= 4) {
-                res.violations.push_back({i, 3, "upper", "Rule 3: 4 of 5 points beyond +1 sigma"});
-                ++res.rule3_count;
-            } else if (neg >= 4) {
-                res.violations.push_back({i, 3, "lower", "Rule 3: 4 of 5 points beyond -1 sigma"});
-                ++res.rule3_count;
-            }
-        }
-
-        // Rule 4: 8 consecutive points on the same side of the center line
-        int run_pos = 0;
-        int run_neg = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (!std::isfinite(z[i]) || z[i] == 0.0) {
-                run_pos = 0;
-                run_neg = 0;
-                continue;
-            }
-            if (z[i] > 0.0) {
-                ++run_pos;
-                run_neg = 0;
-                if (run_pos >= 8) {
-                    res.violations.push_back({i, 4, "upper", "Rule 4: 8+ consecutive points above CL"});
-                    ++res.rule4_count;
-                }
-            } else {
-                ++run_neg;
-                run_pos = 0;
-                if (run_neg >= 8) {
-                    res.violations.push_back({i, 4, "lower", "Rule 4: 8+ consecutive points below CL"});
-                    ++res.rule4_count;
-                }
-            }
-        }
-    }
-
-    res.ooc_indices.assign(ooc.begin(), ooc.end());
+    if (options.enabled) apply_pattern_rules(res, values, side, z, options);
     return res;
 }
 
 RunsAnalysis check_runs_rules(
     const std::vector<double>& values,
-    double center,
+    const CenterLine& center,
     double sigma,
     double k_sigma,
-    bool check_rules_2_to_4) {
-    return check_runs_rules(values, center, std::vector<double>(values.size(), sigma),
-                            k_sigma, check_rules_2_to_4);
+    const RunsOptions& options) {
+    return check_runs_rules(values, center, std::vector<double>(values.size(), sigma), k_sigma, options);
 }
 
 RunsAnalysis check_limits_and_runs(
     const std::vector<double>& values,
-    double center,
+    const CenterLine& center,
     const std::vector<double>& lcl,
     const std::vector<double>& ucl,
-    bool check_rules_2_to_4) {
+    const RunsOptions& options,
+    const std::vector<double>& zone_sigma,
+    const std::vector<double>& zone_sigma_below) {
     RunsAnalysis res;
     const size_t n = values.size();
     if (n == 0 || lcl.size() != n || ucl.size() != n) return res;
 
-    std::set<size_t> ooc;
+    std::vector<double> side(n, 0.0);
+    std::vector<double> z;
+    if (zone_sigma.size() == n) z.assign(n, 0.0);
     for (size_t i = 0; i < n; ++i) {
         if (!st::core::is_finite_data(values[i])) continue;
-        if (values[i] > ucl[i]) {
-            res.violations.push_back({i, 1, "upper", "Rule 1: point above UCL"});
-            ooc.insert(i);
-            ++res.rule1_count;
-        } else if (values[i] < lcl[i]) {
-            res.violations.push_back({i, 1, "lower", "Rule 1: point below LCL"});
-            ooc.insert(i);
-            ++res.rule1_count;
+        side[i] = offset_from_center(values[i], center.at(i));
+        if (!z.empty()) {
+            const double sigma = (side[i] < 0.0 && zone_sigma_below.size() == n) ? zone_sigma_below[i] : zone_sigma[i];
+            if (sigma > 0.0) z[i] = side[i] / sigma;
+        }
+        if (offset_from_center(values[i], ucl[i]) > 0.0) {
+            res.add(i, 1, "upper", "Rule 1: point above UCL");
+        } else if (offset_from_center(values[i], lcl[i]) < 0.0) {
+            res.add(i, 1, "lower", "Rule 1: point below LCL");
         }
     }
-
-    if (check_rules_2_to_4) {
-        auto rel = [&](size_t i) -> double {
-            if (!st::core::is_finite_data(values[i])) return std::numeric_limits<double>::quiet_NaN();
-            if (values[i] >= center) {
-                const double s = (ucl[i] - center) / 3.0;
-                return (s > 0.0) ? (values[i] - center) / s : 0.0;
-            }
-            const double s = (center - lcl[i]) / 3.0;
-            return (s > 0.0) ? (values[i] - center) / s : 0.0;
-        };
-        std::vector<double> z(n);
-        for (size_t i = 0; i < n; ++i) z[i] = rel(i);
-
-        for (size_t i = 2; i < n; ++i) {
-            int pos = 0, neg = 0;
-            bool ok = true;
-            for (size_t j = i - 2; j <= i; ++j) {
-                if (!std::isfinite(z[j])) { ok = false; break; }
-                if (z[j] > 2.0) ++pos;
-                else if (z[j] < -2.0) ++neg;
-            }
-            if (!ok) continue;
-            if (pos >= 2) {
-                res.violations.push_back({i, 2, "upper", "Rule 2: 2 of 3 points beyond +2 sigma"});
-                ++res.rule2_count;
-            } else if (neg >= 2) {
-                res.violations.push_back({i, 2, "lower", "Rule 2: 2 of 3 points beyond -2 sigma"});
-                ++res.rule2_count;
-            }
-        }
-        for (size_t i = 4; i < n; ++i) {
-            int pos = 0, neg = 0;
-            bool ok = true;
-            for (size_t j = i - 4; j <= i; ++j) {
-                if (!std::isfinite(z[j])) { ok = false; break; }
-                if (z[j] > 1.0) ++pos;
-                else if (z[j] < -1.0) ++neg;
-            }
-            if (!ok) continue;
-            if (pos >= 4) {
-                res.violations.push_back({i, 3, "upper", "Rule 3: 4 of 5 points beyond +1 sigma"});
-                ++res.rule3_count;
-            } else if (neg >= 4) {
-                res.violations.push_back({i, 3, "lower", "Rule 3: 4 of 5 points beyond -1 sigma"});
-                ++res.rule3_count;
-            }
-        }
-        int run_pos = 0, run_neg = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (!std::isfinite(z[i]) || z[i] == 0.0) { run_pos = 0; run_neg = 0; continue; }
-            if (z[i] > 0.0) {
-                ++run_pos; run_neg = 0;
-                if (run_pos >= 8) {
-                    res.violations.push_back({i, 4, "upper", "Rule 4: 8+ consecutive points above CL"});
-                    ++res.rule4_count;
-                }
-            } else {
-                ++run_neg; run_pos = 0;
-                if (run_neg >= 8) {
-                    res.violations.push_back({i, 4, "lower", "Rule 4: 8+ consecutive points below CL"});
-                    ++res.rule4_count;
-                }
-            }
-        }
-    }
-
-    res.ooc_indices.assign(ooc.begin(), ooc.end());
+    if (options.enabled) apply_pattern_rules(res, values, side, z, options);
     return res;
+}
+
+void apply_zero_run_rule(RunsAnalysis& runs, const std::vector<double>& values,
+                         const std::vector<double>& prob_zero, double alpha) {
+    double probability = 1.0;
+    size_t length = 0;
+    for (size_t i = 0; i < values.size() && i < prob_zero.size(); ++i) {
+        if (values[i] != 0.0) {
+            probability = 1.0;
+            length = 0;
+            continue;
+        }
+        probability *= prob_zero[i];
+        ++length;
+        if (probability <= alpha) {
+            runs.add(i, 9, "lower", "Rule 9: " + std::to_string(length) + " consecutive zeros");
+        }
+    }
 }
 
 std::string alert_status_from_runs(const RunsAnalysis& runs) {
@@ -405,16 +558,74 @@ st::core::Result<const st::model::Column*> require_column(
     return col;
 }
 
+st::core::Result<const st::model::Column*> optional_column(
+    const st::model::DataBook& databook,
+    const st::engine::ProcedureRequest& request,
+    const std::string& key) {
+    if (request.input_str(key).empty()) return static_cast<const st::model::Column*>(nullptr);
+    return require_column(databook, request, key);
+}
+
 std::vector<double> extract_numeric_column(
     const st::model::Column& col,
     const st::engine::ProcedureRequest& request) {
-    std::vector<double> out;
-    const size_t n = col.size();
-    out.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if (request.is_row_excluded(i)) continue;
-        const double v = col.as_double(i);
-        if (st::core::is_finite_data(v)) out.push_back(v);
+    return extract_series(col, request).values;
+}
+
+namespace {
+
+// The application turns a Select expression into excluded rows. Those rows are not part of
+// the series at all, while a row excluded by hand still occupies its place in it.
+}  // namespace
+
+bool is_filtered_out(const st::engine::ProcedureRequest& request, size_t row) {
+    return !request.select_expr.empty() && request.is_row_excluded(row);
+}
+
+OrderedSeries extract_series(
+    const st::model::Column& col,
+    const st::engine::ProcedureRequest& request) {
+    OrderedSeries out;
+    bool gap = false;
+    size_t position = 0;
+    for (size_t r = 0; r < col.size(); ++r) {
+        if (is_filtered_out(request, r)) continue;
+        ++position;
+        const double v = col.as_double(r);
+        if (request.is_row_excluded(r) || !st::core::is_finite_data(v)) {
+            gap = true;
+            continue;
+        }
+        out.values.push_back(v);
+        out.row_number.push_back(static_cast<double>(r + 1));
+        out.position.push_back(static_cast<double>(position));
+        out.labels.push_back(std::to_string(r + 1));
+        out.follows_gap.push_back(gap && out.values.size() > 1);
+        gap = false;
+    }
+    return out;
+}
+
+double OrderedSeries::MovingRanges::mean() const {
+    double sum = 0.0;
+    for (double r : ranges) sum += r;
+    return ranges.empty() ? 0.0 : sum / static_cast<double>(ranges.size());
+}
+
+OrderedSeries::MovingRanges OrderedSeries::moving_ranges(size_t span) const {
+    return moving_ranges_of(values, span);
+}
+
+OrderedSeries::MovingRanges OrderedSeries::moving_ranges_of(const std::vector<double>& v, size_t span) const {
+    MovingRanges out;
+    size_t run = 0;  // values since the last gap
+    for (size_t i = 0; i < v.size(); ++i) {
+        run = (i < follows_gap.size() && follows_gap[i]) ? 1 : run + 1;
+        if (run < span) continue;
+        const auto first = v.begin() + static_cast<std::ptrdiff_t>(i + 1 - span);
+        const auto [lo, hi] = std::minmax_element(first, v.begin() + static_cast<std::ptrdiff_t>(i + 1));
+        out.ranges.push_back(*hi - *lo);
+        out.ends.push_back(i);
     }
     return out;
 }
@@ -441,113 +652,161 @@ PairedXY extract_paired_numeric(
     return res;
 }
 
-st::core::Result<std::vector<Subgroup>> extract_subgroups(
+st::core::Result<SubgroupData> extract_subgroups(
     const st::model::DataBook& databook,
     const st::engine::ProcedureRequest& request,
     const std::string& data_key,
     const std::string& group_key,
-    int default_subgroup_size,
-    bool allow_size_1) {
+    int default_subgroup_size) {
     const auto col_names = request.input_list(data_key);
     if (col_names.empty()) {
         return st::core::make_error(st::core::ErrorCode::InvalidArgument,
                                     "Missing required input column(s): " + data_key);
     }
-
-    std::vector<Subgroup> groups;
-    if (col_names.size() > 1) {
-        // Wide format: each row is a subgroup across the specified numeric columns
-        std::vector<const st::model::Column*> cols;
-        size_t max_rows = 0;
-        for (const auto& name : col_names) {
-            const auto* c = databook.resolve_column(name);
-            if (!c) {
-                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                            "Column not found: " + name);
-            }
-            cols.push_back(c);
-            max_rows = std::max(max_rows, c->size());
+    std::vector<const st::model::Column*> cols;
+    size_t n_rows = 0;
+    for (const auto& name : col_names) {
+        const auto* c = databook.resolve_column(name);
+        if (!c) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Column not found: " + name);
         }
-        for (size_t r = 0; r < max_rows; ++r) {
+        cols.push_back(c);
+        n_rows = std::max(n_rows, c->size());
+    }
+    auto grp_res = optional_column(databook, request, group_key);
+    if (!grp_res) return grp_res.error();
+    const st::model::Column* grp_col = *grp_res;
+
+    const auto usable = [&](const st::model::Column& c, size_t r) {
+        return r < c.size() && !request.is_row_excluded(r) && st::core::is_finite_data(c.as_double(r));
+    };
+    // Blank rows below the data are not empty subgroups.
+    while (n_rows > 0 && std::none_of(cols.begin(), cols.end(),
+                                      [&](const auto* c) { return usable(*c, n_rows - 1); })) {
+        --n_rows;
+    }
+
+    std::vector<Subgroup> all;
+    if (cols.size() > 1) {
+        for (size_t r = 0; r < n_rows; ++r) {
             if (request.is_row_excluded(r)) continue;
             Subgroup sg;
-            sg.label = std::to_string(r + 1);
+            sg.label = (grp_col && r < grp_col->size() && !grp_col->is_missing(r)) ? grp_col->as_string(r)
+                                                                                   : std::to_string(r + 1);
             sg.start_row = r;
             for (const auto* c : cols) {
-                if (r < c->size()) {
-                    const double v = c->as_double(r);
-                    if (st::core::is_finite_data(v)) sg.values.push_back(v);
-                }
+                if (!usable(*c, r)) continue;
+                sg.values.push_back(c->as_double(r));
+                sg.rows.push_back(r);
             }
-            if (sg.values.size() >= (allow_size_1 ? 1u : 2u)) {
-                groups.push_back(std::move(sg));
-            }
+            all.push_back(std::move(sg));
+        }
+    } else if (grp_col) {
+        for (size_t r = 0; r < std::min(n_rows, grp_col->size()); ++r) {
+            if (request.is_row_excluded(r) || grp_col->is_missing(r)) continue;
+            const std::string label = grp_col->as_string(r);
+            if (all.empty() || all.back().label != label) all.push_back({label, {}, r, {}});
+            if (!usable(*cols[0], r)) continue;
+            all.back().values.push_back(cols[0]->as_double(r));
+            all.back().rows.push_back(r);
         }
     } else {
-        // Single column: grouped by group_key column, or chunked by SubgroupSize
-        const auto* data_col = databook.resolve_column(col_names[0]);
-        if (!data_col) {
-            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                        "Column not found: " + col_names[0]);
-        }
-        const std::string grp_name = request.input_str(group_key);
-        if (!grp_name.empty()) {
-            const auto* grp_col = databook.resolve_column(grp_name);
-            if (!grp_col) {
-                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
-                                            "Subgroup column not found: " + grp_name);
-            }
-            std::unordered_map<std::string, size_t> label_to_idx;
-            const size_t n = std::min(data_col->size(), grp_col->size());
-            for (size_t r = 0; r < n; ++r) {
-                if (request.is_row_excluded(r)) continue;
-                const double v = data_col->as_double(r);
-                if (!st::core::is_finite_data(v) || grp_col->is_missing(r)) continue;
-                const std::string lbl = grp_col->as_string(r);
-                auto it = label_to_idx.find(lbl);
-                if (it == label_to_idx.end()) {
-                    label_to_idx.emplace(lbl, groups.size());
-                    Subgroup sg;
-                    sg.label = lbl;
-                    sg.start_row = r;
-                    sg.values.push_back(v);
-                    groups.push_back(std::move(sg));
-                } else {
-                    groups[it->second].values.push_back(v);
-                }
-            }
-            std::erase_if(groups, [&](const Subgroup& sg) {
-                return sg.values.size() < (allow_size_1 ? 1u : 2u);
-            });
-        } else {
-            int sg_size = request.option_int("SubgroupSize", default_subgroup_size);
-            if (sg_size < (allow_size_1 ? 1 : 2)) sg_size = default_subgroup_size;
-            const size_t sz = static_cast<size_t>(sg_size);
-            std::vector<double> cur;
-            size_t sg_num = 1;
-            size_t start = 0;
-            for (size_t r = 0; r < data_col->size(); ++r) {
-                if (request.is_row_excluded(r)) continue;
-                const double v = data_col->as_double(r);
-                if (!st::core::is_finite_data(v)) continue;
-                if (cur.empty()) start = r;
-                cur.push_back(v);
-                if (cur.size() == sz) {
-                    groups.push_back({std::to_string(sg_num++), std::move(cur), start});
-                    cur.clear();
-                }
-            }
-            if (cur.size() >= (allow_size_1 ? 1u : 2u)) {
-                groups.push_back({std::to_string(sg_num), std::move(cur), start});
-            }
+        OptionReader opt(request);
+        const auto size = static_cast<size_t>(opt.integer("SubgroupSize", default_subgroup_size, 2, 100000));
+        if (opt.failed()) return opt.error();
+        size_t position = 0;
+        for (size_t r = 0; r < n_rows; ++r) {
+            if (is_filtered_out(request, r)) continue;
+            if (position % size == 0) all.push_back({std::to_string(position / size + 1), {}, r, {}});
+            ++position;
+            if (!usable(*cols[0], r)) continue;
+            all.back().values.push_back(cols[0]->as_double(r));
+            all.back().rows.push_back(r);
         }
     }
 
-    if (groups.empty()) {
-        return st::core::make_error(st::core::ErrorCode::InsufficientData,
-                                    "No valid subgroups found for analysis.");
+    SubgroupData out;
+    std::string dropped;
+    size_t n_dropped = 0;
+    std::map<std::string, int> seen;
+    for (auto& sg : all) {
+        ++seen[sg.label];
+        if (sg.values.size() >= 2) {
+            out.groups.push_back(std::move(sg));
+        } else if (++n_dropped <= 10) {
+            dropped += (dropped.empty() ? "" : ", ") + sg.label;
+        }
     }
-    return groups;
+    if (n_dropped > 0) {
+        out.notes.push_back(std::to_string(n_dropped) + " subgroup(s) with fewer than 2 values were left out: " +
+                            dropped + (n_dropped > 10 ? ", ..." : "") + ".");
+    }
+    if (grp_col && cols.size() == 1) {
+        for (const auto& [label, count] : seen) {
+            if (count > 1) {
+                out.notes.push_back("Subgroup code '" + label + "' occurs in " + std::to_string(count) +
+                                    " separate blocks of rows; each block is plotted as its own subgroup.");
+                break;
+            }
+        }
+    }
+    if (out.groups.empty()) {
+        return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                    "No subgroup has at least 2 values.");
+    }
+    return out;
+}
+
+st::core::Result<CountSampleData> extract_count_and_size(
+    const st::model::DataBook& db,
+    const st::engine::ProcedureRequest& req,
+    CountKind kind,
+    double default_size) {
+    auto c_res = require_column(db, req, "Data");
+    if (!c_res) return c_res.error();
+    auto s_res = optional_column(db, req, "SampleSize");
+    if (!s_res) return s_res.error();
+    const st::model::Column* s_col = *s_res;
+    OptionReader opt(req);
+    const double fixed_size = opt.number("SampleSize", default_size, 1e-9, 1e12);
+    if (opt.failed()) return opt.error();
+
+    const auto series = extract_series(**c_res, req);
+    CountSampleData kept;
+    bool gap = false;
+    for (size_t i = 0; i < series.values.size(); ++i) {
+        gap = gap || series.follows_gap[i];
+        const auto row = static_cast<size_t>(series.row_number[i]);
+        const double c = series.values[i];
+        double n = fixed_size;
+        if (s_col) n = (row <= s_col->size()) ? s_col->as_double(row - 1) : std::numeric_limits<double>::quiet_NaN();
+        if (!st::core::is_finite_data(n)) {
+            gap = true;
+            continue;
+        }
+        const std::string where = "Row " + std::to_string(row) + ": ";
+        if (c < 0.0) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument, where + "count " + fmt_num(c, 6) + " is negative.");
+        }
+        if (n <= 0.0) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                        where + "sample size " + fmt_num(n, 6) + " must be greater than 0.");
+        }
+        if (kind == CountKind::Defectives && c > n) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                where + "count " + fmt_num(c, 6) + " exceeds the sample size " + fmt_num(n, 6) + ".");
+        }
+        kept.count.push_back(c);
+        kept.size.push_back(n);
+        kept.idx.push_back(static_cast<double>(row));
+        kept.labels.push_back(std::to_string(row));
+        kept.order.follows_gap.push_back(gap && kept.count.size() > 1);
+        gap = false;
+    }
+    if (kept.count.empty()) {
+        return st::core::make_error(st::core::ErrorCode::InsufficientData, "No valid rows found.");
+    }
+    return kept;
 }
 
 st::core::Result<NumericMatrixData> extract_numeric_matrix(
@@ -620,7 +879,7 @@ st::engine::PlotSpec make_control_chart_plot(
     const std::vector<double>& x,
     const std::vector<double>& y,
     const std::vector<double>& lcl,
-    double cl,
+    const CenterLine& cl,
     const std::vector<double>& ucl,
     const std::vector<size_t>& ooc_indices,
     const std::string& series_name) {
@@ -671,7 +930,13 @@ st::engine::PlotSpec make_control_chart_plot(
         return true;
     };
 
-    if (is_const(ucl)) {
+    // A limit that does not exist (one-sided chart) is NaN throughout and is not drawn.
+    const auto drawable = [](const std::vector<double>& v) {
+        return std::any_of(v.begin(), v.end(), [](double a) { return std::isfinite(a); });
+    };
+    if (!drawable(ucl)) {
+        plot.series.front().upper.clear();
+    } else if (is_const(ucl)) {
         plot.ref_lines.push_back({true, ucl[0], "UCL = " + fmt_num(ucl[0]), "#DC2626", "dash"});
     } else if (!ucl.empty()) {
         st::engine::PlotSeries ucl_s;
@@ -686,9 +951,23 @@ st::engine::PlotSpec make_control_chart_plot(
         plot.series.push_back(std::move(ucl_s));
     }
 
-    plot.ref_lines.push_back({true, cl, "CL = " + fmt_num(cl), "#16A34A", "solid"});
+    if (cl.per_point.empty() || is_const(cl.per_point)) {
+        plot.ref_lines.push_back({true, cl.common, "CL = " + fmt_num(cl.common), "#16A34A", "solid"});
+    } else {
+        st::engine::PlotSeries cl_s;
+        cl_s.name = "CL";
+        cl_s.kind = st::engine::PlotKind::Line;
+        cl_s.x = x;
+        cl_s.y = cl.per_point;
+        cl_s.color = "#16A34A";
+        cl_s.show_line = true;
+        cl_s.show_markers = false;
+        plot.series.push_back(std::move(cl_s));
+    }
 
-    if (is_const(lcl)) {
+    if (!drawable(lcl)) {
+        plot.series.front().lower.clear();
+    } else if (is_const(lcl)) {
         plot.ref_lines.push_back({true, lcl[0], "LCL = " + fmt_num(lcl[0]), "#DC2626", "dash"});
     } else if (!lcl.empty()) {
         st::engine::PlotSeries lcl_s;
@@ -710,7 +989,8 @@ st::engine::TableOutput make_violations_table(
     const std::string& key,
     const std::string& title,
     const std::vector<double>& values,
-    const RunsAnalysis& runs) {
+    const RunsAnalysis& runs,
+    const std::vector<std::string>& labels) {
     st::engine::TableOutput t;
     t.key = key;
     t.title = title;
@@ -718,7 +998,8 @@ st::engine::TableOutput make_violations_table(
     for (const auto& v : runs.violations) {
         const double val = (v.index < values.size()) ? values[v.index] : std::numeric_limits<double>::quiet_NaN();
         t.rows.push_back({
-            static_cast<int64_t>(v.index + 1),
+            (v.index < labels.size()) ? st::engine::CellValue{labels[v.index]}
+                                      : st::engine::CellValue{static_cast<int64_t>(v.index + 1)},
             val,
             static_cast<int64_t>(v.rule),
             v.side,
@@ -728,11 +1009,15 @@ st::engine::TableOutput make_violations_table(
     if (runs.violations.empty()) {
         t.summary_text = "No out-of-control points or runs rules violations detected.";
     } else {
-        t.summary_text = std::to_string(runs.violations.size()) + " violation(s) detected (" +
-                         "R1=" + std::to_string(runs.rule1_count) +
-                         ", R2=" + std::to_string(runs.rule2_count) +
-                         ", R3=" + std::to_string(runs.rule3_count) +
-                         ", R4=" + std::to_string(runs.rule4_count) + ").";
+        std::string counts;
+        const std::array<int, 9> by_rule = {runs.rule1_count, runs.rule2_count, runs.rule3_count, runs.rule4_count,
+                                            runs.rule5_count, runs.rule6_count, runs.rule7_count, runs.rule8_count,
+                                            runs.rule9_count};
+        for (size_t r = 0; r < by_rule.size(); ++r) {
+            if (by_rule[r] == 0) continue;
+            counts += (counts.empty() ? "R" : ", R") + std::to_string(r + 1) + "=" + std::to_string(by_rule[r]);
+        }
+        t.summary_text = std::to_string(runs.violations.size()) + " violation(s) detected (" + counts + ").";
     }
     return t;
 }
@@ -742,10 +1027,10 @@ st::engine::TableOutput make_chart_points_table(
     const std::string& title,
     const std::string& stat_label,
     const std::vector<std::string>& labels,
-    const std::vector<int>& sample_sizes,
+    const SampleSizes& sample_sizes,
     const std::vector<double>& values,
     const std::vector<double>& lcl,
-    double cl,
+    const CenterLine& cl,
     const std::vector<double>& ucl,
     const RunsAnalysis& runs) {
     st::engine::TableOutput t;
@@ -756,12 +1041,14 @@ st::engine::TableOutput make_chart_points_table(
     for (size_t i = 0; i < values.size(); ++i) {
         std::string status = "OK";
         if (ooc.count(i)) status = (values[i] > ucl[i]) ? "High (OOC)" : "Low (OOC)";
+        const double size = (i < sample_sizes.n.size()) ? sample_sizes.n[i] : 1.0;
         t.rows.push_back({
             (i < labels.size()) ? labels[i] : std::to_string(i + 1),
-            static_cast<int64_t>((i < sample_sizes.size()) ? sample_sizes[i] : 1),
+            (size == std::floor(size)) ? st::engine::CellValue{static_cast<int64_t>(size)}
+                                       : st::engine::CellValue{size},
             values[i],
             (i < lcl.size()) ? lcl[i] : std::numeric_limits<double>::quiet_NaN(),
-            cl,
+            cl.at(i),
             (i < ucl.size()) ? ucl[i] : std::numeric_limits<double>::quiet_NaN(),
             status
         });
@@ -785,24 +1072,55 @@ st::engine::TableOutput make_kv_table(
     return t;
 }
 
-std::optional<double> opt_double_if_present(
-    const st::engine::ProcedureRequest& request,
-    const std::string& key) {
-    if (request.options.is_object() && request.options.contains(key)) {
-        const auto& v = request.options[key];
-        if (v.is_number()) return v.get<double>();
-        if (v.is_string()) {
-            const std::string s = v.get<std::string>();
-            if (!s.empty()) {
-                try { return std::stod(s); } catch (...) {}
-            }
+std::optional<double> z_from_tail(double q) {
+    if (!(q > 0.0) || !(q < 1.0)) return std::nullopt;
+    return -st::math::normal_quantile(q);
+}
+
+double noncentral_t_cdf(double t, double df, double noncentrality) {
+    // P(Z + delta <= t * U) with U = sqrt(chi2(df) / df), integrated over U (Simpson).
+    if (!(df > 0.0) || !std::isfinite(t) || !std::isfinite(noncentrality)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double lo = std::sqrt(st::math::chi2_quantile(1e-14, df) / df);
+    const double hi = std::sqrt(st::math::chi2_quantile(1.0 - 1e-14, df) / df);
+    const double log_c = std::log(2.0) + 0.5 * df * std::log(0.5 * df) - std::lgamma(0.5 * df);
+    constexpr int kSteps = 2000;
+    const double h = (hi - lo) / kSteps;
+    double sum = 0.0;
+    for (int i = 0; i <= kSteps; ++i) {
+        const double u = lo + i * h;
+        if (u <= 0.0) continue;
+        const double density = std::exp(log_c + (df - 1.0) * std::log(u) - 0.5 * df * u * u);
+        const double weight = (i == 0 || i == kSteps) ? 1.0 : (i % 2 == 1 ? 4.0 : 2.0);
+        sum += weight * density * st::math::normal_cdf(t * u - noncentrality);
+    }
+    return std::clamp(sum * h / 3.0, 0.0, 1.0);
+}
+
+st::core::Result<Eigen::MatrixXd> invert_covariance(
+    const Eigen::MatrixXd& covariance,
+    const std::vector<std::string>& names) {
+    const Eigen::Index p = covariance.rows();
+    Eigen::VectorXd scale(p);
+    for (Eigen::Index j = 0; j < p; ++j) {
+        if (!(covariance(j, j) > 0.0) || !std::isfinite(covariance(j, j))) {
+            return st::core::make_error(st::core::ErrorCode::SingularMatrix,
+                "Variable '" + (static_cast<size_t>(j) < names.size() ? names[static_cast<size_t>(j)]
+                                                                       : std::to_string(j + 1)) +
+                "' does not vary, so the covariance matrix cannot be inverted.");
         }
+        scale(j) = 1.0 / std::sqrt(covariance(j, j));
     }
-    const auto s = request.input_str(key);
-    if (!s.empty()) {
-        try { return std::stod(s); } catch (...) {}
+    const Eigen::MatrixXd corr = scale.asDiagonal() * covariance * scale.asDiagonal();
+    const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(corr);
+    if (eig.info() != Eigen::Success || eig.eigenvalues()(0) < 1e-10) {
+        return st::core::make_error(st::core::ErrorCode::SingularMatrix,
+            "Covariance matrix is singular: at least one variable is a linear combination of the others.");
     }
-    return std::nullopt;
+    const Eigen::MatrixXd corr_inv = eig.eigenvectors() * eig.eigenvalues().cwiseInverse().asDiagonal() *
+                                     eig.eigenvectors().transpose();
+    return Eigen::MatrixXd(scale.asDiagonal() * corr_inv * scale.asDiagonal());
 }
 
 }  // namespace st::proc::spc

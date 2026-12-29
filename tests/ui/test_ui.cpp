@@ -26,6 +26,7 @@
 #include <QSplitter>
 #include <QStringList>
 #include <QTabWidget>
+#include <QTableView>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -352,7 +353,9 @@ void StatStudioUiTests::testDataBookWidgetSync() {
     QCOMPARE(tabs->count(), static_cast<int>(st::model::DataBook::kMaxSheets));
     QCOMPARE(tabs->count(), 26);
 
-    auto* tbl = qobject_cast<QTableWidget*>(tabs->widget(0));
+    auto* view = qobject_cast<QTableView*>(tabs->widget(0));
+    QVERIFY(view != nullptr);
+    auto* tbl = view->model();
     QVERIFY(tbl != nullptr);
 
     const auto& sheet0 = app.session().databook.sheet(0);
@@ -372,13 +375,14 @@ void StatStudioUiTests::testDataBookWidgetSync() {
     QVERIFY(numCol >= 0);
 
     QSignalSpy modifiedSpy(&widget, &st::ui::DataBookWidget::sheetModified);
-    auto* item = tbl->item(0, numCol);
-    QVERIFY(item != nullptr);
+    const QModelIndex cell = tbl->index(0, numCol);
+    QVERIFY(cell.isValid());
+    QVERIFY(tbl->flags(cell).testFlag(Qt::ItemIsEditable));
     const double originalValue = app.session().databook.sheet(0)
                                      .columns[static_cast<std::size_t>(numCol)]
                                      .numeric[0];
-    const double targetValue = (item->text() == QStringLiteral("101.25")) ? 102.5 : 101.25;
-    item->setText(QString::number(targetValue, 'g', 10));
+    const double targetValue = (cell.data().toString() == QStringLiteral("101.25")) ? 102.5 : 101.25;
+    QVERIFY(tbl->setData(cell, QString::number(targetValue, 'g', 10)));
 
     QCOMPARE(modifiedSpy.count(), 1);
     const double synced = app.session().databook.sheet(0)
@@ -640,7 +644,7 @@ void StatStudioUiTests::testToolWidgets() {
         QVERIFY(serBtn != nullptr);
 
         runBtn->click();
-        QCOMPARE(spy.count(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 20000);  // runs on a worker thread
         const int procsRun = spy.at(0).at(0).toInt();
         const int errors = spy.at(0).at(1).toInt();
         QVERIFY(procsRun >= 1);

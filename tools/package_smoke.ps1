@@ -3,25 +3,58 @@
   Smoke test of the staged StatStudio install with a stripped PATH.
 
 .DESCRIPTION
-  Deletes any prior -StageDir, runs `cmake --install <BuildDir> --prefix <StageDir>`,
+  Empties a -StageDir left by an earlier run, runs `cmake --install <BuildDir> --prefix <StageDir>`,
   verifies the expected staged files exist, and executes `statcli.exe self-test`
   and `StatStudio.exe --self-test` (with QT_QPA_PLATFORM=offscreen) while PATH is
   stripped to C:\Windows\System32;C:\Windows so any missing Qt/vcpkg/MSVC DLL
   fails immediately.
 
 .PARAMETER BuildDir
-  CMake build directory (default: C:\statistics\build\msvc-local).
+  CMake build directory (default: msvc-local under $env:ST_BUILD_ROOT, which defaults
+  to the build folder next to the repository).
 .PARAMETER StageDir
-  Target staging directory to install into (default: C:\statistics\build\stage).
+  Directory to install into (default: stage next to -BuildDir). An existing directory
+  is deleted only if an earlier run marked it as a stage directory, or if it holds
+  nothing but the bin and docs folders of a StatStudio install.
 #>
 [CmdletBinding()]
 param(
-    [string]$BuildDir = 'C:\statistics\build\msvc-local',
-    [string]$StageDir = 'C:\statistics\build\stage'
+    [string]$BuildDir = '',
+    [string]$StageDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $BuildDir) {
+    $buildRoot = $env:ST_BUILD_ROOT
+    if (-not $buildRoot) { $buildRoot = Join-Path (Split-Path -Parent $repoRoot) 'build' }
+    $BuildDir = Join-Path $buildRoot 'msvc-local'
+}
+if (-not $StageDir) { $StageDir = Join-Path (Split-Path -Parent $BuildDir) 'stage' }
+# Full paths: relative ones would follow the process directory, not the PowerShell location.
+$BuildDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir)
+$StageDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StageDir).TrimEnd('\')
+$marker = Join-Path $StageDir '.statstudio-stage'
+
+function Assert-StageDirRemovable([string]$dir) {
+    $prefix = $dir + '\'
+    foreach ($keep in @($repoRoot, $BuildDir, $env:USERPROFILE, $env:SystemRoot, $env:ProgramFiles)) {
+        if ($keep -and ($keep.TrimEnd('\') + '\').StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to delete -StageDir '$dir': it contains '$keep'"
+        }
+    }
+    if ($dir -match '^[A-Za-z]:$' -or $dir -match '^\\\\[^\\]+\\[^\\]+$') {
+        throw "Refusing to delete -StageDir '$dir': it is a drive or share root"
+    }
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "-StageDir '$dir' is not a directory" }
+    $items = @(Get-ChildItem -LiteralPath $dir -Force)
+    if ($items.Count -eq 0 -or (Test-Path -LiteralPath (Join-Path $dir '.statstudio-stage'))) { return }
+    $other = @($items | Where-Object { @('bin', 'docs') -notcontains $_.Name })
+    if ($other.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $dir 'bin\statcli.exe'))) { return }
+    throw "Refusing to delete -StageDir '$dir': it does not look like a StatStudio stage directory"
+}
 
 # Suppress modal loader/crash dialogs so a missing DLL terminates with 0xC0000135
 # instead of blocking the script. Child processes inherit the error mode.
@@ -50,9 +83,13 @@ function Format-ExitCode([int]$code) {
 
 # ---- 1. Clean & stage install -----------------------------------------------
 if (Test-Path -LiteralPath $StageDir) {
+    Assert-StageDirRemovable $StageDir
     Write-Host "[smoke] Removing prior stage dir: $StageDir"
     Remove-Item -LiteralPath $StageDir -Recurse -Force
 }
+
+[void](New-Item -ItemType Directory -Path $StageDir -Force)
+Set-Content -LiteralPath $marker -Value 'Created by tools/package_smoke.ps1; safe to delete.'
 
 Write-Host "[smoke] Installing $BuildDir -> $StageDir"
 & cmake --install $BuildDir --prefix $StageDir
@@ -99,8 +136,16 @@ try {
 
     Write-Host '[smoke] Running StatStudio.exe --self-test (stripped PATH, offscreen)...'
     $env:QT_QPA_PLATFORM = 'offscreen'
-    & $gui --self-test
-    $guiExit = [int]$LASTEXITCODE
+    # A GUI-subsystem program: '&' would not wait for it. ReadToEnd waits for the report.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $gui
+    $psi.Arguments = '--self-test'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    Write-Host $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    $guiExit = [int]$proc.ExitCode
     if ($guiExit -ne 0) {
         throw "StatStudio.exe --self-test failed with exit code $(Format-ExitCode $guiExit)"
     }

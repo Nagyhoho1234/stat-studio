@@ -1,8 +1,9 @@
 // =============================================================================
-//  relate_regression.cpp — 12 Regression procedures (SREG..QUANTILEREG)
+//  relate_regression.cpp — least-squares regression procedures
+//  (SREG, MREG, POLYREG, COMPAREREG, CALIBRATE, REGSELECT, RIDGEREG, PLS, ORTHOREG)
 // =============================================================================
 
-#include "relate_common.hpp"
+#include "relate_fit.hpp"
 
 #include <functional>
 #include <memory>
@@ -13,6 +14,8 @@ using namespace st::engine;
 using namespace st::math;
 
 namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 // -----------------------------------------------------------------------------
 // Helper: SREG curvilinear transforms
@@ -33,18 +36,18 @@ std::vector<SregModelSpec> build_sreg_models() {
     auto xpos = [](double x, double) { return x > 0.0; };
     auto ypos = [](double, double y) { return y > 0.0; };
     auto bothpos = [](double x, double y) { return x > 0.0 && y > 0.0; };
-    auto xnz = [](double x, double) { return std::abs(x) > 1e-12; };
-    auto ynz = [](double, double y) { return std::abs(y) > 1e-12; };
-    auto bothnz = [](double x, double y) { return std::abs(x) > 1e-12 && std::abs(y) > 1e-12; };
+    auto xnz = [](double x, double) { return x != 0.0; };
+    auto ynz = [](double, double y) { return y != 0.0; };
+    auto bothnz = [](double x, double y) { return x != 0.0 && y != 0.0; };
     auto xnn = [](double x, double) { return x >= 0.0; };
     auto ynn = [](double, double y) { return y >= 0.0; };
     auto bothnn = [](double x, double y) { return x >= 0.0 && y >= 0.0; };
     auto xnn_ypos = [](double x, double y) { return x >= 0.0 && y > 0.0; };
-    auto xnn_ynz = [](double x, double y) { return x >= 0.0 && std::abs(y) > 1e-12; };
+    auto xnn_ynz = [](double x, double y) { return x >= 0.0 && y != 0.0; };
     auto xpos_ynn = [](double x, double y) { return x > 0.0 && y >= 0.0; };
-    auto xnz_ynn = [](double x, double y) { return std::abs(x) > 1e-12 && y >= 0.0; };
-    auto xnz_ypos = [](double x, double y) { return std::abs(x) > 1e-12 && y > 0.0; };
-    auto xpos_ynz = [](double x, double y) { return x > 0.0 && std::abs(y) > 1e-12; };
+    auto xnz_ynn = [](double x, double y) { return x != 0.0 && y >= 0.0; };
+    auto xnz_ypos = [](double x, double y) { return x != 0.0 && y > 0.0; };
+    auto xpos_ynz = [](double x, double y) { return x > 0.0 && y != 0.0; };
     auto id_fn = [](double v) { return v; };
 
     return {
@@ -62,14 +65,14 @@ std::vector<SregModelSpec> build_sreg_models() {
          [](double a, double b, double x) { return x > 0.0 ? a + b * std::log(x) : std::numeric_limits<double>::quiet_NaN(); }},
         {"reciprocal_x", "Reciprocal-X", "Y = a + b/X", xnz,
          [](double x) { return 1.0 / x; }, id_fn, id_fn,
-         [](double a, double b, double x) { return std::abs(x) > 1e-12 ? a + b / x : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double a, double b, double x) { return x != 0.0 ? a + b / x : std::numeric_limits<double>::quiet_NaN(); }},
         {"reciprocal_y", "Reciprocal-Y", "Y = 1/(a + b*X)", ynz, id_fn,
-         [](double y) { return 1.0 / y; }, [](double z) { return std::abs(z) > 1e-12 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
-         [](double a, double b, double x) { double d = a + b * x; return std::abs(d) > 1e-12 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double y) { return 1.0 / y; }, [](double z) { return z != 0.0 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
+         [](double a, double b, double x) { double d = a + b * x; return d != 0.0 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
         {"double_reciprocal", "Double Reciprocal", "Y = 1/(a + b/X)", bothnz,
          [](double x) { return 1.0 / x; }, [](double y) { return 1.0 / y; },
-         [](double z) { return std::abs(z) > 1e-12 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
-         [](double a, double b, double x) { double d = (std::abs(x) > 1e-12) ? (a + b / x) : 0.0; return std::abs(d) > 1e-12 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double z) { return z != 0.0 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
+         [](double a, double b, double x) { double d = (x != 0.0) ? (a + b / x) : 0.0; return d != 0.0 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
         {"sqrt_x", "Square Root-X", "Y = a + b*sqrt(X)", xnn,
          [](double x) { return std::sqrt(x); }, id_fn, id_fn,
          [](double a, double b, double x) { return x >= 0.0 ? a + b * std::sqrt(x) : std::numeric_limits<double>::quiet_NaN(); }},
@@ -83,7 +86,7 @@ std::vector<SregModelSpec> build_sreg_models() {
         {"scurve", "S-Curve", "Y = exp(a + b/X)", xnz_ypos,
          [](double x) { return 1.0 / x; }, [](double y) { return std::log(y); },
          [](double z) { return std::exp(z); },
-         [](double a, double b, double x) { return std::abs(x) > 1e-12 ? std::exp(a + b / x) : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double a, double b, double x) { return x != 0.0 ? std::exp(a + b / x) : std::numeric_limits<double>::quiet_NaN(); }},
         {"log_y_sqrt_x", "Log-Y Square Root-X", "Y = exp(a + b*sqrt(X))", xnn_ypos,
          [](double x) { return std::sqrt(x); }, [](double y) { return std::log(y); },
          [](double z) { return std::exp(z); },
@@ -95,15 +98,15 @@ std::vector<SregModelSpec> build_sreg_models() {
         {"sqrt_y_recip_x", "Square Root-Y Reciprocal-X", "Y = (a + b/X)^2", xnz_ynn,
          [](double x) { return 1.0 / x; }, [](double y) { return std::sqrt(y); },
          [](double z) { return z * z; },
-         [](double a, double b, double x) { if (std::abs(x) <= 1e-12) return std::numeric_limits<double>::quiet_NaN(); double z = a + b / x; return z * z; }},
+         [](double a, double b, double x) { if (x == 0.0) return std::numeric_limits<double>::quiet_NaN(); double z = a + b / x; return z * z; }},
         {"recip_y_sqrt_x", "Reciprocal-Y Square Root-X", "Y = 1/(a + b*sqrt(X))", xnn_ynz,
          [](double x) { return std::sqrt(x); }, [](double y) { return 1.0 / y; },
-         [](double z) { return std::abs(z) > 1e-12 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
-         [](double a, double b, double x) { if (x < 0.0) return std::numeric_limits<double>::quiet_NaN(); double d = a + b * std::sqrt(x); return std::abs(d) > 1e-12 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double z) { return z != 0.0 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
+         [](double a, double b, double x) { if (x < 0.0) return std::numeric_limits<double>::quiet_NaN(); double d = a + b * std::sqrt(x); return d != 0.0 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
         {"recip_y_log_x", "Reciprocal-Y Log-X", "Y = 1/(a + b*ln(X))", xpos_ynz,
          [](double x) { return std::log(x); }, [](double y) { return 1.0 / y; },
-         [](double z) { return std::abs(z) > 1e-12 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
-         [](double a, double b, double x) { if (x <= 0.0) return std::numeric_limits<double>::quiet_NaN(); double d = a + b * std::log(x); return std::abs(d) > 1e-12 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
+         [](double z) { return z != 0.0 ? 1.0 / z : std::numeric_limits<double>::quiet_NaN(); },
+         [](double a, double b, double x) { if (x <= 0.0) return std::numeric_limits<double>::quiet_NaN(); double d = a + b * std::log(x); return d != 0.0 ? 1.0 / d : std::numeric_limits<double>::quiet_NaN(); }},
         {"log_y_sq_x", "Log-Y Square-X", "Y = exp(a + b*X^2)", ypos,
          [](double x) { return x * x; }, [](double y) { return std::log(y); },
          [](double z) { return std::exp(z); },
@@ -112,6 +115,22 @@ std::vector<SregModelSpec> build_sreg_models() {
          [](double x) { return x * x; }, id_fn, id_fn,
          [](double a, double b, double x) { return a + b * x * x; }}
     };
+}
+
+// Limits for Y from limits on the transformed scale. A decreasing transform swaps them. The
+// reciprocal has no finite limits when the interval contains 0, and square roots cannot be
+// negative, so that part of the interval is cut off.
+std::pair<double, double> back_limits(const SregModelSpec& m, double lo, double hi) {
+    const bool reciprocal = m.id == "reciprocal_y" || m.id == "double_reciprocal" || m.id.rfind("recip_y", 0) == 0;
+    const bool root = m.id == "double_sqrt" || m.id.rfind("sqrt_y", 0) == 0;
+    if (reciprocal && !(lo > 0.0) && !(hi < 0.0)) return {kNaN, kNaN};
+    if (root) {
+        lo = std::max(lo, 0.0);
+        hi = std::max(hi, 0.0);
+    }
+    const double a = m.inv_ty(lo);
+    const double b = m.inv_ty(hi);
+    return {std::min(a, b), std::max(a, b)};
 }
 
 // =============================================================================
@@ -138,7 +157,7 @@ public:
               "scurve", "log_y_sqrt_x", "sqrt_y_log_x", "sqrt_y_recip_x",
               "recip_y_sqrt_x", "recip_y_log_x", "log_y_sq_x", "square_x"}, "Selected regression model"},
             {"confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.9, true, {}, "Confidence interval level"},
-            {"predict_x", "Predict at X", OptionKind::Double, 0.0, 0, 0, false, {}, "Optional X value for prediction"},
+            {"predict_x", "Predict at X", OptionKind::Double, nullptr, 0, 0, false, {}, "Optional X value for prediction"},
             {"compare_all", "Compare Alternative Models", OptionKind::Bool, true, 0, 0, false, {}, "Rank all curvilinear transforms"}
         };
     }
@@ -172,10 +191,11 @@ public:
         const std::string model_id = to_lower_str(req.option_str("model", "linear"));
         const auto models = build_sreg_models();
 
-        size_t chosen = 0;
+        size_t chosen = models.size();
         for (size_t i = 0; i < models.size(); ++i) {
             if (models[i].id == model_id) { chosen = i; break; }
         }
+        if (chosen == models.size()) return invalid_argument("SREG: unknown model \"" + model_id + "\".");
         const auto& m = models[chosen];
 
         // Transform selected model
@@ -203,15 +223,21 @@ public:
                                         "Not enough valid observations for transform: " + m.name);
         }
 
-        Eigen::MatrixXd Xt(static_cast<Eigen::Index>(tx_v.size()), 2);
-        Xt.col(0).setOnes();
-        Xt.col(1) = vec_to_eigen(tx_v);
-        Eigen::VectorXd yt = vec_to_eigen(ty_v);
-        auto ols_res = fit_ols(Xt, yt, true);
-        if (!ols_res) return ols_res.error();
-        const auto& ols = ols_res.value();
+        const Eigen::MatrixXd Xt = vec_to_eigen(tx_v);
+        const Eigen::VectorXd yt = vec_to_eigen(ty_v);
+        auto fit_res = fit_lm(Xt, yt);
+        if (!fit_res) return fit_res.error();
+        const LmFit& fit = fit_res.value();
+        const auto& ols = fit.ols;
+        if (fit.df_model == 0) {
+            return invalid_argument("SREG: " + xy.x_names[0] + " is constant, so no slope can be estimated.");
+        }
 
         ProcedureOutput out;
+        if (tx_v.size() < static_cast<size_t>(n)) {
+            out.warnings.push_back(std::to_string(static_cast<size_t>(n) - tx_v.size()) +
+                                   " observations outside the domain of the " + m.name + " model were not used.");
+        }
         out.procedure_id = "SREG";
         out.title = "Simple Regression — " + xy.y_name + " vs. " + xy.x_names[0] + " (" + m.name + ")";
         const double r = (ols.beta(1) >= 0.0 ? 1.0 : -1.0) * std::sqrt(std::max(0.0, ols.r_squared));
@@ -227,9 +253,9 @@ public:
         out.scalars["slope_se"] = ols.std_error(1);
         out.scalars["slope_pvalue"] = ols.p_value(1);
 
-        out.tables.push_back(ols_coeff_table(ols, {"Intercept (a)", "Slope (b)"}, conf));
-        out.tables.push_back(ols_anova_table(ols, true));
-        TableOutput summ = ols_summary_table(ols);
+        out.tables.push_back(lm_coeff_table(fit, {"Intercept (a)", "Slope (b)"}, conf));
+        out.tables.push_back(lm_anova_table(fit));
+        TableOutput summ = lm_summary_table(fit);
         summ.rows.insert(summ.rows.begin() + 1, {"Correlation Coefficient (r)", r});
         summ.rows.insert(summ.rows.begin() + 2, {"Model Formula", m.formula});
         out.tables.push_back(std::move(summ));
@@ -262,12 +288,9 @@ public:
                     }
                 }
                 if (cx.size() < 3) continue;
-                Eigen::MatrixXd Xc(static_cast<Eigen::Index>(cx.size()), 2);
-                Xc.col(0).setOnes();
-                Xc.col(1) = vec_to_eigen(cx);
-                auto cor = fit_ols(Xc, vec_to_eigen(cy), true);
-                if (!cor) continue;
-                const auto& co = cor.value();
+                auto cor = fit_lm(vec_to_eigen(cx), vec_to_eigen(cy));
+                if (!cor || cor.value().df_model == 0) continue;
+                const auto& co = cor.value().ols;
                 double sse_o = 0.0;
                 for (size_t i = 0; i < ox.size(); ++i) {
                     const double yp = cm.predict(co.beta(0), co.beta(1), ox[i]);
@@ -279,8 +302,12 @@ public:
                 const double rv = (co.beta(1) >= 0.0 ? 1.0 : -1.0) * std::sqrt(std::max(0.0, co.r_squared));
                 rows.push_back({cm.name, cm.formula, co.r_squared, rv, sse_o, static_cast<int64_t>(cx.size())});
             }
-            std::sort(rows.begin(), rows.end(), [](const CompRow& a, const CompRow& b) {
-                return a.r2 > b.r2;
+            // R² values are comparable only between fits to the same observations, so models that
+            // cannot use every row come last and are not ranked.
+            const auto complete = [&](const CompRow& r) { return r.n_valid == static_cast<int64_t>(n); };
+            std::stable_sort(rows.begin(), rows.end(), [&](const CompRow& a, const CompRow& b) {
+                if (complete(a) != complete(b)) return complete(a);
+                return (std::isnan(a.r2) ? -1.0 : a.r2) > (std::isnan(b.r2) ? -1.0 : b.r2);
             });
             TableOutput ct;
             ct.key = "comparison";
@@ -288,6 +315,11 @@ public:
             ct.headers = {"Model", "Formula", "Correlation", "R-Squared (%)", "Original-Scale SSE", "N"};
             for (const auto& cr : rows) {
                 ct.rows.push_back({cr.name, cr.formula, cr.corr, 100.0 * cr.r2, cr.sse_orig, cr.n_valid});
+            }
+            if (!rows.empty() && !complete(rows.back())) {
+                ct.footnotes.push_back("Models with N below " + std::to_string(n) +
+                                       " are undefined for some observations; they are listed last and their "
+                                       "statistics are not comparable with the others.");
             }
             if (!rows.empty()) {
                 out.scalars["best_model_r_squared"] = rows.front().r2;
@@ -317,20 +349,22 @@ public:
         out.tables.push_back(std::move(pt));
 
         // Optional single prediction
-        if (req.options.contains("predict_x")) {
-            const double px = req.option_double("predict_x", 0.0);
-            if (m.valid(px, 1.0)) {
-                const double tpx = m.tx(px);
-                const double pred_t = ols.beta(0) + ols.beta(1) * tpx;
-                const double xbar_t = Xt.col(1).mean();
-                const double sxx = (Xt.col(1).array() - xbar_t).square().sum();
+        if (const auto px = optional_number(req, "predict_x")) {
+            const double tpx = m.valid(*px, 1.0) ? m.tx(*px) : kNaN;
+            if (std::isfinite(tpx)) {
+                const auto pred = fit.predict(Eigen::VectorXd::Constant(1, tpx));
                 const double tc = t_crit(conf, static_cast<double>(ols.df_error));
-                const double se_mean = ols.rmse * std::sqrt(1.0 / static_cast<double>(ols.n) +
-                                                            (tpx - xbar_t) * (tpx - xbar_t) / std::max(sxx, 1e-15));
-                const double se_pred = std::sqrt(ols.mse + se_mean * se_mean);
-                out.scalars["predicted_y"] = m.inv_ty(pred_t);
-                out.scalars["pred_lower"] = m.inv_ty(pred_t - tc * se_pred);
-                out.scalars["pred_upper"] = m.inv_ty(pred_t + tc * se_pred);
+                const auto [lo, hi] = back_limits(m, pred.mean - tc * pred.se_obs, pred.mean + tc * pred.se_obs);
+                out.scalars["predicted_y"] = m.inv_ty(pred.mean);
+                out.scalars["pred_lower"] = lo;
+                out.scalars["pred_upper"] = hi;
+                if (std::isnan(lo) && !std::isnan(pred.se_obs)) {
+                    out.warnings.push_back("The prediction limits at " + xy.x_names[0] + " = " + fmt_num(*px, 6) +
+                                           " are unbounded in the reciprocal model, so none are shown.");
+                }
+            } else {
+                out.warnings.push_back("No prediction: " + xy.x_names[0] + " = " + fmt_num(*px, 6) +
+                                       " is outside the domain of the " + m.name + " model.");
             }
         }
 
@@ -355,8 +389,6 @@ public:
         auto [xmin_it, xmax_it] = std::minmax_element(orig_x.begin(), orig_x.end());
         const double xmin = *xmin_it;
         const double xmax = *xmax_it;
-        const double xbar_t = Xt.col(1).mean();
-        const double sxx = (Xt.col(1).array() - xbar_t).square().sum();
         const double tc = t_crit(conf, static_cast<double>(ols.df_error));
 
         PlotSeries line_s, ci_lo, ci_hi;
@@ -381,19 +413,17 @@ public:
             if (!m.valid(gx, 1.0)) continue;
             const double tgx = m.tx(gx);
             if (!std::isfinite(tgx)) continue;
-            const double yhat_t = ols.beta(0) + ols.beta(1) * tgx;
-            const double se_m = ols.rmse * std::sqrt(1.0 / static_cast<double>(ols.n) +
-                                                     (tgx - xbar_t) * (tgx - xbar_t) / std::max(sxx, 1e-15));
-            const double fy = m.inv_ty(yhat_t);
-            const double lo = m.inv_ty(yhat_t - tc * se_m);
-            const double hi = m.inv_ty(yhat_t + tc * se_m);
-            if (std::isfinite(fy) && std::isfinite(lo) && std::isfinite(hi)) {
-                line_s.x.push_back(gx);
-                line_s.y.push_back(fy);
+            const auto at = fit.predict(Eigen::VectorXd::Constant(1, tgx));
+            const double fy = m.inv_ty(at.mean);
+            if (!std::isfinite(fy)) continue;
+            line_s.x.push_back(gx);
+            line_s.y.push_back(fy);
+            const auto [lo, hi] = back_limits(m, at.mean - tc * at.se_mean, at.mean + tc * at.se_mean);
+            if (std::isfinite(lo) && std::isfinite(hi)) {
                 ci_lo.x.push_back(gx);
-                ci_lo.y.push_back(std::min(lo, hi));
+                ci_lo.y.push_back(lo);
                 ci_hi.x.push_back(gx);
-                ci_hi.y.push_back(std::max(lo, hi));
+                ci_hi.y.push_back(hi);
             }
         }
         fp.series.push_back(std::move(line_s));
@@ -463,34 +493,58 @@ public:
         const auto x_list = req.input_list("X");
         auto xy_res = extract_xy(db, req, "Y", x_list, x_list.size() + 2);
         if (!xy_res) return xy_res.error();
-        const auto& xy = xy_res.value();
+        CompleteXY xy = std::move(xy_res).value();
         const bool has_int = req.option_bool("intercept", true);
         const double conf = req.option_double("confidence", 95.0);
 
+        ProcedureOutput out;
         Eigen::VectorXd weights;
-        const std::string wname = req.input_str("Weights");
-        if (!wname.empty()) {
-            const auto* wc = db.resolve_column(wname);
-            if (wc) {
-                weights.resize(static_cast<Eigen::Index>(xy.rows.size()));
-                for (size_t i = 0; i < xy.rows.size(); ++i) {
-                    const double wv = wc->as_double(xy.rows[i]);
-                    weights(static_cast<Eigen::Index>(i)) = st::core::is_finite_data(wv) ? std::max(0.0, wv) : 0.0;
+        if (const std::string wname = req.input_str("Weights"); !wname.empty()) {
+            auto wc = get_col(db, wname, "Weights");
+            if (!wc) return wc.error();
+            std::vector<Eigen::Index> keep;
+            std::vector<double> kept_w;
+            std::vector<size_t> kept_rows;
+            for (size_t i = 0; i < xy.rows.size(); ++i) {
+                const double w = wc.value()->as_double(xy.rows[i]);
+                if (w < 0.0) {
+                    return invalid_argument("MREG: weight in " + wc.value()->name + " is negative in row " +
+                                            std::to_string(xy.rows[i] + 1) + ".");
                 }
+                if (!st::core::is_finite_data(w) || w == 0.0) continue;
+                keep.push_back(static_cast<Eigen::Index>(i));
+                kept_w.push_back(w);
+                kept_rows.push_back(xy.rows[i]);
             }
+            if (keep.size() < x_list.size() + 2) {
+                return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                            "Need at least " + std::to_string(x_list.size() + 2) +
+                                                " observations with a positive weight, found " +
+                                                std::to_string(keep.size()));
+            }
+            if (keep.size() < xy.rows.size()) {
+                out.warnings.push_back(std::to_string(xy.rows.size() - keep.size()) +
+                                       " rows with a zero or missing weight were not used.");
+                xy.X = Eigen::MatrixXd(xy.X(keep, Eigen::placeholders::all));
+                xy.y = Eigen::VectorXd(xy.y(keep));
+                xy.rows = std::move(kept_rows);
+            }
+            weights = vec_to_eigen(kept_w);
         }
 
-        Eigen::MatrixXd Xd = has_int ? add_intercept(xy.X) : xy.X;
-        auto ols_res = fit_ols(Xd, xy.y, has_int, weights);
-        if (!ols_res) return ols_res.error();
-        const auto& ols = ols_res.value();
+        auto fit_res = fit_lm(xy.X, xy.y, has_int, weights);
+        if (!fit_res) return fit_res.error();
+        const LmFit& fit = fit_res.value();
+        const auto& ols = fit.ols;
 
-        Eigen::VectorXd vifs = compute_vif(xy.X);
+        const Eigen::VectorXd vifs = compute_vif(xy.X);
         std::vector<std::string> term_names;
         if (has_int) term_names.push_back("CONSTANT");
         for (const auto& xn : xy.x_names) term_names.push_back(xn);
+        if (const std::string alias = aliased_warning(fit.aliased, term_names); !alias.empty()) {
+            out.warnings.push_back(alias);
+        }
 
-        ProcedureOutput out;
         out.procedure_id = "MREG";
         out.title = "Multiple Regression — " + xy.y_name;
         out.scalars["r_squared"] = ols.r_squared;
@@ -503,15 +557,24 @@ public:
         out.scalars["aic"] = ols.aic;
         out.scalars["bic"] = ols.bic;
         out.scalars["n"] = static_cast<double>(ols.n);
-        out.scalars["max_cooks_d"] = ols.cooks_d.maxCoeff();
-        out.scalars["max_vif"] = vifs.maxCoeff();
+        double max_cook = kNaN;
+        for (double c : ols.cooks_d) {
+            if (std::isfinite(c)) max_cook = std::isnan(max_cook) ? c : std::max(max_cook, c);
+        }
+        double max_vif = 1.0;
+        for (double v : vifs) {
+            if (!std::isnan(v)) max_vif = std::max(max_vif, v);
+        }
+        out.scalars["max_cooks_d"] = max_cook;
+        out.scalars["max_vif"] = max_vif;
+        out.scalars["rank"] = static_cast<double>(fit.rank);
         for (int j = 0; j < ols.p; ++j) {
-            out.scalars["beta_" + std::to_string(j)] = ols.beta(j);
+            if (!fit.aliased[static_cast<size_t>(j)]) out.scalars["beta_" + std::to_string(j)] = ols.beta(j);
         }
 
-        out.tables.push_back(ols_coeff_table(ols, term_names, conf, has_int ? &vifs : nullptr));
-        out.tables.push_back(ols_anova_table(ols, has_int));
-        out.tables.push_back(ols_summary_table(ols));
+        out.tables.push_back(lm_coeff_table(fit, term_names, conf, has_int ? &vifs : nullptr));
+        out.tables.push_back(lm_anova_table(fit));
+        out.tables.push_back(lm_summary_table(fit));
 
         // Studentized residuals & diagnostics
         std::vector<double> stud(static_cast<size_t>(ols.n), 0.0);
@@ -522,12 +585,17 @@ public:
         std::vector<size_t> order(static_cast<size_t>(ols.n));
         std::iota(order.begin(), order.end(), 0);
         for (int i = 0; i < ols.n; ++i) {
-            const double denom = ols.rmse * std::sqrt(std::max(1e-12, 1.0 - ols.leverage(i)));
-            stud[static_cast<size_t>(i)] = (denom > 0.0) ? ols.residuals(i) / denom : 0.0;
+            // Undefined for an exact fit and for a point that determines its own fitted value.
+            const double free = 1.0 - ols.leverage(i);
+            const double root_w = weights.size() > 0 ? std::sqrt(weights(i)) : 1.0;
+            const double denom = free > 1e-10 ? ols.rmse * std::sqrt(free) : 0.0;
+            stud[static_cast<size_t>(i)] = denom > 0.0 ? root_w * ols.residuals(i) / denom : kNaN;
         }
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return ols.cooks_d(static_cast<Eigen::Index>(a)) > ols.cooks_d(static_cast<Eigen::Index>(b));
-        });
+        const auto influence = [&](size_t i) {
+            const double c = ols.cooks_d(static_cast<Eigen::Index>(i));
+            return std::isfinite(c) ? c : -1.0;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return influence(a) > influence(b); });
         const size_t nshow = std::min<size_t>(order.size(), 20);
         for (size_t k = 0; k < nshow; ++k) {
             const size_t idx = order[k];
@@ -580,6 +648,54 @@ public:
     }
 };
 
+// Polynomials orthogonal over the data points, built with the three-term recurrence.
+struct OrthogonalBasis {
+    double center{0.0};
+    double half{1.0};
+    Eigen::MatrixXd Q;     // n x (degree + 1), root mean square 1
+    Eigen::MatrixXd in_u;  // column j: coefficients of polynomial j in powers of u
+
+    // Coefficients in powers of x, from u = (x - center) / half.
+    [[nodiscard]] Eigen::MatrixXd in_x() const {
+        const Eigen::Index p = in_u.rows();
+        Eigen::MatrixXd powers = Eigen::MatrixXd::Zero(p, p);  // column j: u^j in powers of x
+        powers(0, 0) = 1.0;
+        for (Eigen::Index j = 1; j < p; ++j) {
+            for (Eigen::Index i = 0; i < j; ++i) {
+                powers(i, j) -= powers(i, j - 1) * center / half;
+                powers(i + 1, j) += powers(i, j - 1) / half;
+            }
+        }
+        return powers * in_u;
+    }
+};
+
+OrthogonalBasis make_orthogonal_basis(const Eigen::VectorXd& x, int degree) {
+    OrthogonalBasis b;
+    b.center = 0.5 * (x.minCoeff() + x.maxCoeff());
+    b.half = 0.5 * (x.maxCoeff() - x.minCoeff());
+    const Eigen::ArrayXd u = (x.array() - b.center) / b.half;
+    const Eigen::Index p = degree + 1;
+    b.Q = Eigen::MatrixXd::Ones(x.size(), p);
+    b.in_u = Eigen::MatrixXd::Zero(p, p);
+    b.in_u(0, 0) = 1.0;
+    for (Eigen::Index j = 1; j < p; ++j) {
+        b.Q.col(j) = (u * b.Q.col(j - 1).array()).matrix();
+        b.in_u.col(j).tail(p - 1) = b.in_u.col(j - 1).head(p - 1);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (Eigen::Index i = 0; i < j; ++i) {
+                const double c = b.Q.col(i).dot(b.Q.col(j)) / b.Q.col(i).squaredNorm();
+                b.Q.col(j) -= c * b.Q.col(i);
+                b.in_u.col(j) -= c * b.in_u.col(i);
+            }
+        }
+        const double rms = std::sqrt(b.Q.col(j).squaredNorm() / static_cast<double>(x.size()));
+        b.Q.col(j) /= rms;
+        b.in_u.col(j) /= rms;
+    }
+    return b;
+}
+
 // =============================================================================
 // 3. POLYREG — Polynomial Regression
 // =============================================================================
@@ -625,11 +741,9 @@ public:
         auto xy_res = extract_xy(db, req, "Y", {req.input_str("X")}, 4);
         if (!xy_res) return xy_res.error();
         const auto& xy = xy_res.value();
-        const int max_deg = std::clamp(req.option_int("degree", 2), 1,
-                                       std::min(10, static_cast<int>(xy.y.size()) - 2));
+        const int max_deg = std::max(1, req.option_int("degree", 2));
         const double conf = req.option_double("confidence", 95.0);
 
-        const Eigen::Index n = xy.y.size();
         const Eigen::VectorXd x = xy.X.col(0);
 
         // Sequential fits for ANOVA
@@ -637,29 +751,35 @@ public:
         seq.key = "anova";
         seq.title = "Sequential Analysis of Variance";
         seq.headers = {"Degree / Term", "Seq SS", "Df", "Mean Square", "F-Ratio", "P-Value", "R² (%)", "Adj R² (%)"};
-        double prev_sse = 0.0;
-        {
-            const double ymean = xy.y.mean();
-            prev_sse = (xy.y.array() - ymean).square().sum();
+        const std::set<double> distinct(x.begin(), x.end());
+        if (static_cast<size_t>(max_deg) >= distinct.size()) {
+            return invalid_argument("POLYREG: " + xy.x_names[0] + " has " + std::to_string(distinct.size()) +
+                                    " different values, so the highest possible degree is " +
+                                    std::to_string(distinct.size() - 1) + ".");
         }
-        OlsResult final_ols;
+        if (max_deg > 10) return invalid_argument("POLYREG: the highest supported degree is 10.");
+
+        // The fit uses polynomials that are orthogonal over the data, in u = (x - center) / half
+        // range. Powers of x are nearly collinear; these are not, at any degree or scale.
+        const OrthogonalBasis basis = make_orthogonal_basis(x, max_deg);
+        double prev_sse = (xy.y.array() - xy.y.mean()).square().sum();
+        LmFit final_fit;
         for (int d = 1; d <= max_deg; ++d) {
-            Eigen::MatrixXd Xd(n, d + 1);
-            Xd.col(0).setOnes();
-            for (int j = 1; j <= d; ++j) {
-                Xd.col(j) = x.array().pow(static_cast<double>(j)).matrix();
-            }
-            auto r = fit_ols(Xd, xy.y, true);
+            auto r = fit_lm(basis.Q.middleCols(1, d), xy.y);
             if (!r) return r.error();
-            if (d == max_deg) final_ols = r.value();
-            const double seq_ss = std::max(0.0, prev_sse - r.value().sse);
-            const double f_seq = (r.value().mse > 0.0) ? seq_ss / r.value().mse : 0.0;
-            const double p_seq = upper_f_p(f_seq, 1.0, static_cast<double>(r.value().df_error));
+            const auto& o = r.value().ols;
+            const double seq_ss = std::max(0.0, prev_sse - o.sse);
+            const double f_seq = o.mse > 0.0 ? seq_ss / o.mse : wald_ratio(seq_ss, o.mse);
+            const double p_seq = upper_f_p(f_seq, 1.0, static_cast<double>(o.df_error));
             seq.rows.push_back({"Order " + std::to_string(d) + " (X^" + std::to_string(d) + ")",
                                 seq_ss, int64_t{1}, seq_ss, f_seq, p_seq,
-                                100.0 * r.value().r_squared, 100.0 * r.value().adj_r_squared});
-            prev_sse = r.value().sse;
+                                100.0 * o.r_squared, 100.0 * o.adj_r_squared});
+            prev_sse = o.sse;
+            if (d == max_deg) final_fit = std::move(r).value();
         }
+        const Eigen::VectorXd u_coef = basis.in_u * final_fit.ols.beta;
+        reparametrize(final_fit, basis.in_x());
+        const OlsResult& final_ols = final_fit.ols;
         seq.rows.push_back({"Residual Error", final_ols.sse, static_cast<int64_t>(final_ols.df_error),
                             final_ols.mse, std::monostate{}, std::monostate{},
                             std::monostate{}, std::monostate{}});
@@ -682,9 +802,13 @@ public:
             out.scalars["beta_" + std::to_string(j)] = final_ols.beta(j);
         }
 
-        out.tables.push_back(ols_coeff_table(final_ols, terms, conf));
+        if (final_ols.df_error <= 0) {
+            out.warnings.push_back("The polynomial passes through every observation, so no residual degrees of freedom "
+                                   "are left for standard errors or tests.");
+        }
+        out.tables.push_back(lm_coeff_table(final_fit, terms, conf));
         out.tables.push_back(std::move(seq));
-        out.tables.push_back(ols_summary_table(final_ols));
+        out.tables.push_back(lm_summary_table(final_fit));
 
         // Plot
         PlotSpec fp;
@@ -709,12 +833,9 @@ public:
         const double xmax = x.maxCoeff();
         for (int g = 0; g <= 80; ++g) {
             const double gx = xmin + (xmax - xmin) * static_cast<double>(g) / 80.0;
-            double gy = final_ols.beta(0);
-            double xp = 1.0;
-            for (int d = 1; d <= max_deg; ++d) {
-                xp *= gx;
-                gy += final_ols.beta(d) * xp;
-            }
+            const double gu = (gx - basis.center) / basis.half;
+            double gy = 0.0;
+            for (int d = max_deg; d >= 0; --d) gy = gy * gu + u_coef(d);
             curve.x.push_back(gx);
             curve.y.push_back(gy);
         }
@@ -728,255 +849,6 @@ public:
         out.saveable_columns.push_back(make_saved_numeric("residuals", "POLY_RESID", xy.max_rows, xy.rows, eigen_to_vec(final_ols.residuals)));
         out.analysis_summary = out.title + ": R² = " + fmt_num(100.0 * final_ols.r_squared, 4) +
                                "%, RMSE = " + fmt_num(final_ols.rmse, 4);
-        job.report_progress(1.0, "Done");
-        return out;
-    }
-};
-
-// =============================================================================
-// 4. NONLINREG — Nonlinear Least Squares via Levenberg-Marquardt
-// =============================================================================
-class NonlinregProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return make_meta("NONLINREG", "Nonlinear Regression", "Relate/One Factor/Nonlinear Regression",
-                         "Fits nonlinear regression models (exponential, logistic, Michaelis-Menten, Gompertz, power, asymptotic) via Levenberg-Marquardt.",
-                         {"nonlinear", "levenberg-marquardt", "curve fitting"});
-    }
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Y", "Dependent Variable", InputKind::NumericColumn, true, "Response", ""},
-            {"X", "Independent Variable", InputKind::NumericColumn, true, "Predictor", ""}
-        };
-    }
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"model", "Nonlinear Model", OptionKind::Enum, "exponential", 0, 0, false,
-             {"exponential", "logistic", "michaelis_menten", "gompertz", "power", "asymptotic"}, "Built-in model family"},
-            {"p1", "Initial Param 1", OptionKind::Double, 0.0, 0, 0, false, {}, "Override initial guess (0 = auto)"},
-            {"p2", "Initial Param 2", OptionKind::Double, 0.0, 0, 0, false, {}, "Override initial guess (0 = auto)"},
-            {"p3", "Initial Param 3", OptionKind::Double, 0.0, 0, 0, false, {}, "Override initial guess (0 = auto)"},
-            {"confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.9, true, {}, "CI level"}
-        };
-    }
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"parameters", "Parameter Estimates", OutputKind::Table, true, {}},
-            {"anova", "ANOVA", OutputKind::Table, true, {}},
-            {"fitted_plot", "Fitted Nonlinear Curve", OutputKind::Plot, true, {}},
-            {"residual_plot", "Residuals", OutputKind::Plot, true, {}}
-        };
-    }
-    std::vector<SaveItemSpec> save_items() const override {
-        return {
-            {"fitted", "Fitted Values", "NL_FITTED", "Predicted Y"},
-            {"residuals", "Residuals", "NL_RESID", "Residuals"}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(
-        const st::model::DataBook& db,
-        const ProcedureRequest& req,
-        st::core::JobContext& job) const override {
-        auto xy_res = extract_xy(db, req, "Y", {req.input_str("X")}, 4);
-        if (!xy_res) return xy_res.error();
-        const auto& xy = xy_res.value();
-        const Eigen::VectorXd x = xy.X.col(0);
-        const Eigen::VectorXd y = xy.y;
-        const Eigen::Index n = y.size();
-        const std::string model = to_lower_str(req.option_str("model", "exponential"));
-        const double conf = req.option_double("confidence", 95.0);
-
-        const double ymax = y.maxCoeff();
-        const double ymin = y.minCoeff();
-        const double xmid = 0.5 * (x.minCoeff() + x.maxCoeff());
-        const double xspan = std::max(x.maxCoeff() - x.minCoeff(), 1e-6);
-
-        std::vector<std::string> pnames;
-        std::string formula;
-        Eigen::VectorXd p0;
-        std::function<Eigen::VectorXd(const Eigen::VectorXd&, const Eigen::VectorXd&)> eval_fn;
-
-        if (model == "logistic") {
-            pnames = {"L (Asymptote)", "k (Growth Rate)", "x0 (Midpoint)"};
-            formula = "Y = L / (1 + exp(-k*(X - x0)))";
-            p0 = (Eigen::VectorXd(3) << std::max(ymax * 1.05, 1.0), 4.0 / xspan, xmid).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    const double z = std::clamp(-p(1) * (xv(i) - p(2)), -60.0, 60.0);
-                    out(i) = p(0) / (1.0 + std::exp(z));
-                }
-                return out;
-            };
-        } else if (model == "michaelis_menten") {
-            pnames = {"Vmax", "Km"};
-            formula = "Y = Vmax * X / (Km + X)";
-            p0 = (Eigen::VectorXd(2) << std::max(ymax * 1.1, 1.0), std::max(std::abs(xmid), 0.1)).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    const double d = p(1) + xv(i);
-                    out(i) = (std::abs(d) > 1e-12) ? (p(0) * xv(i) / d) : 0.0;
-                }
-                return out;
-            };
-        } else if (model == "gompertz") {
-            pnames = {"a (Asymptote)", "b (Displacement)", "c (Rate)"};
-            formula = "Y = a * exp(-b * exp(-c * X))";
-            p0 = (Eigen::VectorXd(3) << std::max(ymax * 1.05, 1.0), 2.0, 2.0 / xspan).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    const double inner = std::clamp(-p(2) * xv(i), -40.0, 40.0);
-                    const double outer = std::clamp(-p(1) * std::exp(inner), -60.0, 60.0);
-                    out(i) = p(0) * std::exp(outer);
-                }
-                return out;
-            };
-        } else if (model == "power") {
-            pnames = {"a (Scale)", "b (Exponent)"};
-            formula = "Y = a * X^b";
-            p0 = (Eigen::VectorXd(2) << std::max(ymax, 1.0), 1.0).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    out(i) = p(0) * std::pow(std::max(xv(i), 1e-12), std::clamp(p(1), -20.0, 20.0));
-                }
-                return out;
-            };
-        } else if (model == "asymptotic") {
-            pnames = {"a (Asymptote)", "b (Range)", "c (Rate)"};
-            formula = "Y = a - b * exp(-c * X)";
-            p0 = (Eigen::VectorXd(3) << ymax, std::max(ymax - ymin, 1.0), 2.0 / xspan).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    out(i) = p(0) - p(1) * std::exp(std::clamp(-p(2) * xv(i), -60.0, 60.0));
-                }
-                return out;
-            };
-        } else {
-            // exponential: Y = a * exp(b * X)
-            pnames = {"a (Scale)", "b (Rate)"};
-            formula = "Y = a * exp(b * X)";
-            double a0 = std::max(y.mean(), 1.0);
-            double b0 = 0.0;
-            // Smart log-linear initialization if y > 0
-            if (y.minCoeff() > 0.0) {
-                Eigen::MatrixXd Xl(n, 2);
-                Xl.col(0).setOnes();
-                Xl.col(1) = x;
-                auto lr = fit_ols(Xl, y.array().log().matrix(), true);
-                if (lr) {
-                    a0 = std::exp(std::clamp(lr.value().beta(0), -30.0, 30.0));
-                    b0 = lr.value().beta(1);
-                }
-            }
-            p0 = (Eigen::VectorXd(2) << a0, b0).finished();
-            eval_fn = [](const Eigen::VectorXd& p, const Eigen::VectorXd& xv) {
-                Eigen::VectorXd out(xv.size());
-                for (Eigen::Index i = 0; i < xv.size(); ++i) {
-                    out(i) = p(0) * std::exp(std::clamp(p(1) * xv(i), -60.0, 60.0));
-                }
-                return out;
-            };
-        }
-
-        if (req.options.contains("p1") && req.option_double("p1", 0.0) != 0.0 && p0.size() > 0) p0(0) = req.option_double("p1", p0(0));
-        if (req.options.contains("p2") && req.option_double("p2", 0.0) != 0.0 && p0.size() > 1) p0(1) = req.option_double("p2", p0(1));
-        if (req.options.contains("p3") && req.option_double("p3", 0.0) != 0.0 && p0.size() > 2) p0(2) = req.option_double("p3", p0(2));
-
-        auto res_fn = [&](const Eigen::VectorXd& p) -> Eigen::VectorXd {
-            return eval_fn(p, x) - y;
-        };
-        auto opt = levenberg_marquardt(res_fn, p0, 1e-10, 600);
-        const Eigen::VectorXd phat = vec_to_eigen(opt.x);
-        const Eigen::VectorXd fitted = eval_fn(phat, x);
-        const Eigen::VectorXd residuals = y - fitted;
-        const double sse = residuals.squaredNorm();
-        const double sst = (y.array() - y.mean()).square().sum();
-        const double r2 = (sst > 0.0) ? std::clamp(1.0 - sse / sst, 0.0, 1.0) : 0.0;
-        const int np = static_cast<int>(phat.size());
-        const int df_err = std::max(1, static_cast<int>(n) - np);
-        const double mse = sse / static_cast<double>(df_err);
-        const double rmse = std::sqrt(mse);
-
-        // Numerical Jacobian for asymptotic parameter SEs
-        Eigen::MatrixXd J(n, np);
-        for (int j = 0; j < np; ++j) {
-            const double h = 1e-6 * std::max(1.0, std::abs(phat(j)));
-            Eigen::VectorXd pp = phat;
-            pp(j) += h;
-            J.col(j) = (eval_fn(pp, x) - fitted) / h;
-        }
-        Eigen::MatrixXd cov = mse * pseudoinverse(J.transpose() * J, 1e-12);
-        const double tc = t_crit(conf, static_cast<double>(df_err));
-
-        TableOutput pt;
-        pt.key = "parameters";
-        pt.title = "Nonlinear Parameter Estimates (" + formula + ")";
-        pt.headers = {"Parameter", "Estimate", "Asymp. SE", "Lower " + fmt_num(conf, 3) + "% CI", "Upper " + fmt_num(conf, 3) + "% CI"};
-        for (int j = 0; j < np; ++j) {
-            const double se = std::sqrt(std::max(0.0, cov(j, j)));
-            pt.rows.push_back({pnames[static_cast<size_t>(j)], phat(j), se, phat(j) - tc * se, phat(j) + tc * se});
-        }
-        pt.summary_text = "Converged: " + std::string(opt.converged ? "Yes" : "No") +
-                          " in " + std::to_string(opt.iterations) + " iterations | R² = " +
-                          fmt_num(100.0 * r2, 4) + "%";
-
-        TableOutput an;
-        an.key = "anova";
-        an.title = "Analysis of Variance";
-        an.headers = {"Source", "Sum of Squares", "Df", "Mean Square"};
-        an.rows.push_back({"Model (corrected)", std::max(0.0, sst - sse), static_cast<int64_t>(std::max(1, np - 1)),
-                           std::max(0.0, sst - sse) / static_cast<double>(std::max(1, np - 1))});
-        an.rows.push_back({"Residual", sse, static_cast<int64_t>(df_err), mse});
-        an.rows.push_back({"Total (corrected)", sst, static_cast<int64_t>(n - 1), std::monostate{}});
-
-        ProcedureOutput out;
-        out.procedure_id = "NONLINREG";
-        out.title = "Nonlinear Regression (" + model + ") — " + xy.y_name;
-        out.scalars["r_squared"] = r2;
-        out.scalars["rmse"] = rmse;
-        out.scalars["sse"] = sse;
-        out.scalars["converged"] = opt.converged ? 1.0 : 0.0;
-        for (int j = 0; j < np; ++j) out.scalars["param_" + std::to_string(j + 1)] = phat(j);
-        out.tables.push_back(std::move(pt));
-        out.tables.push_back(std::move(an));
-
-        PlotSpec fp;
-        fp.key = "fitted_plot";
-        fp.title = "Nonlinear Fit: " + formula;
-        fp.kind = PlotKind::Scatter;
-        fp.x_label = xy.x_names[0];
-        fp.y_label = xy.y_name;
-        PlotSeries obs;
-        obs.name = "Observed";
-        obs.kind = PlotKind::Scatter;
-        obs.x = eigen_to_vec(x);
-        obs.y = eigen_to_vec(y);
-        obs.show_markers = true;
-        obs.show_line = false;
-        Eigen::VectorXd xg(81);
-        for (int g = 0; g <= 80; ++g) {
-            xg(g) = x.minCoeff() + (x.maxCoeff() - x.minCoeff()) * static_cast<double>(g) / 80.0;
-        }
-        PlotSeries crv;
-        crv.name = "Fitted";
-        crv.kind = PlotKind::Line;
-        crv.x = eigen_to_vec(xg);
-        crv.y = eigen_to_vec(eval_fn(phat, xg));
-        crv.show_line = true;
-        crv.show_markers = false;
-        fp.series.push_back(std::move(obs));
-        fp.series.push_back(std::move(crv));
-        out.plots.push_back(std::move(fp));
-        out.plots.push_back(residual_scatter_plot("residual_plot", "Residuals vs. Fitted", fitted, residuals, "Fitted"));
-
-        out.saveable_columns.push_back(make_saved_numeric("fitted", "NL_FITTED", xy.max_rows, xy.rows, eigen_to_vec(fitted)));
-        out.saveable_columns.push_back(make_saved_numeric("residuals", "NL_RESID", xy.max_rows, xy.rows, eigen_to_vec(residuals)));
-        out.analysis_summary = out.title + ": R² = " + fmt_num(100.0 * r2, 4) + "%, RMSE = " + fmt_num(rmse, 4);
         job.report_progress(1.0, "Done");
         return out;
     }
@@ -1033,72 +905,101 @@ public:
             if (!st::core::is_finite_data(y) || !st::core::is_finite_data(x)) continue;
             yv.push_back(y);
             xv.push_back(x);
-            const std::string g = gc->as_string(r);
+            const std::string g = gc->as_double(r) == 0.0 ? std::string("0") : gc->as_string(r);  // -0 is 0
             gv.push_back(g);
             uniq.insert(g);
         }
         const std::vector<std::string> groups(uniq.begin(), uniq.end());
         const size_t G = groups.size();
         const size_t N = yv.size();
-        if (G < 2 || N < 2 * G + 2) {
+        if (G < 2 || N < 2 * G + 1) {
             return st::core::make_error(st::core::ErrorCode::InsufficientData,
                                         "COMPAREREG requires at least 2 groups and sufficient observations per group.");
         }
         std::unordered_map<std::string, size_t> gmap;
         for (size_t g = 0; g < G; ++g) gmap[groups[g]] = g;
 
-        Eigen::VectorXd Y = vec_to_eigen(yv);
-        Eigen::VectorXd X = vec_to_eigen(xv);
-
-        // Model 1: Common line (2 params)
-        Eigen::MatrixXd X1(static_cast<Eigen::Index>(N), 2);
-        X1.col(0).setOnes();
-        X1.col(1) = X;
-        auto m1 = fit_ols(X1, Y, true);
-        if (!m1) return m1.error();
-
-        // Model 2: Parallel lines (G + 1 params)
-        Eigen::MatrixXd X2 = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(N), static_cast<Eigen::Index>(G + 1));
-        for (size_t i = 0; i < N; ++i) {
-            X2(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(gmap[gv[i]])) = 1.0;
-            X2(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(G)) = xv[i];
+        // Sums of squares about the group means and about the overall mean. Deviations are taken
+        // first, so nothing depends on the size or offset of the data.
+        struct Moments {
+            double n{0.0}, mx{0.0}, my{0.0}, sxx{0.0}, sxy{0.0}, syy{0.0};
+        };
+        const auto moments_of = [&](auto&& include) {
+            Moments m;
+            for (size_t i = 0; i < N; ++i) {
+                if (!include(i)) continue;
+                m.n += 1.0;
+                m.mx += (xv[i] - m.mx) / m.n;
+                m.my += (yv[i] - m.my) / m.n;
+            }
+            for (size_t i = 0; i < N; ++i) {
+                if (!include(i)) continue;
+                m.sxx += (xv[i] - m.mx) * (xv[i] - m.mx);
+                m.sxy += (xv[i] - m.mx) * (yv[i] - m.my);
+                m.syy += (yv[i] - m.my) * (yv[i] - m.my);
+            }
+            return m;
+        };
+        std::vector<size_t> member(N);
+        for (size_t i = 0; i < N; ++i) member[i] = gmap[gv[i]];
+        std::vector<Moments> group(G);
+        std::vector<std::string> flat;
+        double sxx_within = 0.0;
+        double sxy_within = 0.0;
+        for (size_t g = 0; g < G; ++g) {
+            group[g] = moments_of([&](size_t i) { return member[i] == g; });
+            if (!(group[g].sxx > 1e-26 * group[g].n * group[g].mx * group[g].mx)) flat.push_back(groups[g]);
+            sxx_within += group[g].sxx;
+            sxy_within += group[g].sxy;
         }
-        auto m2 = fit_ols(X2, Y, false);
-        if (!m2) return m2.error();
-
-        // Model 3: Separate lines (2G params)
-        Eigen::MatrixXd X3 = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(N), static_cast<Eigen::Index>(2 * G));
-        for (size_t i = 0; i < N; ++i) {
-            const Eigen::Index gi = static_cast<Eigen::Index>(gmap[gv[i]]);
-            X3(static_cast<Eigen::Index>(i), gi) = 1.0;
-            X3(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(G) + gi) = xv[i];
+        if (!flat.empty()) {
+            return invalid_argument("COMPAREREG: no line can be fitted for groups with fewer than two different values of " +
+                                    xc->name + ": " + join_names(flat) + ". Exclude those rows and run again.");
         }
-        auto m3 = fit_ols(X3, Y, false);
-        if (!m3) return m3.error();
+        const Moments all = moments_of([](size_t) { return true; });
+        const double slope_common = all.sxy / all.sxx;
+        const double slope_within = sxy_within / sxx_within;
+        double sse_common = 0.0, sse_parallel = 0.0, sse_separate = 0.0, size2 = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            const Moments& m = group[member[i]];
+            const double r1 = (yv[i] - all.my) - slope_common * (xv[i] - all.mx);
+            const double r2 = (yv[i] - m.my) - slope_within * (xv[i] - m.mx);
+            const double r3 = (yv[i] - m.my) - m.sxy / m.sxx * (xv[i] - m.mx);
+            sse_common += r1 * r1;
+            sse_parallel += r2 * r2;
+            sse_separate += r3 * r3;
+            size2 += yv[i] * yv[i];
+        }
+        if (sse_separate <= 1e-28 * size2) sse_separate = 0.0;  // exact up to rounding
 
+        const double df_between = static_cast<double>(G - 1);
         const double df_sep = static_cast<double>(N - 2 * G);
-        const double mse_sep = m3.value().sse / std::max(df_sep, 1.0);
-        const double f_slopes = ((m2.value().sse - m3.value().sse) / static_cast<double>(G - 1)) / std::max(mse_sep, 1e-15);
-        const double p_slopes = upper_f_p(f_slopes, static_cast<double>(G - 1), df_sep);
-
-        const double df_par = static_cast<double>(N - G - 1);
-        const double mse_par = m2.value().sse / std::max(df_par, 1.0);
-        const double f_int = ((m1.value().sse - m2.value().sse) / static_cast<double>(G - 1)) / std::max(mse_par, 1e-15);
-        const double p_int = upper_f_p(f_int, static_cast<double>(G - 1), df_par);
-
-        const double f_overall = ((m1.value().sse - m3.value().sse) / static_cast<double>(2 * (G - 1))) / std::max(mse_sep, 1e-15);
-        const double p_overall = upper_f_p(f_overall, static_cast<double>(2 * (G - 1)), df_sep);
+        const double mse_sep = sse_separate / df_sep;
+        const auto drop = [&](double larger, double smaller) {
+            const double d = larger - smaller;
+            return d > 1e-26 * size2 ? d : 0.0;
+        };
+        const double ss_slopes = drop(sse_parallel, sse_separate);
+        const double ss_intercepts = drop(sse_common, sse_parallel);
+        const double ss_overall = drop(sse_common, sse_separate);
+        // Every test uses the error mean square of the full model with separate lines.
+        const double f_slopes = wald_ratio(ss_slopes / df_between, mse_sep);
+        const double p_slopes = upper_f_p(f_slopes, df_between, df_sep);
+        const double f_int = wald_ratio(ss_intercepts / df_between, mse_sep);
+        const double p_int = upper_f_p(f_int, df_between, df_sep);
+        const double f_overall = wald_ratio(ss_overall / (2.0 * df_between), mse_sep);
+        const double p_overall = upper_f_p(f_overall, 2.0 * df_between, df_sep);
 
         TableOutput tests;
         tests.key = "tests";
         tests.title = "Comparison of Regression Models";
         tests.headers = {"Test / Hypothesis", "SS Diff", "Df1", "Df2", "F-Ratio", "P-Value"};
-        tests.rows.push_back({"Equal Slopes (Parallel vs Separate)", std::max(0.0, m2.value().sse - m3.value().sse),
-                              static_cast<int64_t>(G - 1), static_cast<int64_t>(N - 2 * G), f_slopes, p_slopes});
-        tests.rows.push_back({"Equal Intercepts (Common vs Parallel)", std::max(0.0, m1.value().sse - m2.value().sse),
-                              static_cast<int64_t>(G - 1), static_cast<int64_t>(N - G - 1), f_int, p_int});
-        tests.rows.push_back({"Overall Coincidence (Common vs Separate)", std::max(0.0, m1.value().sse - m3.value().sse),
-                              static_cast<int64_t>(2 * (G - 1)), static_cast<int64_t>(N - 2 * G), f_overall, p_overall});
+        const int64_t df1 = static_cast<int64_t>(G - 1);
+        const int64_t df2 = static_cast<int64_t>(N - 2 * G);
+        tests.rows.push_back({"Equal Slopes (Parallel vs Separate)", ss_slopes, df1, df2, f_slopes, p_slopes});
+        tests.rows.push_back({"Equal Intercepts (Common vs Parallel)", ss_intercepts, df1, df2, f_int, p_int});
+        tests.rows.push_back({"Overall Coincidence (Common vs Separate)", ss_overall, 2 * df1, df2, f_overall, p_overall});
+        tests.footnotes.push_back("Error mean square of the model with separate lines = " + fmt_num(mse_sep, 6) + ".");
 
         TableOutput gm;
         gm.key = "group_models";
@@ -1117,16 +1018,10 @@ public:
             for (size_t i = 0; i < N; ++i) {
                 if (gmap[gv[i]] == g) { gx.push_back(xv[i]); gy.push_back(yv[i]); }
             }
-            const double a = m3.value().beta(static_cast<Eigen::Index>(g));
-            const double b = m3.value().beta(static_cast<Eigen::Index>(G + g));
-            double sse_g = 0.0, sst_g = 0.0;
-            const double my = std::accumulate(gy.begin(), gy.end(), 0.0) / static_cast<double>(gy.size());
-            for (size_t i = 0; i < gx.size(); ++i) {
-                const double d = gy[i] - (a + b * gx[i]);
-                sse_g += d * d;
-                sst_g += (gy[i] - my) * (gy[i] - my);
-            }
-            const double r2g = sst_g > 0.0 ? std::clamp(1.0 - sse_g / sst_g, 0.0, 1.0) : 0.0;
+            const Moments& gmom = group[g];
+            const double b = gmom.sxy / gmom.sxx;
+            const double a = gmom.my - b * gmom.mx;
+            const double r2g = gmom.syy > 0.0 ? gmom.sxy * gmom.sxy / (gmom.sxx * gmom.syy) : kNaN;
             gm.rows.push_back({groups[g], a, b, static_cast<int64_t>(gx.size()), 100.0 * r2g});
 
             PlotSeries pts;
@@ -1186,7 +1081,7 @@ public:
     }
     std::vector<OptionSpec> options() const override {
         return {
-            {"y_new", "New Observed Y", OptionKind::Double, 0.0, 0, 0, false, {}, "Response to calibrate"},
+            {"y_new", "New Observed Y", OptionKind::Double, nullptr, 0, 0, false, {}, "Response to calibrate (empty = mean of Y)"},
             {"m_reps", "Replicates at New Y", OptionKind::Int, 1, 1, 1000, true, {}, "Number of replicate readings"},
             {"confidence", "Confidence Level (%)", OptionKind::Double, 95.0, 50.0, 99.9, true, {}, "CI level"}
         };
@@ -1209,28 +1104,32 @@ public:
         const double conf = req.option_double("confidence", 95.0);
         const double m_reps = static_cast<double>(std::max(1, req.option_int("m_reps", 1)));
 
-        Eigen::MatrixXd Xi = add_intercept(xy.X);
-        auto ols_res = fit_ols(Xi, xy.y, true);
-        if (!ols_res) return ols_res.error();
-        const auto& ols = ols_res.value();
+        auto fit_res = fit_lm(xy.X, xy.y);
+        if (!fit_res) return fit_res.error();
+        const LmFit& fit = fit_res.value();
+        const auto& ols = fit.ols;
+        if (fit.df_model == 0) {
+            return invalid_argument("CALIBRATE: " + xy.x_names[0] + " is constant, so there is no calibration line.");
+        }
         const double a = ols.beta(0);
         const double b = ols.beta(1);
-        const double y_new = req.options.contains("y_new") ? req.option_double("y_new", xy.y.mean()) : xy.y.mean();
+        const auto y_opt = optional_number(req, "y_new");
+        const double y_new = y_opt.value_or(xy.y.mean());
 
         const double xbar = xy.X.col(0).mean();
         const double sxx = (xy.X.col(0).array() - xbar).square().sum();
         const double tc = t_crit(conf, static_cast<double>(ols.df_error));
-        const double x_hat = (std::abs(b) > 1e-15) ? (y_new - a) / b : 0.0;
+        const double x_hat = b != 0.0 ? xbar + (y_new - xy.y.mean()) / b : kNaN;
 
         // Fieller's theorem inverse CI
-        const double g = (tc * tc * ols.mse) / std::max(b * b * sxx, 1e-15);
-        double lo = std::numeric_limits<double>::quiet_NaN();
-        double hi = std::numeric_limits<double>::quiet_NaN();
-        if (g < 1.0 && std::abs(b) > 1e-15) {
+        const double g = b != 0.0 ? (tc * tc * ols.mse) / (b * b * sxx) : std::numeric_limits<double>::infinity();
+        double lo = kNaN;
+        double hi = kNaN;
+        if (g < 1.0) {
             const double center = xbar + (x_hat - xbar) / (1.0 - g);
             const double rad = (tc * ols.rmse / (std::abs(b) * (1.0 - g))) *
                                std::sqrt((1.0 - g) * (1.0 / m_reps + 1.0 / static_cast<double>(ols.n)) +
-                                         (x_hat - xbar) * (x_hat - xbar) / std::max(sxx, 1e-15));
+                                         (x_hat - xbar) * (x_hat - xbar) / sxx);
             lo = center - rad;
             hi = center + rad;
         }
@@ -1241,6 +1140,7 @@ public:
         inv.headers = {"Observed Y", "Replicates (m)", "Estimated X", "Lower " + fmt_num(conf, 3) + "% CI",
                        "Upper " + fmt_num(conf, 3) + "% CI", "Fieller g"};
         inv.rows.push_back({y_new, static_cast<int64_t>(m_reps), x_hat, lo, hi, g});
+        if (!y_opt) inv.footnotes.push_back("No new response was given; the mean of " + xy.y_name + " is used.");
         if (g >= 1.0) inv.footnotes.push_back("Fieller g >= 1: slope is not significantly different from zero at this confidence level.");
 
         PlotSpec pl;
@@ -1277,7 +1177,7 @@ public:
         out.scalars["x_lower"] = lo;
         out.scalars["x_upper"] = hi;
         out.scalars["fieller_g"] = g;
-        out.tables.push_back(ols_coeff_table(ols, {"Intercept", "Slope"}, conf));
+        out.tables.push_back(lm_coeff_table(fit, {"Intercept", "Slope"}, conf));
         out.tables.push_back(std::move(inv));
         out.plots.push_back(std::move(pl));
         out.analysis_summary = out.title + ": X_hat = " + fmt_num(x_hat, 5) +
@@ -1294,7 +1194,7 @@ class RegselectProcedure final : public IProcedure {
 public:
     ProcedureMetadata metadata() const override {
         return make_meta("REGSELECT", "Regression Variable Selection", "Relate/Multiple Factors/Variable Selection",
-                         "Evaluates candidate predictor subsets via all-subsets (k <= 12) or stepwise forward/backward selection ranked by Adj-R², Mallows' Cp, AIC, and BIC.",
+                         "Evaluates candidate predictor subsets via all-subsets (k <= 12) or stepwise forward/backward selection ranked by Adj-R², Mallows' Cp, AIC, HQC, and SBIC.",
                          {"regression", "selection", "stepwise", "AIC", "BIC", "Cp"});
     }
     std::vector<InputFieldSpec> inputs() const override {
@@ -1308,7 +1208,7 @@ public:
             {"method", "Selection Method", OptionKind::Enum, "all_subsets", 0, 0, false,
              {"all_subsets", "forward", "backward"}, "Search strategy"},
             {"criterion", "Ranking Criterion", OptionKind::Enum, "bic", 0, 0, false,
-             {"adj_r2", "cp", "aic", "bic"}, "Criterion for best model"}
+             {"adj_r2", "cp", "aic", "hqc", "bic"}, "Criterion for best model (bic = Schwarz-Bayesian criterion SBIC)"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
@@ -1330,149 +1230,191 @@ public:
         const int n = static_cast<int>(xy.y.size());
         const std::string crit = to_lower_str(req.option_str("criterion", "bic"));
         std::string method = to_lower_str(req.option_str("method", "all_subsets"));
-        if (method == "all_subsets" && k > 12) method = "forward";
+        if (crit != "adj_r2" && crit != "cp" && crit != "aic" && crit != "hqc" && crit != "bic") {
+            return invalid_argument("REGSELECT: unknown criterion \"" + crit + "\".");
+        }
+        if (method != "all_subsets" && method != "forward" && method != "backward") {
+            return invalid_argument("REGSELECT: unknown method \"" + method + "\".");
+        }
+        ProcedureOutput out;
+        if (method == "all_subsets" && k > 12) {
+            method = "forward";
+            out.warnings.push_back("All subsets of " + std::to_string(k) + " predictors are too many to evaluate "
+                                   "(limit 12), so forward selection was used instead.");
+        }
 
-        // Full model MSE for Mallows' Cp
-        auto full_res = fit_ols(add_intercept(xy.X), xy.y, true);
-        if (!full_res) return full_res.error();
-        const double full_mse = std::max(full_res.value().mse, 1e-15);
+        // Rotating [1 X y] to triangular form keeps every residual sum of squares, so a subset
+        // costs a fit on k + 2 rows whatever the number of observations.
+        const double nd = static_cast<double>(n);
+        const Standardization sx = standardize_matrix(xy.X);
+        const Eigen::VectorXd yc = (xy.y.array() - xy.y.mean()).matrix();
+        const double sst = yc.squaredNorm();
+        if (!(sst > 1e-28 * xy.y.squaredNorm())) {
+            return invalid_argument("REGSELECT: " + xy.y_name + " is constant.");
+        }
+        Eigen::MatrixXd stacked(n, static_cast<Eigen::Index>(k) + 1);
+        stacked << sx.Z, yc / std::sqrt(sst);
+        const Eigen::HouseholderQR<Eigen::MatrixXd> qr(stacked);
+        const Eigen::Index m = std::min<Eigen::Index>(n, stacked.cols());
+        const Eigen::MatrixXd R = qr.matrixQR().topRows(m).triangularView<Eigen::Upper>();
 
         struct SubsetEval {
             std::vector<size_t> idx;
             std::string vars;
+            bool usable{false};  // no redundant predictor
             double r2{0.0};
             double adj_r2{0.0};
             double cp{0.0};
             double aic{0.0};
+            double hqc{0.0};
             double bic{0.0};
             double mse{0.0};
-            OlsResult ols;
         };
+        // Residual sum of squares as a fraction of the total, and the rank of the subset.
+        const auto residual_fraction = [&](const std::vector<size_t>& cols, Eigen::Index& rank) {
+            const Eigen::VectorXd target = R.col(static_cast<Eigen::Index>(k));
+            rank = 0;
+            if (cols.empty()) return 1.0;
+            Eigen::MatrixXd Xs(m, static_cast<Eigen::Index>(cols.size()));
+            for (size_t j = 0; j < cols.size(); ++j) {
+                Xs.col(static_cast<Eigen::Index>(j)) = R.col(static_cast<Eigen::Index>(cols[j]));
+            }
+            Eigen::ColPivHouseholderQR<Eigen::MatrixXd> sub;
+            sub.setThreshold(1e-9);
+            sub.compute(Xs);
+            rank = sub.rank();
+            return (target - Xs * sub.solve(target)).squaredNorm();
+        };
+        std::vector<size_t> every(k);
+        std::iota(every.begin(), every.end(), size_t{0});
+        Eigen::Index full_rank = 0;
+        const double full_fraction = residual_fraction(every, full_rank);
+        const double full_df = nd - static_cast<double>(full_rank) - 1.0;
+        const double full_mse = full_df > 0.0 && full_fraction > 1e-26 ? sst * full_fraction / full_df : kNaN;
+        if (crit == "cp" && std::isnan(full_mse)) {
+            return invalid_argument("REGSELECT: Mallows' Cp needs a positive error variance in the full model; "
+                                    "choose another criterion.");
+        }
 
-        auto eval_subset = [&](const std::vector<size_t>& cols) -> SubsetEval {
+        const auto eval_subset = [&](const std::vector<size_t>& cols) {
             SubsetEval se;
             se.idx = cols;
-            Eigen::MatrixXd Xs(n, static_cast<Eigen::Index>(cols.size() + 1));
-            Xs.col(0).setOnes();
             for (size_t j = 0; j < cols.size(); ++j) {
-                Xs.col(static_cast<Eigen::Index>(j + 1)) = xy.X.col(static_cast<Eigen::Index>(cols[j]));
                 if (j > 0) se.vars += ", ";
                 se.vars += xy.x_names[cols[j]];
             }
             if (cols.empty()) se.vars = "(Intercept Only)";
-            auto r = fit_ols(Xs, xy.y, true);
-            if (r) {
-                se.ols = r.value();
-                se.r2 = se.ols.r_squared;
-                se.adj_r2 = se.ols.adj_r_squared;
-                se.mse = se.ols.mse;
-                se.aic = se.ols.aic;
-                se.bic = se.ols.bic;
-                const double p_cnt = static_cast<double>(cols.size() + 1);
-                se.cp = se.ols.sse / full_mse - (static_cast<double>(n) - 2.0 * p_cnt);
-            }
+            Eigen::Index rank = 0;
+            const double fraction = residual_fraction(cols, rank);
+            const double c = static_cast<double>(cols.size() + 1);  // coefficients
+            const double df = nd - c;
+            se.usable = rank == static_cast<Eigen::Index>(cols.size()) && df > 0.0;
+            if (!se.usable) return se;
+            se.r2 = 1.0 - fraction;
+            se.adj_r2 = 1.0 - fraction * (nd - 1.0) / df;
+            se.mse = sst * fraction / df;
+            se.cp = sst * fraction / full_mse - (nd - 2.0 * c);
+            se.aic = std::log(se.mse) + 2.0 * c / nd;
+            se.hqc = std::log(se.mse) + 2.0 * c * std::log(std::log(nd)) / nd;
+            se.bic = std::log(se.mse) + c * std::log(nd) / nd;
             return se;
         };
 
-        auto score_of = [&](const SubsetEval& s) {
+        // Smaller is better for every score.
+        const auto score_of = [&](const SubsetEval& s) {
             if (crit == "adj_r2") return -s.adj_r2;
-            if (crit == "cp") return std::abs(s.cp - static_cast<double>(s.idx.size() + 1));
+            if (crit == "cp") return s.cp;
             if (crit == "aic") return s.aic;
+            if (crit == "hqc") return s.hqc;
             return s.bic;
         };
 
         std::vector<SubsetEval> evals;
+        const auto keep = [&](SubsetEval&& e) {
+            if (e.usable) evals.push_back(std::move(e));
+        };
         if (method == "all_subsets") {
             const uint32_t total = 1u << static_cast<uint32_t>(k);
-            for (uint32_t mask = 1; mask < total; ++mask) {
+            for (uint32_t mask = 0; mask < total; ++mask) {
+                if (mask % 64 == 0 && job.is_cancelled()) return cancelled_error();
                 std::vector<size_t> cols;
                 for (size_t j = 0; j < k; ++j) {
                     if (mask & (1u << static_cast<uint32_t>(j))) cols.push_back(j);
                 }
-                evals.push_back(eval_subset(cols));
-            }
-        } else if (method == "forward") {
-            std::vector<size_t> active;
-            std::vector<bool> used(k, false);
-            for (size_t step = 0; step < k; ++step) {
-                bool found = false;
-                SubsetEval best;
-                size_t best_j = 0;
-                for (size_t j = 0; j < k; ++j) {
-                    if (used[j]) continue;
-                    auto cand = active;
-                    cand.push_back(j);
-                    auto ev = eval_subset(cand);
-                    if (!found || score_of(ev) < score_of(best)) {
-                        best = std::move(ev);
-                        best_j = j;
-                        found = true;
-                    }
-                }
-                if (!found) break;
-                used[best_j] = true;
-                active.push_back(best_j);
-                evals.push_back(best);
+                keep(eval_subset(cols));
             }
         } else {
-            std::vector<size_t> active(k);
-            std::iota(active.begin(), active.end(), 0);
-            evals.push_back(eval_subset(active));
-            while (active.size() > 1) {
-                bool found = false;
+            // One variable at a time; every model on the path is a candidate for the best one.
+            const bool forward = method == "forward";
+            std::vector<size_t> active = forward ? std::vector<size_t>{} : every;
+            keep(eval_subset(active));
+            while (forward ? active.size() < k : !active.empty()) {
+                if (job.is_cancelled()) return cancelled_error();
                 SubsetEval best;
-                size_t drop_pos = 0;
-                for (size_t pos = 0; pos < active.size(); ++pos) {
+                std::vector<size_t> next;
+                for (size_t j = 0; j < k; ++j) {
                     auto cand = active;
-                    cand.erase(cand.begin() + static_cast<std::ptrdiff_t>(pos));
-                    auto ev = eval_subset(cand);
-                    if (!found || score_of(ev) < score_of(best)) {
+                    const auto at = std::find(cand.begin(), cand.end(), j);
+                    if (forward == (at != cand.end())) continue;
+                    if (forward) cand.push_back(j);
+                    else cand.erase(at);
+                    SubsetEval ev = eval_subset(cand);
+                    // From a redundant set, dropping any variable is a step forward.
+                    const bool better = next.empty() || (ev.usable && (!best.usable || score_of(ev) < score_of(best)));
+                    if (better && (ev.usable || !forward)) {
                         best = std::move(ev);
-                        drop_pos = pos;
-                        found = true;
+                        next = std::move(cand);
                     }
                 }
-                if (!found) break;
-                active.erase(active.begin() + static_cast<std::ptrdiff_t>(drop_pos));
-                evals.push_back(best);
+                if (next.empty() && !best.usable) break;
+                active = std::move(next);
+                keep(std::move(best));
             }
         }
+        if (evals.empty()) return invalid_argument("REGSELECT: no model could be fitted.");
 
-        std::sort(evals.begin(), evals.end(), [&](const SubsetEval& a, const SubsetEval& b) {
+        std::stable_sort(evals.begin(), evals.end(), [&](const SubsetEval& a, const SubsetEval& b) {
             return score_of(a) < score_of(b);
         });
 
         TableOutput st;
         st.key = "subsets";
         st.title = "Variable Selection Results (" + method + ", ranked by " + crit + ")";
-        st.headers = {"Rank", "# Vars", "Included Variables", "R² (%)", "Adj R² (%)", "Mallows Cp", "AIC", "BIC", "MSE"};
+        st.headers = {"Rank", "# Vars", "Included Variables", "R² (%)", "Adj R² (%)", "Mallows Cp", "AIC", "HQC", "SBIC", "MSE"};
         const size_t nshow = std::min<size_t>(evals.size(), 25);
         for (size_t i = 0; i < nshow; ++i) {
             const auto& e = evals[i];
             st.rows.push_back({static_cast<int64_t>(i + 1), static_cast<int64_t>(e.idx.size()),
-                               e.vars, 100.0 * e.r2, 100.0 * e.adj_r2, e.cp, e.aic, e.bic, e.mse});
+                               e.vars, 100.0 * e.r2, 100.0 * e.adj_r2, e.cp, e.aic, e.hqc, e.bic, e.mse});
         }
+        st.footnotes.push_back("AIC = ln(MSE) + 2c/n, HQC = ln(MSE) + 2c ln(ln(n))/n, SBIC = ln(MSE) + c ln(n)/n, with c "
+                               "coefficients including the constant.");
 
-        ProcedureOutput out;
         out.procedure_id = "REGSELECT";
         out.title = "Variable Selection — " + xy.y_name;
         out.tables.push_back(std::move(st));
-        if (!evals.empty()) {
-            const auto& best = evals.front();
-            std::vector<std::string> names = {"CONSTANT"};
-            for (size_t j : best.idx) names.push_back(xy.x_names[j]);
-            auto bt = ols_coeff_table(best.ols, names, 95.0);
-            bt.key = "best_model";
-            bt.title = "Best Model Coefficients (" + best.vars + ")";
-            out.tables.push_back(std::move(bt));
-            out.scalars["best_r_squared"] = best.r2;
-            out.scalars["best_adj_r_squared"] = best.adj_r2;
-            out.scalars["best_bic"] = best.bic;
-            out.scalars["best_aic"] = best.aic;
-            out.scalars["best_num_vars"] = static_cast<double>(best.idx.size());
-            out.analysis_summary = out.title + ": Best = {" + best.vars + "}, Adj R² = " +
-                                   fmt_num(100.0 * best.adj_r2, 4) + "%, BIC = " + fmt_num(best.bic, 4);
+        const auto& best = evals.front();
+        Eigen::MatrixXd Xb(n, static_cast<Eigen::Index>(best.idx.size()));
+        std::vector<std::string> names = {"CONSTANT"};
+        for (size_t j = 0; j < best.idx.size(); ++j) {
+            Xb.col(static_cast<Eigen::Index>(j)) = xy.X.col(static_cast<Eigen::Index>(best.idx[j]));
+            names.push_back(xy.x_names[best.idx[j]]);
         }
+        auto best_fit = fit_lm(Xb, xy.y);
+        if (!best_fit) return best_fit.error();
+        auto bt = lm_coeff_table(best_fit.value(), names, 95.0);
+        bt.key = "best_model";
+        bt.title = "Best Model Coefficients (" + best.vars + ")";
+        out.tables.push_back(std::move(bt));
+        out.scalars["best_r_squared"] = best.r2;
+        out.scalars["best_adj_r_squared"] = best.adj_r2;
+        out.scalars["best_cp"] = best.cp;
+        out.scalars["best_bic"] = best.bic;
+        out.scalars["best_aic"] = best.aic;
+        out.scalars["best_hqc"] = best.hqc;
+        out.scalars["best_num_vars"] = static_cast<double>(best.idx.size());
+        out.analysis_summary = out.title + ": Best = {" + best.vars + "}, Adj R² = " +
+                               fmt_num(100.0 * best.adj_r2, 4) + "%, SBIC = " + fmt_num(best.bic, 4);
         job.report_progress(1.0, "Done");
         return out;
     }
@@ -1496,9 +1438,9 @@ public:
     }
     std::vector<OptionSpec> options() const override {
         return {
-            {"lambda_max", "Max Lambda", OptionKind::Double, 10.0, 0.001, 10000.0, true, {}, "Maximum ridge parameter"},
+            {"lambda_max", "Max Lambda", OptionKind::Double, 1.0, 1e-6, 10000.0, true, {}, "Largest ridge parameter in the trace"},
             {"n_steps", "Grid Steps", OptionKind::Int, 21, 5, 101, true, {}, "Number of lambda values"},
-            {"lambda", "Selected Lambda (0 = GCV optimal)", OptionKind::Double, 0.0, 0.0, 10000.0, true, {}, "Specific lambda"}
+            {"lambda", "Selected Lambda (0 = GCV optimal)", OptionKind::Double, 0.0, 0.0, 10000.0, true, {}, "Added to the diagonal of the correlation matrix of the predictors"}
         };
     }
     std::vector<OutputPaneSpec> outputs() const override {
@@ -1522,29 +1464,36 @@ public:
         const auto& xy = xy_res.value();
         const Eigen::Index n = xy.y.size();
         const Eigen::Index k = xy.X.cols();
-        const double lmax = std::max(1e-4, req.option_double("lambda_max", 10.0));
+        const double lmax = std::max(1e-6, req.option_double("lambda_max", 1.0));
         const int nsteps = std::clamp(req.option_int("n_steps", 21), 5, 101);
         const double ymean = xy.y.mean();
         const Eigen::VectorXd yc = (xy.y.array() - ymean).matrix();
         const Standardization stdz = standardize_matrix(xy.X);
-        const Eigen::MatrixXd Z = stdz.Z;
-        const Eigen::MatrixXd ZtZ = Z.transpose() * Z;
-        const Eigen::VectorXd Zty = Z.transpose() * yc;
+        if (!stdz.constant.empty()) {
+            std::vector<std::string> names;
+            for (Eigen::Index j : stdz.constant) names.push_back(xy.x_names[static_cast<size_t>(j)]);
+            return invalid_argument("RIDGEREG: constant predictors cannot be used: " + join_names(names) + ".");
+        }
+        const Eigen::MatrixXd& Z = stdz.Z;
         const double sst = yc.squaredNorm();
-
-        // Build grid starting at 0, then log-spaced up to lmax
-        std::vector<double> lambdas;
-        lambdas.push_back(0.0);
-        for (int s = 1; s < nsteps; ++s) {
-            const double frac = static_cast<double>(s - 1) / static_cast<double>(std::max(1, nsteps - 2));
-            lambdas.push_back(1e-4 * std::pow(lmax / 1e-4, frac));
+        if (!(sst > 1e-28 * xy.y.squaredNorm())) {
+            return invalid_argument("RIDGEREG: " + xy.y_name + " is constant.");
         }
 
+        // The ridge parameter is added to the diagonal of the correlation matrix R = Z'Z/(n-1),
+        // so b = (R + lambda I)^-1 Z'y/(n-1). With Z/sqrt(n-1) = U S V', R has eigenvalues S^2.
+        const double root = std::sqrt(static_cast<double>(n - 1));
+        const Eigen::JacobiSVD<Eigen::MatrixXd> svd(Z / root, Eigen::ComputeThinU | Eigen::ComputeThinV);
+        const Eigen::VectorXd sv = svd.singularValues();
+        const Eigen::MatrixXd& V = svd.matrixV();
+        const Eigen::VectorXd uy = svd.matrixU().transpose() * yc / root;
+        const bool singular = sv.size() < k || !(sv(sv.size() - 1) > 1e-9 * sv(0));
+
+        ProcedureOutput out;
+        std::vector<double> lambdas, r2s;
+        std::vector<Eigen::VectorXd> std_betas, vifs_all;
         double best_gcv = std::numeric_limits<double>::infinity();
         size_t best_idx = 0;
-        std::vector<Eigen::VectorXd> std_betas(lambdas.size());
-        std::vector<double> r2s(lambdas.size()), gcvs(lambdas.size()), dfs(lambdas.size());
-        std::vector<Eigen::VectorXd> vifs_all(lambdas.size());
 
         TableOutput trace;
         trace.key = "trace";
@@ -1552,50 +1501,44 @@ public:
         trace.headers = {"Lambda", "df(eff)", "R² (%)", "GCV", "Max VIF"};
         for (Eigen::Index j = 0; j < k; ++j) trace.headers.push_back("beta*_" + xy.x_names[static_cast<size_t>(j)]);
 
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(ZtZ);
-        const Eigen::VectorXd evals = es.eigenvalues().cwiseMax(0.0);
-
-        for (size_t i = 0; i < lambdas.size(); ++i) {
-            const double lam = lambdas[i];
-            Eigen::MatrixXd A = ZtZ + lam * Eigen::MatrixXd::Identity(k, k);
-            Eigen::MatrixXd Ainv = A.ldlt().solve(Eigen::MatrixXd::Identity(k, k));
-            Eigen::VectorXd bz = Ainv * Zty;
-            std_betas[i] = bz;
-            const Eigen::VectorXd resid = yc - Z * bz;
-            const double sse = resid.squaredNorm();
-            r2s[i] = sst > 0.0 ? std::clamp(1.0 - sse / sst, 0.0, 1.0) : 0.0;
-            double edf = 0.0;
-            for (Eigen::Index j = 0; j < k; ++j) {
-                edf += evals(j) / (evals(j) + lam);
-            }
-            dfs[i] = edf;
-            const double denom = std::max(1.0 - (edf + 1.0) / static_cast<double>(n), 1e-6);
-            gcvs[i] = (sse / static_cast<double>(n)) / (denom * denom);
-            if (gcvs[i] < best_gcv) { best_gcv = gcvs[i]; best_idx = i; }
-
-            // Generalized VIF for ridge: diag( (Z'Z + lam I)^-1 (Z'Z) (Z'Z + lam I)^-1 ) * (n-1)
-            Eigen::MatrixXd Vmat = Ainv * ZtZ * Ainv * static_cast<double>(std::max<Eigen::Index>(1, n - 1));
-            vifs_all[i] = Vmat.diagonal().cwiseMax(0.0);
-
-            std::vector<CellValue> row = {lam, edf, 100.0 * r2s[i], gcvs[i], vifs_all[i].maxCoeff()};
+        const auto solve_at = [&](double lam, bool in_trace) {
+            const Eigen::ArrayXd s2 = sv.array().square();
+            const Eigen::VectorXd shrink = (sv.array() / (s2 + lam)).matrix();
+            const Eigen::VectorXd bz = V * shrink.cwiseProduct(uy);
+            // Diagonal of (R + lambda I)^-1 R (R + lambda I)^-1.
+            const Eigen::VectorXd vif = V.array().square().matrix() * shrink.cwiseAbs2();
+            const double sse = (yc - Z * bz).squaredNorm();
+            const double edf = (s2 / (s2 + lam)).sum();
+            const double slack = 1.0 - (edf + 1.0) / static_cast<double>(n);
+            const double gcv = slack > 1e-10 ? (sse / static_cast<double>(n)) / (slack * slack) : kNaN;
+            lambdas.push_back(lam);
+            std_betas.push_back(bz);
+            vifs_all.push_back(vif);
+            r2s.push_back((Z * bz).dot(yc) / sst);  // explained share b'X'y / y'y, as in the specification
+            if (!in_trace) return;
+            if (gcv < best_gcv) { best_gcv = gcv; best_idx = lambdas.size() - 1; }
+            std::vector<CellValue> row = {lam, edf, 100.0 * r2s.back(), gcv, vif.maxCoeff()};
             for (Eigen::Index j = 0; j < k; ++j) row.push_back(bz(j));
             trace.rows.push_back(std::move(row));
+        };
+        // Grid: 0, then log-spaced up to the maximum.
+        if (singular) {
+            out.warnings.push_back("The predictors are linearly dependent, so there is no solution for lambda = 0; "
+                                   "the trace starts at the smallest positive value.");
+        } else {
+            solve_at(0.0, true);
         }
+        for (int s = 1; s < nsteps; ++s) {
+            const double frac = static_cast<double>(s - 1) / static_cast<double>(nsteps - 2);
+            solve_at(lmax * std::pow(10.0, -5.0 * (1.0 - frac)), true);
+        }
+        const size_t trace_size = lambdas.size();
 
         const double req_lam = req.option_double("lambda", 0.0);
         size_t sel_idx = best_idx;
         if (req_lam > 0.0) {
-            auto r = fit_ridge(add_intercept(Z), xy.y, req_lam, true);
-            if (r) {
-                lambdas.push_back(req_lam);
-                std_betas.push_back(r.value().tail(k));
-                const Eigen::VectorXd resid = yc - Z * r.value().tail(k);
-                r2s.push_back(sst > 0.0 ? std::clamp(1.0 - resid.squaredNorm() / sst, 0.0, 1.0) : 0.0);
-                Eigen::MatrixXd A = ZtZ + req_lam * Eigen::MatrixXd::Identity(k, k);
-                Eigen::MatrixXd Ainv = A.ldlt().solve(Eigen::MatrixXd::Identity(k, k));
-                vifs_all.push_back((Ainv * ZtZ * Ainv * static_cast<double>(std::max<Eigen::Index>(1, n - 1))).diagonal().cwiseMax(0.0));
-                sel_idx = lambdas.size() - 1;
-            }
+            solve_at(req_lam, false);
+            sel_idx = lambdas.size() - 1;
         }
 
         const Eigen::VectorXd bz = std_betas[sel_idx];
@@ -1629,14 +1572,13 @@ public:
             s.kind = PlotKind::Line;
             s.show_line = true;
             s.show_markers = false;
-            for (int i = 0; i < nsteps; ++i) {
-                s.x.push_back(lambdas[static_cast<size_t>(i)]);
-                s.y.push_back(std_betas[static_cast<size_t>(i)](j));
+            for (size_t i = 0; i < trace_size; ++i) {
+                s.x.push_back(lambdas[i]);
+                s.y.push_back(std_betas[i](j));
             }
             tp.series.push_back(std::move(s));
         }
 
-        ProcedureOutput out;
         out.procedure_id = "RIDGEREG";
         out.title = "Ridge Regression — " + xy.y_name;
         out.scalars["optimal_lambda"] = lambdas[best_idx];
@@ -1697,43 +1639,54 @@ public:
         const auto& xy = xy_res.value();
         const Eigen::Index n = xy.y.size();
         const Eigen::Index p = xy.X.cols();
-        const Eigen::Index A = std::clamp<Eigen::Index>(
+        const Eigen::Index wanted = std::clamp<Eigen::Index>(
             req.option_int("n_components", 2), 1, std::min(p, n - 1));
 
         const Standardization sx = standardize_matrix(xy.X);
         const double ymean = xy.y.mean();
         const Eigen::VectorXd yc = (xy.y.array() - ymean).matrix();
-        const double ysd = std::sqrt(std::max(yc.squaredNorm() / static_cast<double>(std::max<Eigen::Index>(1, n - 1)), 1e-15));
+        if (!(yc.squaredNorm() > 1e-28 * xy.y.squaredNorm())) {
+            return invalid_argument("PLS: " + xy.y_name + " is constant, so there is nothing to explain.");
+        }
+        const double ysd = std::sqrt(yc.squaredNorm() / static_cast<double>(n - 1));
         Eigen::MatrixXd E = sx.Z;
         Eigen::VectorXd f = yc / ysd;
-        const double ssX0 = std::max(E.squaredNorm(), 1e-15);
-        const double ssY0 = std::max(f.squaredNorm(), 1e-15);
+        const double ssX0 = E.squaredNorm();
+        const double ssY0 = f.squaredNorm();
+        if (!(ssX0 > 0.0)) return invalid_argument("PLS: every predictor is constant.");
 
-        Eigen::MatrixXd W(p, A), P(p, A), T(n, A);
-        Eigen::VectorXd q(A);
-        std::vector<double> r2x(static_cast<size_t>(A)), r2y(static_cast<size_t>(A));
+        Eigen::MatrixXd W = Eigen::MatrixXd::Zero(p, wanted);
+        Eigen::MatrixXd P = Eigen::MatrixXd::Zero(p, wanted);
+        Eigen::VectorXd q = Eigen::VectorXd::Zero(wanted);
+        std::vector<double> r2x, r2y;
 
-        for (Eigen::Index a = 0; a < A; ++a) {
+        // Stops when X or Y is used up: the remaining covariance is rounding error.
+        Eigen::Index A = 0;
+        for (; A < wanted; ++A) {
+            const Eigen::Index a = A;
             Eigen::VectorXd w = E.transpose() * f;
-            if (w.norm() < 1e-15) break;
+            if (!(w.norm() > 1e-10 * std::sqrt(ssX0 * ssY0))) break;
             w.normalize();
             Eigen::VectorXd t = E * w;
-            const double ttt = std::max(t.squaredNorm(), 1e-15);
+            const double ttt = t.squaredNorm();
             Eigen::VectorXd pa = (E.transpose() * t) / ttt;
             const double qa = f.dot(t) / ttt;
             E -= t * pa.transpose();
             f -= t * qa;
             W.col(a) = w;
             P.col(a) = pa;
-            T.col(a) = t;
             q(a) = qa;
-            r2x[static_cast<size_t>(a)] = std::clamp(1.0 - E.squaredNorm() / ssX0, 0.0, 1.0);
-            r2y[static_cast<size_t>(a)] = std::clamp(1.0 - f.squaredNorm() / ssY0, 0.0, 1.0);
+            r2x.push_back(std::clamp(1.0 - E.squaredNorm() / ssX0, 0.0, 1.0));
+            r2y.push_back(std::clamp(1.0 - f.squaredNorm() / ssY0, 0.0, 1.0));
         }
+        if (A == 0) return invalid_argument("PLS: " + xy.y_name + " is uncorrelated with every predictor.");
+        W.conservativeResize(Eigen::NoChange, A);
+        P.conservativeResize(Eigen::NoChange, A);
+        q.conservativeResize(A);
 
         // B_std = W (P' W)^-1 q
         Eigen::MatrixXd PtW = P.transpose() * W;
-        Eigen::VectorXd b_std = W * pseudoinverse(PtW) * q;
+        Eigen::VectorXd b_std = W * PtW.partialPivLu().solve(q);
         Eigen::VectorXd b_orig(p);
         double intercept = ymean;
         for (Eigen::Index j = 0; j < p; ++j) {
@@ -1750,7 +1703,7 @@ public:
             ssy(a) = std::max(0.0, r2y[static_cast<size_t>(a)] - prev_r2y);
             prev_r2y = r2y[static_cast<size_t>(a)];
         }
-        const double total_ssy = std::max(ssy.sum(), 1e-15);
+        const double total_ssy = ssy.sum();
         Eigen::VectorXd vip = Eigen::VectorXd::Zero(p);
         for (Eigen::Index j = 0; j < p; ++j) {
             double num = 0.0;
@@ -1798,6 +1751,17 @@ public:
         ProcedureOutput out;
         out.procedure_id = "PLS";
         out.title = "Partial Least Squares — " + xy.y_name;
+        const Eigen::Index asked = req.option_int("n_components", 2);
+        if (A < asked) {
+            out.warnings.push_back("Only " + std::to_string(A) + " of the " + std::to_string(asked) +
+                                   " requested components exist: they already carry all the information in the "
+                                   "predictors about " + xy.y_name + ".");
+        }
+        if (!sx.constant.empty()) {
+            std::vector<std::string> names;
+            for (Eigen::Index j : sx.constant) names.push_back(xy.x_names[static_cast<size_t>(j)]);
+            out.warnings.push_back("Constant predictors have no effect: " + join_names(names) + ".");
+        }
         out.scalars["r2x"] = r2x.back();
         out.scalars["r2y"] = r2y.back();
         out.scalars["n_components"] = static_cast<double>(A);
@@ -1852,17 +1816,30 @@ public:
         const Eigen::VectorXd y = xy.y;
         const double mx = x.mean();
         const double my = y.mean();
-        const double sd_delta = std::sqrt(delta);
+        const Eigen::VectorXd dx = (x.array() - mx).matrix();
+        const Eigen::VectorXd dy = (y.array() - my).matrix();
+        const double sxx = dx.squaredNorm();
+        const double sxy = dx.dot(dy);
+        const double syy = dy.squaredNorm();
+        if (!(sxx > 1e-26 * x.squaredNorm())) {
+            return invalid_argument("ORTHOREG: " + xy.x_names[0] + " is constant, so the fitted line is vertical and has no slope.");
+        }
 
-        // Weighted SVD for Deming regression: minimize sum (dy/sqrt(delta))^2 + dx^2
-        Eigen::MatrixXd M(x.size(), 2);
-        M.col(0) = x.array() - mx;
-        M.col(1) = (y.array() - my) / sd_delta;
-        Eigen::JacobiSVD<Eigen::MatrixXd> svd(M, Eigen::ComputeFullV);
-        const Eigen::Vector2d v_min = svd.matrixV().col(1);
-        const double slope = (std::abs(v_min(1)) > 1e-12) ? (-v_min(0) / v_min(1)) * sd_delta : 0.0;
+        // Minimizes sum((dy - b dx)^2) / (delta + b^2). The root is written in the form without
+        // cancellation for each sign of syy - delta sxx.
+        const double diff = syy - delta * sxx;
+        const double root = std::hypot(diff, 2.0 * std::sqrt(delta) * sxy);
+        double slope = 0.0;
+        if (diff <= 0.0) {
+            if (root > 0.0) slope = 2.0 * delta * sxy / (root - diff);
+        } else if (std::abs(sxy) > 1e-14 * std::sqrt(sxx * syy)) {
+            slope = (diff + root) / (2.0 * sxy);
+        } else {
+            return invalid_argument("ORTHOREG: " + xy.y_name + " and " + xy.x_names[0] +
+                                    " are uncorrelated and the fitted line is vertical, so it has no slope.");
+        }
         const double intercept = my - slope * mx;
-        const double perp_sse = svd.singularValues()(1) * svd.singularValues()(1);
+        const double perp_sse = (dy - slope * dx).squaredNorm() / (delta + slope * slope);
 
         TableOutput t;
         t.key = "coefficients";
@@ -1911,268 +1888,18 @@ public:
     }
 };
 
-// =============================================================================
-// 11. PIECEWISE — Segmented / Piecewise Linear Regression
-// =============================================================================
-class PiecewiseProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return make_meta("PIECEWISE", "Piecewise Linear Regression", "Relate/One Factor/Piecewise Linear Regression",
-                         "Fits a continuous two-segment linear model with optimal breakpoint (knot) selected by SSE minimization.",
-                         {"piecewise", "segmented", "knot", "changepoint"});
-    }
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Y", "Dependent Variable", InputKind::NumericColumn, true, "Response", ""},
-            {"X", "Independent Variable", InputKind::NumericColumn, true, "Predictor", ""}
-        };
-    }
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"knot", "Fixed Knot (blank/NaN = auto)", OptionKind::Double, 0.0, 0, 0, false, {}, "Breakpoint location"}
-        };
-    }
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"coefficients", "Piecewise Coefficients", OutputKind::Table, true, {}},
-            {"fitted_plot", "Segmented Fit Plot", OutputKind::Plot, true, {}}
-        };
-    }
-
-    st::core::Result<ProcedureOutput> run(
-        const st::model::DataBook& db,
-        const ProcedureRequest& req,
-        st::core::JobContext& job) const override {
-        auto xy_res = extract_xy(db, req, "Y", {req.input_str("X")}, 6);
-        if (!xy_res) return xy_res.error();
-        const auto& xy = xy_res.value();
-        const Eigen::VectorXd x = xy.X.col(0);
-        const Eigen::Index n = x.size();
-
-        auto fit_knot = [&](double k) {
-            Eigen::MatrixXd Xd(n, 3);
-            Xd.col(0).setOnes();
-            Xd.col(1) = x;
-            Xd.col(2) = (x.array() - k).cwiseMax(0.0).matrix();
-            return fit_ols(Xd, xy.y, true);
-        };
-
-        auto sse_at = [&](double k) -> double {
-            auto r = fit_knot(k);
-            return r ? r.value().sse : 1e300;
-        };
-
-        std::vector<double> xs = eigen_to_vec(x);
-        std::sort(xs.begin(), xs.end());
-        const double a = xs[static_cast<size_t>(0.1 * static_cast<double>(xs.size()))];
-        const double b = xs[static_cast<size_t>(0.9 * static_cast<double>(xs.size() - 1))];
-
-        double best_knot = 0.5 * (a + b);
-        if (req.options.contains("knot") && req.options["knot"].is_number() &&
-            req.option_double("knot", 0.0) != 0.0) {
-            best_knot = req.option_double("knot", best_knot);
-        } else {
-            // Coarse grid + Brent refine
-            double best_sse = 1e300;
-            double lo_b = a, hi_b = b;
-            const int G = 30;
-            for (int i = 0; i <= G; ++i) {
-                const double g = a + (b - a) * static_cast<double>(i) / static_cast<double>(G);
-                const double s = sse_at(g);
-                if (s < best_sse) {
-                    best_sse = s;
-                    best_knot = g;
-                    lo_b = std::max(a, g - (b - a) / static_cast<double>(G));
-                    hi_b = std::min(b, g + (b - a) / static_cast<double>(G));
-                }
-            }
-            auto opt = minimize_1d(sse_at, lo_b, hi_b, 1e-6, 100);
-            if (!opt.x.empty()) best_knot = opt.x[0];
-        }
-
-        auto ols_res = fit_knot(best_knot);
-        if (!ols_res) return ols_res.error();
-        const auto& ols = ols_res.value();
-
-        ProcedureOutput out;
-        out.procedure_id = "PIECEWISE";
-        out.title = "Piecewise Linear Regression — " + xy.y_name;
-        out.scalars["knot"] = best_knot;
-        out.scalars["r_squared"] = ols.r_squared;
-        out.scalars["slope_1"] = ols.beta(1);
-        out.scalars["slope_2"] = ols.beta(1) + ols.beta(2);
-        out.scalars["rmse"] = ols.rmse;
-
-        auto ct = ols_coeff_table(ols, {"Intercept", "Slope (X <= knot)", "Slope Change (X > knot)"}, 95.0);
-        ct.footnotes.push_back("Estimated breakpoint (knot) = " + fmt_num(best_knot, 5) +
-                               " | Second-segment slope = " + fmt_num(ols.beta(1) + ols.beta(2), 5));
-        out.tables.push_back(std::move(ct));
-        out.tables.push_back(ols_summary_table(ols));
-
-        PlotSpec pl;
-        pl.key = "fitted_plot";
-        pl.title = out.title;
-        pl.kind = PlotKind::Scatter;
-        pl.x_label = xy.x_names[0];
-        pl.y_label = xy.y_name;
-        PlotSeries pts;
-        pts.name = "Observed";
-        pts.kind = PlotKind::Scatter;
-        pts.x = eigen_to_vec(x);
-        pts.y = eigen_to_vec(xy.y);
-        PlotSeries seg;
-        seg.name = "Piecewise Fit";
-        seg.kind = PlotKind::Line;
-        const double xmin = xs.front();
-        const double xmax = xs.back();
-        seg.x = {xmin, best_knot, xmax};
-        seg.y = {ols.beta(0) + ols.beta(1) * xmin,
-                 ols.beta(0) + ols.beta(1) * best_knot,
-                 ols.beta(0) + ols.beta(1) * xmax + ols.beta(2) * std::max(0.0, xmax - best_knot)};
-        seg.show_line = true;
-        seg.show_markers = false;
-        pl.series.push_back(std::move(pts));
-        pl.series.push_back(std::move(seg));
-        pl.ref_lines.push_back({false, best_knot, "Knot", "#DC2626", "dash"});
-        out.plots.push_back(std::move(pl));
-        out.analysis_summary = out.title + ": knot = " + fmt_num(best_knot, 4) +
-                               ", R² = " + fmt_num(100.0 * ols.r_squared, 4) + "%";
-        job.report_progress(1.0, "Done");
-        return out;
-    }
-};
-
-// =============================================================================
-// 12. QUANTILEREG — Quantile Regression via IRLS
-// =============================================================================
-class QuantileregProcedure final : public IProcedure {
-public:
-    ProcedureMetadata metadata() const override {
-        return make_meta("QUANTILEREG", "Quantile Regression", "Relate/Multiple Factors/Quantile Regression",
-                         "Estimates conditional quantile regression parameters for quantile tau in (0, 1) using smoothed IRLS.",
-                         {"quantile", "median", "L1", "robust regression"});
-    }
-    std::vector<InputFieldSpec> inputs() const override {
-        return {
-            {"Y", "Dependent Variable", InputKind::NumericColumn, true, "Response", ""},
-            {"X", "Independent Variables", InputKind::NumericColumnList, true, "Predictors", ""}
-        };
-    }
-    std::vector<OptionSpec> options() const override {
-        return {
-            {"tau", "Quantile (tau)", OptionKind::Double, 0.5, 0.01, 0.99, true, {}, "0.5 = median regression"}
-        };
-    }
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {
-            {"coefficients", "Quantile Regression Coefficients", OutputKind::Table, true, {}},
-            {"summary", "Model Summary", OutputKind::Table, true, {}}
-        };
-    }
-    std::vector<SaveItemSpec> save_items() const override {
-        return {{"fitted", "Fitted Values", "QREG_FITTED", "Predicted quantile"}};
-    }
-
-    st::core::Result<ProcedureOutput> run(
-        const st::model::DataBook& db,
-        const ProcedureRequest& req,
-        st::core::JobContext& job) const override {
-        const auto x_list = req.input_list("X");
-        auto xy_res = extract_xy(db, req, "Y", x_list, x_list.size() + 2);
-        if (!xy_res) return xy_res.error();
-        const auto& xy = xy_res.value();
-        const double tau = std::clamp(req.option_double("tau", 0.5), 0.01, 0.99);
-        const Eigen::MatrixXd Xi = add_intercept(xy.X);
-        const Eigen::Index n = Xi.rows();
-        const Eigen::Index p = Xi.cols();
-
-        auto ols0 = fit_ols(Xi, xy.y, true);
-        if (!ols0) return ols0.error();
-        Eigen::VectorXd beta = ols0.value().beta;
-        const double eps = 1e-6 * std::max(1.0, ols0.value().rmse);
-
-        for (int iter = 0; iter < 60; ++iter) {
-            Eigen::VectorXd r = xy.y - Xi * beta;
-            Eigen::VectorXd w(n);
-            for (Eigen::Index i = 0; i < n; ++i) {
-                const double wt = (r(i) >= 0.0) ? tau : (1.0 - tau);
-                w(i) = wt / std::max(std::abs(r(i)), eps);
-            }
-            auto wr = fit_ols(Xi, xy.y, true, w);
-            if (!wr) break;
-            const double diff = (wr.value().beta - beta).norm();
-            beta = wr.value().beta;
-            if (diff < 1e-7) break;
-        }
-
-        const Eigen::VectorXd fitted = Xi * beta;
-        const Eigen::VectorXd resid = xy.y - fitted;
-        auto check_loss = [&](const Eigen::VectorXd& e) {
-            double s = 0.0;
-            for (Eigen::Index i = 0; i < e.size(); ++i) {
-                s += e(i) * (tau - (e(i) < 0.0 ? 1.0 : 0.0));
-            }
-            return s;
-        };
-        const double loss_fit = check_loss(resid);
-        std::vector<double> ys = eigen_to_vec(xy.y);
-        const double qy = percentile_sorted(clean_and_sort(ys), 100.0 * tau);
-        const Eigen::VectorXd y_centered_q = (xy.y.array() - qy).matrix();
-        const double loss_null = check_loss(y_centered_q);
-        const double pseudo_r1 = (loss_null > 1e-15) ? std::clamp(1.0 - loss_fit / loss_null, 0.0, 1.0) : 0.0;
-
-        TableOutput ct;
-        ct.key = "coefficients";
-        ct.title = "Quantile Regression Coefficients (tau = " + fmt_num(tau, 3) + ")";
-        ct.headers = {"Parameter", "Estimate"};
-        ct.rows.push_back({"CONSTANT", beta(0)});
-        for (Eigen::Index j = 1; j < p; ++j) {
-            ct.rows.push_back({xy.x_names[static_cast<size_t>(j - 1)], beta(j)});
-        }
-
-        TableOutput sm;
-        sm.key = "summary";
-        sm.title = "Quantile Model Summary";
-        sm.headers = {"Statistic", "Value"};
-        sm.rows = {
-            {"Quantile (tau)", tau},
-            {"Check Loss (Model)", loss_fit},
-            {"Check Loss (Null)", loss_null},
-            {"Pseudo R1 (Koenker-Machado)", pseudo_r1},
-            {"Observations", static_cast<int64_t>(n)}
-        };
-
-        ProcedureOutput out;
-        out.procedure_id = "QUANTILEREG";
-        out.title = "Quantile Regression (tau = " + fmt_num(tau, 3) + ") — " + xy.y_name;
-        out.scalars["tau"] = tau;
-        out.scalars["pseudo_r1"] = pseudo_r1;
-        out.scalars["check_loss"] = loss_fit;
-        for (Eigen::Index j = 0; j < p; ++j) out.scalars["beta_" + std::to_string(j)] = beta(j);
-        out.tables.push_back(std::move(ct));
-        out.tables.push_back(std::move(sm));
-        out.saveable_columns.push_back(make_saved_numeric("fitted", "QREG_FITTED", xy.max_rows, xy.rows, eigen_to_vec(fitted)));
-        out.analysis_summary = out.title + ": Pseudo R1 = " + fmt_num(pseudo_r1, 4);
-        job.report_progress(1.0, "Done");
-        return out;
-    }
-};
-
 }  // namespace
 
 void register_regression_procedures(ProcedureRegistry& registry) {
     registry.register_procedure(std::make_shared<SregProcedure>());
     registry.register_procedure(std::make_shared<MregProcedure>());
     registry.register_procedure(std::make_shared<PolyregProcedure>());
-    registry.register_procedure(std::make_shared<NonlinregProcedure>());
     registry.register_procedure(std::make_shared<CompareregProcedure>());
     registry.register_procedure(std::make_shared<CalibrateProcedure>());
     registry.register_procedure(std::make_shared<RegselectProcedure>());
     registry.register_procedure(std::make_shared<RidgeregProcedure>());
     registry.register_procedure(std::make_shared<PlsProcedure>());
     registry.register_procedure(std::make_shared<OrthoregProcedure>());
-    registry.register_procedure(std::make_shared<PiecewiseProcedure>());
-    registry.register_procedure(std::make_shared<QuantileregProcedure>());
 }
 
 }  // namespace st::proc::relate

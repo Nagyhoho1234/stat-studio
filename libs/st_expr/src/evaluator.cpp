@@ -1,5 +1,7 @@
 #include "st/expr/evaluator.hpp"
 
+#include "value.hpp"
+
 #include "st/math/descriptive.hpp"
 #include "st/math/distributions.hpp"
 
@@ -23,221 +25,21 @@ namespace st::expr {
 
 namespace {
 
-constexpr int kMaxRecursionDepth = 256;
-constexpr std::size_t kMaxGeneratedRows = 1'000'000;
+using namespace detail;
 
-[[nodiscard]] constexpr double qnan() noexcept {
-    return std::numeric_limits<double>::quiet_NaN();
-}
-
-[[nodiscard]] bool is_missing(double v) noexcept {
-    return st::core::is_nodata(v);
-}
-
-[[nodiscard]] double normalize_num(double v) noexcept {
-    return st::core::is_nodata(v) ? qnan() : v;
-}
-
-[[nodiscard]] double sanitize_finite(double v) noexcept {
-    return (st::core::is_nodata(v) || !std::isfinite(v)) ? qnan() : v;
-}
-
-[[nodiscard]] std::string to_upper_ascii(std::string_view sv) {
-    std::string out;
-    out.reserve(sv.size());
-    for (char ch : sv) {
-        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
+// Nesting levels (parentheses, function calls, chained unary signs). Long flat
+// chains such as a+b+c+... are not nested: they are evaluated iteratively.
+constexpr int kMaxNesting = 128;
+constexpr std::size_t kMaxExpressionLength = 1'000'000;
 
 [[nodiscard]] bool is_ident_start(char ch) noexcept {
     const auto u = static_cast<unsigned char>(ch);
-    return std::isalpha(u) != 0 || ch == '_';
+    return u >= 0x80 || std::isalpha(u) != 0 || ch == '_';  // bytes >= 0x80: UTF-8 letters
 }
 
 [[nodiscard]] bool is_ident_part(char ch) noexcept {
     const auto u = static_cast<unsigned char>(ch);
-    return std::isalnum(u) != 0 || ch == '_';
-}
-
-[[nodiscard]] st::core::Error parse_err(std::string msg) {
-    return st::core::make_error(st::core::ErrorCode::ParseError, std::move(msg));
-}
-
-[[nodiscard]] st::core::Error arg_err(std::string msg) {
-    return st::core::make_error(st::core::ErrorCode::InvalidArgument, std::move(msg));
-}
-
-// =============================================================================
-//  Runtime Value (scalar or vector, numeric or text)
-// =============================================================================
-
-struct Value {
-    enum class Kind : uint8_t { Numeric, Text };
-
-    Kind kind{Kind::Numeric};
-    bool is_scalar{true};
-    std::vector<double> num;
-    std::vector<std::string> text;
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        return kind == Kind::Numeric ? num.size() : text.size();
-    }
-
-    static Value make_scalar_num(double v) {
-        Value out;
-        out.kind = Kind::Numeric;
-        out.is_scalar = true;
-        out.num = {normalize_num(v)};
-        return out;
-    }
-
-    static Value make_vec_num(std::vector<double> vals) {
-        Value out;
-        out.kind = Kind::Numeric;
-        out.is_scalar = false;
-        for (double& v : vals) {
-            if (v == st::core::kNoDataValue) v = qnan();
-        }
-        out.num = std::move(vals);
-        return out;
-    }
-
-    static Value make_scalar_text(std::string s) {
-        Value out;
-        out.kind = Kind::Text;
-        out.is_scalar = true;
-        out.text = {std::move(s)};
-        return out;
-    }
-
-    static Value make_vec_text(std::vector<std::string> vals) {
-        Value out;
-        out.kind = Kind::Text;
-        out.is_scalar = false;
-        out.text = std::move(vals);
-        return out;
-    }
-
-    [[nodiscard]] double num_at(std::size_t i) const noexcept {
-        if (num.empty()) return qnan();
-        return is_scalar ? num[0] : num[i];
-    }
-
-    [[nodiscard]] const std::string& text_at(std::size_t i) const noexcept {
-        return is_scalar ? text[0] : text[i];
-    }
-};
-
-// Compute broadcast output length and whether result is scalar.
-[[nodiscard]] st::core::Result<std::pair<std::size_t, bool>> broadcast_shape(
-    const Value& a, const Value& b, std::string_view op_name) {
-    if (a.is_scalar && b.is_scalar) {
-        return std::pair<std::size_t, bool>{1, true};
-    }
-    if (a.is_scalar) {
-        return std::pair<std::size_t, bool>{b.size(), false};
-    }
-    if (b.is_scalar) {
-        return std::pair<std::size_t, bool>{a.size(), false};
-    }
-    if (a.size() != b.size()) {
-        return arg_err("Vector length mismatch for '" + std::string(op_name) + "': " +
-                       std::to_string(a.size()) + " vs " + std::to_string(b.size()));
-    }
-    return std::pair<std::size_t, bool>{a.size(), false};
-}
-
-[[nodiscard]] st::core::Result<std::pair<std::size_t, bool>> broadcast_shape_many(
-    const std::vector<Value>& args, std::string_view op_name) {
-    bool all_scalar = true;
-    std::size_t vec_len = 0;
-    for (const auto& a : args) {
-        if (!a.is_scalar) {
-            if (all_scalar) {
-                all_scalar = false;
-                vec_len = a.size();
-            } else if (a.size() != vec_len) {
-                return arg_err("Vector length mismatch in " + std::string(op_name) + ": " +
-                               std::to_string(vec_len) + " vs " + std::to_string(a.size()));
-            }
-        }
-    }
-    return std::pair<std::size_t, bool>{all_scalar ? 1 : vec_len, all_scalar};
-}
-
-[[nodiscard]] st::core::Result<double> require_scalar_num(const Value& v, std::string_view desc) {
-    if (v.kind != Value::Kind::Numeric) {
-        return arg_err(std::string(desc) + " must be numeric");
-    }
-    if (!v.is_scalar && v.size() != 1) {
-        return arg_err(std::string(desc) + " must be a scalar value");
-    }
-    if (v.num.empty()) {
-        return arg_err(std::string(desc) + " is empty");
-    }
-    return v.num[0];
-}
-
-[[nodiscard]] st::core::Result<std::size_t> require_nonneg_int(const Value& v, std::string_view desc) {
-    auto s = require_scalar_num(v, desc);
-    if (!s) return s.error();
-    if (!st::core::is_finite_data(*s)) {
-        return arg_err(std::string(desc) + " must be finite");
-    }
-    if (*s < 0.0) {
-        return arg_err(std::string(desc) + " must be non-negative");
-    }
-    if (*s > static_cast<double>(kMaxGeneratedRows)) {
-        return arg_err(std::string(desc) + " exceeds maximum allowed size");
-    }
-    return static_cast<std::size_t>(std::llround(*s));
-}
-
-template <typename Fn>
-[[nodiscard]] st::core::Result<Value> apply_unary_num(const Value& a, std::string_view name, Fn&& fn) {
-    if (a.kind != Value::Kind::Numeric) {
-        return arg_err("Function " + std::string(name) + " requires a numeric argument");
-    }
-    if (a.is_scalar) {
-        const double x = a.num.empty() ? qnan() : a.num[0];
-        return Value::make_scalar_num(is_missing(x) ? qnan() : sanitize_finite(fn(x)));
-    }
-    std::vector<double> out(a.size(), qnan());
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const double x = a.num[i];
-        if (!is_missing(x)) {
-            out[i] = sanitize_finite(fn(x));
-        }
-    }
-    return Value::make_vec_num(std::move(out));
-}
-
-template <typename Fn>
-[[nodiscard]] st::core::Result<Value> apply_binary_num(
-    const Value& a, const Value& b, std::string_view name, Fn&& fn) {
-    if (a.kind != Value::Kind::Numeric || b.kind != Value::Kind::Numeric) {
-        return arg_err("Operator/function '" + std::string(name) + "' requires numeric operands");
-    }
-    auto shape = broadcast_shape(a, b, name);
-    if (!shape) return shape.error();
-    const auto [len, is_sc] = *shape;
-    if (is_sc) {
-        const double av = a.num_at(0);
-        const double bv = b.num_at(0);
-        const double r = (is_missing(av) || is_missing(bv)) ? qnan() : sanitize_finite(fn(av, bv));
-        return Value::make_scalar_num(r);
-    }
-    std::vector<double> out(len, qnan());
-    for (std::size_t i = 0; i < len; ++i) {
-        const double av = a.num_at(i);
-        const double bv = b.num_at(i);
-        if (!is_missing(av) && !is_missing(bv)) {
-            out[i] = sanitize_finite(fn(av, bv));
-        }
-    }
-    return Value::make_vec_num(std::move(out));
+    return u >= 0x80 || std::isalnum(u) != 0 || ch == '_';
 }
 
 // =============================================================================
@@ -249,6 +51,7 @@ enum class TokKind : uint8_t {
     Number,
     String,
     Ident,
+    QuotedIdent,  // [any column name]
     Plus,
     Minus,
     Star,
@@ -276,6 +79,9 @@ struct Token {
 };
 
 [[nodiscard]] st::core::Result<std::vector<Token>> tokenize(std::string_view src) {
+    if (src.size() > kMaxExpressionLength) {
+        return parse_err("Expression is too long (" + std::to_string(src.size()) + " characters)");
+    }
     std::vector<Token> tokens;
     std::size_t i = 0;
     const std::size_t n = src.size();
@@ -364,6 +170,33 @@ struct Token {
             continue;
         }
 
+        // Quoted column name: [Cu (ppm)]; "]]" stands for a literal ']'
+        if (ch == '[') {
+            ++i;
+            std::string name;
+            bool closed = false;
+            while (i < n) {
+                const char sc = src[i++];
+                if (sc == ']') {
+                    if (i < n && src[i] == ']') {
+                        ++i;
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                }
+                name.push_back(sc);
+            }
+            if (!closed) {
+                return parse_err("Unterminated column name '[' at position " + std::to_string(start));
+            }
+            if (name.empty()) {
+                return parse_err("Empty column name '[]' at position " + std::to_string(start));
+            }
+            tokens.push_back(Token{TokKind::QuotedIdent, std::move(name), 0.0, start});
+            continue;
+        }
+
         // Operators and punctuation
         switch (ch) {
             case '+': tokens.push_back(Token{TokKind::Plus, "+", 0.0, start}); ++i; break;
@@ -377,7 +210,18 @@ struct Token {
             case '.': tokens.push_back(Token{TokKind::Dot, ".", 0.0, start}); ++i; break;
             case '&': tokens.push_back(Token{TokKind::Amp, "&", 0.0, start}); ++i; break;
             case '|': tokens.push_back(Token{TokKind::Pipe, "|", 0.0, start}); ++i; break;
-            case '=': tokens.push_back(Token{TokKind::Eq, "=", 0.0, start}); ++i; break;
+            case '=':  // "==" is accepted as an alias
+                i += (i + 1 < n && src[i + 1] == '=') ? 2 : 1;
+                tokens.push_back(Token{TokKind::Eq, "=", 0.0, start});
+                break;
+            case '!':  // "!=" is accepted as an alias of "<>"
+                if (i + 1 >= n || src[i + 1] != '=') {
+                    return parse_err("Unexpected character '!' at position " + std::to_string(start) +
+                                     " (use NOT(x) to negate)");
+                }
+                tokens.push_back(Token{TokKind::Neq, "<>", 0.0, start});
+                i += 2;
+                break;
             case '<':
                 if (i + 1 < n && src[i + 1] == '>') {
                     tokens.push_back(Token{TokKind::Neq, "<>", 0.0, start});
@@ -421,8 +265,26 @@ struct ExprNode {
     Kind kind{Kind::Number};
     double number{0.0};
     std::string text;      // string literal, column name, or function name
+    std::string sheet;     // sheet qualifier of a quoted column name (A.[x y])
+    bool quoted{false};    // column written as [name]
+    std::size_t pos{0};
     TokKind op{TokKind::End};
     std::vector<ExprPtr> args;
+
+    ExprNode() = default;
+    ExprNode(const ExprNode&) = delete;
+    ExprNode& operator=(const ExprNode&) = delete;
+    // Long chains are left-deep trees; free them without recursion.
+    ~ExprNode() {
+        std::vector<ExprPtr> pending = std::move(args);
+        while (!pending.empty()) {
+            ExprPtr node = std::move(pending.back());
+            pending.pop_back();
+            if (!node) continue;
+            for (auto& child : node->args) pending.push_back(std::move(child));
+            node->args.clear();
+        }
+    }
 };
 
 // =============================================================================
@@ -472,14 +334,11 @@ private:
     struct DepthGuard {
         int& depth;
         bool ok;
-        explicit DepthGuard(int& d) : depth(d), ok(d < kMaxRecursionDepth) { ++depth; }
+        explicit DepthGuard(int& d) : depth(d), ok(d < kMaxNesting) { ++depth; }
         ~DepthGuard() { --depth; }
     };
 
     [[nodiscard]] st::core::Result<ExprPtr> parse_or() {
-        DepthGuard guard(depth_);
-        if (!guard.ok) return parse_err("Expression nesting too deep");
-
         auto left = parse_and();
         if (!left) return left.error();
         while (match(TokKind::Pipe)) {
@@ -569,7 +428,8 @@ private:
 
     [[nodiscard]] st::core::Result<ExprPtr> parse_unary() {
         DepthGuard guard(depth_);
-        if (!guard.ok) return parse_err("Expression nesting too deep");
+        if (!guard.ok) return parse_err("Expression nesting too deep at position " +
+                                         std::to_string(peek().pos));
 
         if (peek().kind == TokKind::Plus || peek().kind == TokKind::Minus) {
             const TokKind op = advance().kind;
@@ -602,9 +462,6 @@ private:
     }
 
     [[nodiscard]] st::core::Result<ExprPtr> parse_primary() {
-        DepthGuard guard(depth_);
-        if (!guard.ok) return parse_err("Expression nesting too deep");
-
         const Token& tok = peek();
         if (tok.kind == TokKind::Number) {
             (void)advance();
@@ -631,7 +488,17 @@ private:
             return inner;
         }
 
+        if (tok.kind == TokKind::QuotedIdent) {
+            auto node = std::make_unique<ExprNode>();
+            node->kind = ExprNode::Kind::Column;
+            node->quoted = true;
+            node->pos = tok.pos;
+            node->text = advance().text;
+            return node;
+        }
+
         if (tok.kind == TokKind::Ident) {
+            const std::size_t name_pos = tok.pos;
             const std::string name = advance().text;
 
             // Function call: name(arg1, arg2, ...)
@@ -639,6 +506,7 @@ private:
                 auto node = std::make_unique<ExprNode>();
                 node->kind = ExprNode::Kind::Call;
                 node->text = name;
+                node->pos = name_pos;
                 if (!match(TokKind::RParen)) {
                     for (;;) {
                         auto arg = parse_or();
@@ -655,6 +523,15 @@ private:
 
             // Qualified column name: A.weight
             if (match(TokKind::Dot)) {
+                if (peek().kind == TokKind::QuotedIdent) {
+                    auto quoted = std::make_unique<ExprNode>();
+                    quoted->kind = ExprNode::Kind::Column;
+                    quoted->quoted = true;
+                    quoted->pos = name_pos;
+                    quoted->sheet = name;
+                    quoted->text = advance().text;
+                    return quoted;
+                }
                 if (peek().kind != TokKind::Ident) {
                     return parse_err("Expected column name after '" + name + ".' at position " +
                                      std::to_string(peek().pos));
@@ -663,12 +540,14 @@ private:
                 auto node = std::make_unique<ExprNode>();
                 node->kind = ExprNode::Kind::Column;
                 node->text = name + "." + col_name;
+                node->pos = name_pos;
                 return node;
             }
 
             auto node = std::make_unique<ExprNode>();
             node->kind = ExprNode::Kind::Column;
             node->text = name;
+            node->pos = name_pos;
             return node;
         }
 
@@ -687,6 +566,7 @@ struct EvalContext {
     const st::model::DataBook& databook;
     bool select_mode{false};
     std::size_t select_row_count{0};
+    RandomSource& random;
 };
 
 [[nodiscard]] st::core::Result<Value> eval_node(const ExprNode& node, const EvalContext& ctx);
@@ -701,7 +581,37 @@ struct EvalContext {
     for (std::size_t i = 0; i < src.size(); ++i) {
         vals[i] = normalize_num(src[i]);
     }
-    return Value::make_vec_num(std::move(vals));
+    Value out = Value::make_vec_num(std::move(vals));
+    out.is_datetime = (col.type == st::model::ColumnType::DateTime);
+    return out;
+}
+
+// Resolve a column node, honouring the [quoted name] and A.[quoted name] forms.
+[[nodiscard]] const st::model::Column* find_column(const ExprNode& node, const EvalContext& ctx,
+                                                   std::size_t& sheet_index) {
+    const auto& book = ctx.databook;
+    if (!node.quoted) {
+        if (const auto* col = book.resolve_column(node.text, &sheet_index)) return col;
+        // "p.value" may be a column name rather than column "value" of sheet P.
+        sheet_index = book.active_sheet_index();
+        return book.active_sheet().column(node.text);
+    }
+    if (!node.sheet.empty()) {
+        if (node.sheet.size() != 1) return nullptr;
+        const int letter = std::toupper(static_cast<unsigned char>(node.sheet[0]));
+        if (letter < 'A' || letter > 'Z') return nullptr;
+        sheet_index = static_cast<std::size_t>(letter - 'A');
+        return book.sheet(sheet_index).column(node.text);
+    }
+    sheet_index = book.active_sheet_index();
+    if (const auto* col = book.active_sheet().column(node.text)) return col;
+    for (std::size_t i = 0; i < st::model::DataBook::kMaxSheets; ++i) {
+        if (const auto* col = book.sheet(i).column(node.text)) {
+            sheet_index = i;
+            return col;
+        }
+    }
+    return nullptr;
 }
 
 [[nodiscard]] double eval_cmp_num(TokKind op, double a, double b) noexcept {
@@ -719,7 +629,12 @@ struct EvalContext {
     return res ? 1.0 : 0.0;
 }
 
-[[nodiscard]] double eval_cmp_text(TokKind op, const std::string& a, const std::string& b) noexcept {
+// An empty text cell is a missing value, so comparisons with it are missing too,
+// as for numbers. Comparing with the literal "" (blank_test) is how users look
+// for blanks, so there the empty string is an ordinary value.
+[[nodiscard]] double eval_cmp_text(TokKind op, const std::string& a, const std::string& b,
+                                   bool blank_test) noexcept {
+    if (!blank_test && (a.empty() || b.empty())) return qnan();
     bool res = false;
     switch (op) {
         case TokKind::Eq:  res = (a == b); break;
@@ -754,42 +669,12 @@ struct EvalContext {
     return 0.0;
 }
 
-[[nodiscard]] st::core::Result<void> check_argc(
-    std::string_view fn, const std::vector<Value>& args, std::size_t min_c, std::size_t max_c) {
-    if (args.size() < min_c || args.size() > max_c) {
-        if (min_c == max_c) {
-            return arg_err("Function " + std::string(fn) + " expects " +
-                           std::to_string(min_c) + " argument(s), got " +
-                           std::to_string(args.size()));
-        }
-        return arg_err("Function " + std::string(fn) + " expects " +
-                       std::to_string(min_c) + " to " + std::to_string(max_c) +
-                       " argument(s), got " + std::to_string(args.size()));
-    }
-    return {};
-}
+// Not part of the evaluation recursion, so its large frame does not count per level.
+[[nodiscard]] st::core::Result<Value> call_function(
+    const ExprNode& node, const std::vector<Value>& args, const EvalContext& ctx) {
+    const std::string fn = to_upper_ascii(node.text);
 
-[[nodiscard]] std::vector<double> finite_of(const Value& v) {
-    std::vector<double> out;
-    out.reserve(v.num.size());
-    for (double x : v.num) {
-        if (st::core::is_finite_data(x)) out.push_back(x);
-    }
-    return out;
-}
-
-[[nodiscard]] st::core::Result<Value> eval_call(
-    std::string_view raw_name, const std::vector<ExprPtr>& arg_nodes, const EvalContext& ctx) {
-    const std::string fn = to_upper_ascii(raw_name);
-
-    // Evaluate arguments
-    std::vector<Value> args;
-    args.reserve(arg_nodes.size());
-    for (const auto& an : arg_nodes) {
-        auto val = eval_node(*an, ctx);
-        if (!val) return val.error();
-        args.push_back(std::move(*val));
-    }
+    if (auto spec = call_spec_function(fn, args, ctx.random)) return std::move(*spec);
 
     // ---- Constants ----------------------------------------------------------
     if (fn == "PI") {
@@ -824,14 +709,16 @@ struct EvalContext {
 
     if (fn == "RANDOM") {
         if (!ctx.select_mode) return arg_err("RANDOM(k) is only valid in a select expression");
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
+        if (auto ok = check_argc(fn, args, 1, 2); !ok) return ok.error();
         auto k_res = require_nonneg_int(args[0], "RANDOM argument k");
         if (!k_res) return k_res.error();
         const std::size_t n = ctx.select_row_count;
         const std::size_t k = std::min(*k_res, n);
         std::vector<std::size_t> idx(n);
         std::iota(idx.begin(), idx.end(), std::size_t{0});
-        thread_local std::mt19937_64 rng{std::random_device{}()};
+        auto seed = optional_seed(args, 1, fn);
+        if (!seed) return seed.error();
+        auto rng = ctx.random.next(*seed);
         std::shuffle(idx.begin(), idx.end(), rng);
         std::vector<double> out(n, 0.0);
         for (std::size_t i = 0; i < k; ++i) out[idx[i]] = 1.0;
@@ -848,13 +735,27 @@ struct EvalContext {
         if (!st::core::is_finite_data(*from_res) || !st::core::is_finite_data(*to_res)) {
             return arg_err("ROWS bounds must be finite");
         }
-        const auto from_1 = static_cast<std::int64_t>(std::llround(*from_res));
-        const auto to_1 = static_cast<std::int64_t>(std::llround(*to_res));
+        const double from_1 = std::round(*from_res);
+        const double to_1 = std::round(*to_res);
         const std::size_t n = ctx.select_row_count;
         std::vector<double> out(n, 0.0);
         for (std::size_t i = 0; i < n; ++i) {
-            const auto row_1 = static_cast<std::int64_t>(i) + 1;
+            const double row_1 = static_cast<double>(i) + 1.0;
             if (row_1 >= from_1 && row_1 <= to_1) out[i] = 1.0;
+        }
+        return Value::make_vec_num(std::move(out));
+    }
+
+    if (fn == "EXCLUDE") {
+        if (!ctx.select_mode) return arg_err("EXCLUDE(row) is only valid in a select expression");
+        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
+        auto row = require_scalar_num(args[0], "EXCLUDE row");
+        if (!row) return row.error();
+        if (!st::core::is_finite_data(*row)) return arg_err("EXCLUDE row must be finite");
+        const double excluded = std::round(*row);
+        std::vector<double> out(ctx.select_row_count, 1.0);
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            if (static_cast<double>(i) + 1.0 == excluded) out[i] = 0.0;
         }
         return Value::make_vec_num(std::move(out));
     }
@@ -879,46 +780,6 @@ struct EvalContext {
     if (fn == "EXP") {
         if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
         return apply_unary_num(args[0], fn, [](double x) { return std::exp(x); });
-    }
-    if (fn == "SIN" || fn == "SINR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::sin(x); });
-    }
-    if (fn == "COS" || fn == "COSR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::cos(x); });
-    }
-    if (fn == "TAN" || fn == "TANR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::tan(x); });
-    }
-    if (fn == "SIND") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::sin(x * std::numbers::pi / 180.0); });
-    }
-    if (fn == "COSD") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::cos(x * std::numbers::pi / 180.0); });
-    }
-    if (fn == "TAND") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::tan(x * std::numbers::pi / 180.0); });
-    }
-    if (fn == "ASIN" || fn == "ASINR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) {
-            return (x < -1.0 || x > 1.0) ? qnan() : std::asin(x);
-        });
-    }
-    if (fn == "ACOS" || fn == "ACOSR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) {
-            return (x < -1.0 || x > 1.0) ? qnan() : std::acos(x);
-        });
-    }
-    if (fn == "ATAN" || fn == "ATANR") {
-        if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
-        return apply_unary_num(args[0], fn, [](double x) { return std::atan(x); });
     }
     if (fn == "SINH") {
         if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
@@ -1069,7 +930,7 @@ struct EvalContext {
     }
 
     if (fn == "AVG" || fn == "MEAN" || fn == "MEDIAN" || fn == "SD" ||
-        fn == "VAR" || fn == "VARIANCE" || fn == "RANGE" || fn == "IQR" ||
+        fn == "VAR" || fn == "VARIANCE" || fn == "RANGE" ||
         fn == "SERROR" || fn == "SKEWNESS" || fn == "KURTOSIS") {
         if (auto ok = check_argc(fn, args, 1, 1); !ok) return ok.error();
         if (args[0].kind != Value::Kind::Numeric) {
@@ -1080,7 +941,6 @@ struct EvalContext {
         if (fn == "AVG" || fn == "MEAN") return Value::make_scalar_num(s.mean);
         if (fn == "MEDIAN") return Value::make_scalar_num(s.median);
         if (fn == "RANGE") return Value::make_scalar_num(s.range);
-        if (fn == "IQR") return Value::make_scalar_num(s.iqr);
         if (s.count < 2) return Value::make_scalar_num(qnan());
         if (fn == "SD") return Value::make_scalar_num(s.stddev);
         if (fn == "VAR" || fn == "VARIANCE") return Value::make_scalar_num(s.variance);
@@ -1204,6 +1064,7 @@ struct EvalContext {
         if (args[0].kind != Value::Kind::Numeric) {
             return arg_err("Function DIFF requires a numeric column");
         }
+        if (args[0].is_scalar) return arg_err("Function DIFF requires a data column");
         std::size_t k = 1;
         if (args.size() == 2) {
             auto k_res = require_nonneg_int(args[1], "DIFF lag k");
@@ -1224,6 +1085,7 @@ struct EvalContext {
 
     if (fn == "LAG") {
         if (auto ok = check_argc(fn, args, 1, 2); !ok) return ok.error();
+        if (args[0].is_scalar) return arg_err("Function LAG requires a data column");
         std::size_t k = 1;
         if (args.size() == 2) {
             auto k_res = require_nonneg_int(args[1], "LAG offset k");
@@ -1243,6 +1105,7 @@ struct EvalContext {
 
     if (fn == "LEAD") {
         if (auto ok = check_argc(fn, args, 1, 2); !ok) return ok.error();
+        if (args[0].is_scalar) return arg_err("Function LEAD requires a data column");
         std::size_t k = 1;
         if (args.size() == 2) {
             auto k_res = require_nonneg_int(args[1], "LEAD offset k");
@@ -1396,60 +1259,104 @@ struct EvalContext {
         return Value::make_vec_num(std::move(out));
     }
 
-    // ---- Random number generators -------------------------------------------
-    if (fn == "RNORMAL") {
-        if (args.size() != 1 && args.size() != 3) {
-            return arg_err("Function RNORMAL expects 1 or 3 arguments: RNORMAL(n[, mu, sigma])");
-        }
-        auto n_res = require_nonneg_int(args[0], "RNORMAL sample size n");
-        if (!n_res) return n_res.error();
-        double mu = 0.0;
-        double sigma = 1.0;
-        if (args.size() == 3) {
-            auto mu_res = require_scalar_num(args[1], "RNORMAL mu");
-            if (!mu_res) return mu_res.error();
-            auto sd_res = require_scalar_num(args[2], "RNORMAL sigma");
-            if (!sd_res) return sd_res.error();
-            if (!st::core::is_finite_data(*mu_res) || !st::core::is_finite_data(*sd_res) || *sd_res <= 0.0) {
-                return arg_err("RNORMAL requires finite mu and sigma > 0");
-            }
-            mu = *mu_res;
-            sigma = *sd_res;
-        }
-        thread_local std::mt19937_64 rng{std::random_device{}()};
-        std::normal_distribution<double> dist(mu, sigma);
-        std::vector<double> out(*n_res);
-        for (double& v : out) v = dist(rng);
-        return Value::make_vec_num(std::move(out));
-    }
+    return arg_err("Unknown function: '" + node.text + "' at position " + std::to_string(node.pos));
+}
 
-    if (fn == "RUNIFORM") {
-        if (args.size() != 1 && args.size() != 3) {
-            return arg_err("Function RUNIFORM expects 1 or 3 arguments: RUNIFORM(n[, min, max])");
-        }
-        auto n_res = require_nonneg_int(args[0], "RUNIFORM sample size n");
-        if (!n_res) return n_res.error();
-        double lo = 0.0;
-        double hi = 1.0;
-        if (args.size() == 3) {
-            auto lo_res = require_scalar_num(args[1], "RUNIFORM min");
-            if (!lo_res) return lo_res.error();
-            auto hi_res = require_scalar_num(args[2], "RUNIFORM max");
-            if (!hi_res) return hi_res.error();
-            if (!st::core::is_finite_data(*lo_res) || !st::core::is_finite_data(*hi_res) || *hi_res <= *lo_res) {
-                return arg_err("RUNIFORM requires finite min < max");
-            }
-            lo = *lo_res;
-            hi = *hi_res;
-        }
-        thread_local std::mt19937_64 rng{std::random_device{}()};
-        std::uniform_real_distribution<double> dist(lo, hi);
-        std::vector<double> out(*n_res);
-        for (double& v : out) v = dist(rng);
-        return Value::make_vec_num(std::move(out));
+[[nodiscard]] st::core::Result<Value> eval_call(const ExprNode& node, const EvalContext& ctx) {
+    std::vector<Value> args;
+    args.reserve(node.args.size());
+    for (const auto& an : node.args) {
+        auto val = eval_node(*an, ctx);
+        if (!val) return val.error();
+        args.push_back(std::move(*val));
     }
+    return call_function(node, args, ctx);
+}
 
-    return arg_err("Unknown function: " + std::string(raw_name));
+[[nodiscard]] st::core::Result<Value> apply_binary_op(
+    const ExprNode& node, const Value& left, const Value& right) {
+    switch (node.op) {
+        case TokKind::Plus:
+            return apply_binary_num(left, right, "+", [](double a, double b) { return a + b; });
+        case TokKind::Minus:
+            return apply_binary_num(left, right, "-", [](double a, double b) { return a - b; });
+        case TokKind::Star:
+            return apply_binary_num(left, right, "*", [](double a, double b) { return a * b; });
+        case TokKind::Slash:
+            return apply_binary_num(left, right, "/", [](double a, double b) {
+                return b == 0.0 ? qnan() : a / b;
+            });
+        case TokKind::Caret:
+            return apply_binary_num(left, right, "^", [](double a, double b) {
+                return std::pow(a, b);
+            });
+        case TokKind::Amp: {
+            if (left.kind != Value::Kind::Numeric || right.kind != Value::Kind::Numeric) {
+                return arg_err("Operator '&' requires numeric operands");
+            }
+            auto shape = broadcast_shape(left, right, "&");
+            if (!shape) return shape.error();
+            const auto [len, is_sc] = *shape;
+            if (is_sc) return Value::make_scalar_num(eval_and(left.num_at(0), right.num_at(0)));
+            std::vector<double> out(len, qnan());
+            for (std::size_t i = 0; i < len; ++i) {
+                out[i] = eval_and(left.num_at(i), right.num_at(i));
+            }
+            return Value::make_vec_num(std::move(out));
+        }
+        case TokKind::Pipe: {
+            if (left.kind != Value::Kind::Numeric || right.kind != Value::Kind::Numeric) {
+                return arg_err("Operator '|' requires numeric operands");
+            }
+            auto shape = broadcast_shape(left, right, "|");
+            if (!shape) return shape.error();
+            const auto [len, is_sc] = *shape;
+            if (is_sc) return Value::make_scalar_num(eval_or(left.num_at(0), right.num_at(0)));
+            std::vector<double> out(len, qnan());
+            for (std::size_t i = 0; i < len; ++i) {
+                out[i] = eval_or(left.num_at(i), right.num_at(i));
+            }
+            return Value::make_vec_num(std::move(out));
+        }
+        case TokKind::Eq:
+        case TokKind::Neq:
+        case TokKind::Lt:
+        case TokKind::Le:
+        case TokKind::Gt:
+        case TokKind::Ge: {
+            if (left.kind != right.kind) {
+                return arg_err("Cannot compare numeric and text values");
+            }
+            auto shape = broadcast_shape(left, right, "comparison");
+            if (!shape) return shape.error();
+            const auto [len, is_sc] = *shape;
+            if (left.kind == Value::Kind::Text) {
+                const auto is_blank_literal = [](const ExprNode& n) {
+                    return n.kind == ExprNode::Kind::String && n.text.empty();
+                };
+                const bool blank_test =
+                    is_blank_literal(*node.args[0]) || is_blank_literal(*node.args[1]);
+                if (is_sc) {
+                    return Value::make_scalar_num(eval_cmp_text(node.op, left.text_at(0), right.text_at(0), blank_test));
+                }
+                std::vector<double> out(len, 0.0);
+                for (std::size_t i = 0; i < len; ++i) {
+                    out[i] = eval_cmp_text(node.op, left.text_at(i), right.text_at(i), blank_test);
+                }
+                return Value::make_vec_num(std::move(out));
+            }
+            if (is_sc) {
+                return Value::make_scalar_num(eval_cmp_num(node.op, left.num_at(0), right.num_at(0)));
+            }
+            std::vector<double> out(len, qnan());
+            for (std::size_t i = 0; i < len; ++i) {
+                out[i] = eval_cmp_num(node.op, left.num_at(i), right.num_at(i));
+            }
+            return Value::make_vec_num(std::move(out));
+        }
+        default:
+            return parse_err("Unsupported binary operator");
+    }
 }
 
 [[nodiscard]] st::core::Result<Value> eval_node(const ExprNode& node, const EvalContext& ctx) {
@@ -1461,13 +1368,25 @@ struct EvalContext {
             return Value::make_scalar_text(node.text);
 
         case ExprNode::Kind::Column: {
-            if (const auto* col = ctx.databook.resolve_column(node.text)) {
-                return column_to_value(*col);
+            std::size_t sheet_index = 0;
+            if (const auto* col = find_column(node, ctx, sheet_index)) {
+                Value out = column_to_value(*col);
+                if (ctx.select_mode) {
+                    // A column shorter than its own sheet has blank cells below its last value.
+                    const std::size_t rows = ctx.databook.sheet(sheet_index).row_count();
+                    if (out.kind == Value::Kind::Text) {
+                        out.text.resize(std::max(rows, out.text.size()));
+                    } else {
+                        out.num.resize(std::max(rows, out.num.size()), qnan());
+                    }
+                }
+                return out;
             }
-            if (to_upper_ascii(node.text) == "PI") {
+            if (!node.quoted && to_upper_ascii(node.text) == "PI") {
                 return Value::make_scalar_num(std::numbers::pi);
             }
-            return arg_err("Unknown column: '" + node.text + "'");
+            const std::string shown = node.sheet.empty() ? node.text : node.sheet + "." + node.text;
+            return arg_err("Unknown column: '" + shown + "' at position " + std::to_string(node.pos));
         }
 
         case ExprNode::Kind::Unary: {
@@ -1480,92 +1399,26 @@ struct EvalContext {
         }
 
         case ExprNode::Kind::Binary: {
-            auto left = eval_node(*node.args[0], ctx);
-            if (!left) return left.error();
-            auto right = eval_node(*node.args[1], ctx);
-            if (!right) return right.error();
-
-            switch (node.op) {
-                case TokKind::Plus:
-                    return apply_binary_num(*left, *right, "+", [](double a, double b) { return a + b; });
-                case TokKind::Minus:
-                    return apply_binary_num(*left, *right, "-", [](double a, double b) { return a - b; });
-                case TokKind::Star:
-                    return apply_binary_num(*left, *right, "*", [](double a, double b) { return a * b; });
-                case TokKind::Slash:
-                    return apply_binary_num(*left, *right, "/", [](double a, double b) {
-                        return b == 0.0 ? qnan() : a / b;
-                    });
-                case TokKind::Caret:
-                    return apply_binary_num(*left, *right, "^", [](double a, double b) {
-                        return std::pow(a, b);
-                    });
-                case TokKind::Amp: {
-                    if (left->kind != Value::Kind::Numeric || right->kind != Value::Kind::Numeric) {
-                        return arg_err("Operator '&' requires numeric operands");
-                    }
-                    auto shape = broadcast_shape(*left, *right, "&");
-                    if (!shape) return shape.error();
-                    const auto [len, is_sc] = *shape;
-                    if (is_sc) return Value::make_scalar_num(eval_and(left->num_at(0), right->num_at(0)));
-                    std::vector<double> out(len, qnan());
-                    for (std::size_t i = 0; i < len; ++i) {
-                        out[i] = eval_and(left->num_at(i), right->num_at(i));
-                    }
-                    return Value::make_vec_num(std::move(out));
-                }
-                case TokKind::Pipe: {
-                    if (left->kind != Value::Kind::Numeric || right->kind != Value::Kind::Numeric) {
-                        return arg_err("Operator '|' requires numeric operands");
-                    }
-                    auto shape = broadcast_shape(*left, *right, "|");
-                    if (!shape) return shape.error();
-                    const auto [len, is_sc] = *shape;
-                    if (is_sc) return Value::make_scalar_num(eval_or(left->num_at(0), right->num_at(0)));
-                    std::vector<double> out(len, qnan());
-                    for (std::size_t i = 0; i < len; ++i) {
-                        out[i] = eval_or(left->num_at(i), right->num_at(i));
-                    }
-                    return Value::make_vec_num(std::move(out));
-                }
-                case TokKind::Eq:
-                case TokKind::Neq:
-                case TokKind::Lt:
-                case TokKind::Le:
-                case TokKind::Gt:
-                case TokKind::Ge: {
-                    if (left->kind != right->kind) {
-                        return arg_err("Cannot compare numeric and text values");
-                    }
-                    auto shape = broadcast_shape(*left, *right, "comparison");
-                    if (!shape) return shape.error();
-                    const auto [len, is_sc] = *shape;
-                    if (left->kind == Value::Kind::Text) {
-                        if (is_sc) {
-                            return Value::make_scalar_num(eval_cmp_text(node.op, left->text_at(0), right->text_at(0)));
-                        }
-                        std::vector<double> out(len, 0.0);
-                        for (std::size_t i = 0; i < len; ++i) {
-                            out[i] = eval_cmp_text(node.op, left->text_at(i), right->text_at(i));
-                        }
-                        return Value::make_vec_num(std::move(out));
-                    }
-                    if (is_sc) {
-                        return Value::make_scalar_num(eval_cmp_num(node.op, left->num_at(0), right->num_at(0)));
-                    }
-                    std::vector<double> out(len, qnan());
-                    for (std::size_t i = 0; i < len; ++i) {
-                        out[i] = eval_cmp_num(node.op, left->num_at(i), right->num_at(i));
-                    }
-                    return Value::make_vec_num(std::move(out));
-                }
-                default:
-                    return parse_err("Unsupported binary operator");
+            // a+b+c+... is a left-deep tree: walk down its spine, then fold upwards.
+            std::vector<const ExprNode*> spine;
+            const ExprNode* cur = &node;
+            while (cur->kind == ExprNode::Kind::Binary) {
+                spine.push_back(cur);
+                cur = cur->args[0].get();
             }
+            auto acc = eval_node(*cur, ctx);
+            if (!acc) return acc.error();
+            for (auto it = spine.rbegin(); it != spine.rend(); ++it) {
+                auto right = eval_node(*(*it)->args[1], ctx);
+                if (!right) return right.error();
+                acc = apply_binary_op(**it, *acc, *right);
+                if (!acc) return acc.error();
+            }
+            return acc;
         }
 
         case ExprNode::Kind::Call:
-            return eval_call(node.text, node.args, ctx);
+            return eval_call(node, ctx);
     }
     return parse_err("Internal AST error");
 }
@@ -1579,7 +1432,8 @@ struct EvalContext {
 st::core::Result<EvalResult> evaluate_expression(
     const st::model::DataBook& databook,
     std::string_view expr,
-    std::size_t target_rows) {
+    std::size_t target_rows,
+    std::uint64_t random_seed) {
     auto tokens = tokenize(expr);
     if (!tokens) return tokens.error();
 
@@ -1587,7 +1441,8 @@ st::core::Result<EvalResult> evaluate_expression(
     auto ast = parser.parse();
     if (!ast) return ast.error();
 
-    const EvalContext ctx{databook, false, target_rows};
+    RandomSource random(random_seed, expr);
+    const EvalContext ctx{databook, false, target_rows, random};
     auto val = eval_node(**ast, ctx);
     if (!val) return val.error();
 
@@ -1618,7 +1473,8 @@ st::core::Result<EvalResult> evaluate_expression(
 st::core::Result<std::vector<bool>> evaluate_select(
     const st::model::DataBook& databook,
     std::string_view select_expr,
-    std::size_t row_count) {
+    std::size_t row_count,
+    std::uint64_t random_seed) {
     const bool all_ws = std::all_of(select_expr.begin(), select_expr.end(), [](char ch) {
         return std::isspace(static_cast<unsigned char>(ch)) != 0;
     });
@@ -1633,7 +1489,8 @@ st::core::Result<std::vector<bool>> evaluate_select(
     auto ast = parser.parse();
     if (!ast) return ast.error();
 
-    const EvalContext ctx{databook, true, row_count};
+    RandomSource random(random_seed, select_expr);
+    const EvalContext ctx{databook, true, row_count, random};
     auto val = eval_node(**ast, ctx);
     if (!val) return val.error();
 
@@ -1649,8 +1506,12 @@ st::core::Result<std::vector<bool>> evaluate_select(
         return mask;
     }
 
-    const std::size_t limit = std::min(row_count, val->num.size());
-    for (std::size_t i = 0; i < limit; ++i) {
+    if (val->num.size() != row_count) {
+        return arg_err("Select expression has " + std::to_string(val->num.size()) +
+                       " values, but the data has " + std::to_string(row_count) +
+                       " rows (does it use a column of another datasheet?)");
+    }
+    for (std::size_t i = 0; i < row_count; ++i) {
         const double v = val->num[i];
         mask[i] = !is_missing(v) && v != 0.0;
     }
@@ -1677,7 +1538,10 @@ std::vector<std::string> list_builtin_operators() {
         // Select-only helpers
         "FIRST(k)  [Select] Select first k rows",
         "LAST(k)   [Select] Select last k rows",
-        "RANDOM(k) [Select] Randomly select k rows",
+        "RANDOM(k[, seed]) [Select] Randomly select k rows",
+        "EXCLUDE(row) [Select] Exclude one row",
+        "NOT(x)  Logical negation",
+        "[column name]  Column whose name has spaces or symbols, e.g. [Cu (ppm)] or A.[Cu (ppm)]",
         "ROWS(from, to) [Select] Select 1-based inclusive row range",
         // Math functions
         "ABS(x)  Absolute value",
@@ -1686,15 +1550,12 @@ std::vector<std::string> list_builtin_operators() {
         "LN(x)  Natural logarithm",
         "LOG10(x)  Base-10 logarithm",
         "EXP(x)  Exponential (e^x)",
-        "SIN(x)  Sine (radians)",
-        "COS(x)  Cosine (radians)",
-        "TAN(x)  Tangent (radians)",
-        "SIND(x)  Sine (degrees)",
-        "COSD(x)  Cosine (degrees)",
-        "TAND(x)  Tangent (degrees)",
-        "ASIN(x)  Inverse sine (radians)",
-        "ACOS(x)  Inverse cosine (radians)",
-        "ATAN(x)  Inverse tangent (radians)",
+        "SIN(x) / COS(x) / TAN(x)  Sine, cosine, tangent (degrees; SIND, COSD, TAND are aliases)",
+        "SINR(x) / COSR(x) / TANR(x)  Sine, cosine, tangent (radians)",
+        "SING(x) / COSG(x) / TANG(x)  Sine, cosine, tangent (grads)",
+        "ASIN(x) / ACOS(x) / ATAN(x)  Inverse sine, cosine, tangent (degrees)",
+        "ASINR(x) / ACOSR(x) / ATANR(x)  Inverse sine, cosine, tangent (radians)",
+        "ASING(x) / ACOSG(x) / ATANG(x)  Inverse sine, cosine, tangent (grads)",
         "SINH(x)  Hyperbolic sine",
         "COSH(x)  Hyperbolic cosine",
         "TANH(x)  Hyperbolic tangent",
@@ -1739,8 +1600,60 @@ std::vector<std::string> list_builtin_operators() {
         "NORMAL(x[, mu, sigma])  Normal cumulative distribution function",
         "INVNORMAL(p[, mu, sigma])  Inverse normal CDF (quantile)",
         "UNIFORM(x[, a, b])  Uniform cumulative distribution function",
-        "RNORMAL(n[, mu, sigma])  Generate n normal random values",
-        "RUNIFORM(n[, min, max])  Generate n uniform random values"
+        "RNORMAL(n[, mu, sigma[, seed]])  Generate n normal random values",
+        "RUNIFORM(n[, min, max[, seed]])  Generate n uniform random values",
+        "REXPONENTIAL(n, mean[, seed])  Exponential random values",
+        "RGAMMA(n, shape, scale[, seed])  Gamma random values (mean = shape / scale)",
+        "RINTEGER(n, min, max[, seed])  Discrete uniform random values",
+        "RLOGNORMAL(n, mean, sd[, seed])  Lognormal random values with the given mean and sd",
+        "RWEIBULL(n, shape, scale[, seed])  Weibull random values",
+        "BETA(x, a, b) / INVBETA(p, a, b)  Beta CDF and quantile",
+        "CHISQUARE(x, df) / INVCHISQUARE(p, df)  Chi-squared CDF and quantile",
+        "SNEDECOR(x, df1, df2) / INVSNEDECOR(p, df1, df2)  F CDF and quantile",
+        "STUDENT(x, df) / INVSTUDENT(p, df)  Student t CDF and quantile",
+        // Transformations
+        "EXP10(x)  10 to the power x",
+        "FACT(x)  Factorial",
+        "GAMMA(x) / LNGAMMA(x)  Gamma function and its logarithm",
+        "FISHERZ(r)  Fisher's Z transformation",
+        "BOXCOX(x, power, addend, geomean)  Box-Cox transformation",
+        "INVBOXCOX(y, power, addend, geomean)  Inverse Box-Cox transformation",
+        "LOGIT(p[, eps]) / INVLOGIT(x)  Logit transformation and inverse",
+        "PROBIT(p[, eps]) / INVPROBIT(x)  Probit transformation and inverse",
+        // Further summaries
+        "Q25(x) / Q75(x)  Lower and upper quartile",
+        "PERCENTILE(x, p)  Sample percentile (0-100)",
+        "MODE(x)  Most frequent value (missing if not unique)",
+        "GEOMEAN(x) / GEOSD(x)  Geometric mean and standard deviation",
+        "CV(x)  Coefficient of variation (%)",
+        "SSKEW(x) / SKURT(x)  Standardized skewness and kurtosis",
+        "SIZE(x)  Number of non-missing values",
+        // Data selectors and pattern generators
+        "SELECT(x, cond)  Keep rows meeting the condition, set others to missing",
+        "COMPRESS(x, cond)  Keep non-missing rows meeting the condition, drop the others",
+        "TAKE(x, k) / TAKELAST(x, k)  First or last k values",
+        "DROP(x, k) / DROPLAST(x, k)  Without the first or last k values",
+        "FIRSTROWS(x, k) / LASTROWS(x, k)  First or last k values, others missing",
+        "INDEX(x, rows)  Values at the given 1-based rows",
+        "CELL(x, row)  Value of one row",
+        "REP(x, k)  Repeat each value k times",
+        "RESHAPE(x, length)  Repeat or cut the column to a length",
+        "MDIFF(x, k)  Differences of order k",
+        "SDIFF(x, k)  Seasonal differences x[i] - x[i-k]",
+        // Utilities
+        "RECODE(x)  Index of each value among the sorted distinct values",
+        "REPLACE(x, old, new)  Replace a value",
+        "JOIN(x1, x2) / JOIN3 / JOIN4  Join columns end to end",
+        "JUXTAPOSE(x1, x2)  Join text columns side by side",
+        "CONTAINS(x, s) / STARTSWITH(x, s) / ENDSWITH(x, s)  Text search (case sensitive)",
+        "LEFT(x, k) / RIGHT(x, k) / MID(x, start, k)  Part of each text",
+        "LEN(x)  Number of characters",
+        "UPPER(x) / LOWER(x) / PROPER(x)  Change case",
+        "TRIM(x) / STRIPBLANKS(x)  Remove outer / repeated blanks",
+        "DATENUM(d)  Day (or month) number, 1/1/50 = 1",
+        "YEAR(d) / QUARTER(d) / MONTH(d) / DAY(d)  Parts of a date (month/day/year or ISO)",
+        "DAYOFMONTH(d) / DAYOFWEEK(d) / DAYOFYEAR(d)  Position of a date (Sunday = 1)",
+        "HOUR(t) / MINUTE(t) / SECOND(t)  Parts of a time"
     };
 }
 

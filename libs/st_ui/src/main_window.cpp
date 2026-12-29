@@ -1,22 +1,28 @@
 #include "st/ui/main_window.hpp"
 
-#include "st/ui/analysis_window.hpp"
+#include "st/ui/job_runner.hpp"
 #include "st/ui/plot_canvas_widget.hpp"
 #include "st/ui/procedure_dialogs.hpp"
+#include "st/ui/prompts.hpp"
 
 #include <QApplication>
-#include <QFileDialog>
+#include <QCloseEvent>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
+#include <QMimeData>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QToolBar>
+#include <QUuid>
 
 #include <algorithm>
 #include <map>
-#include <set>
 #include <sstream>
 #include <vector>
 
@@ -40,12 +46,36 @@ namespace {
     return false;
 }
 
+constexpr int kFixedTabs = 4;
+constexpr int kMaxRecent = 8;
+constexpr auto kRecentKey = "recentFiles";
+constexpr auto kPreferencesKey = "preferences";
+constexpr auto kGeometryKey = "geometry";
+constexpr auto kPythonKey = "externalCode/python";
+constexpr auto kRKey = "externalCode/r";
+constexpr auto kTimeoutKey = "externalCode/timeoutSeconds";
+
+[[nodiscard]] st::model::SystemPreferences defaultPreferences() {
+    if (const auto s = appSettings()) {
+        const auto j = nlohmann::json::parse(s->value(QLatin1String(kPreferencesKey)).toString().toStdString(),
+                                             nullptr, false);
+        if (j.is_object()) {
+            try {
+                return st::model::SystemPreferences::from_json(j);
+            } catch (const std::exception&) {
+                // Written by another version: start from the built-in defaults.
+            }
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 MainWindow::MainWindow(st::app::AppService& app, QWidget* parent)
     : QMainWindow(parent), app_(app) {
-    setWindowTitle(QStringLiteral("StatStudio — Statistical Analytics & SPC Workbench"));
     resize(1380, 860);
+    setAcceptDrops(true);
 
     applyLightTheme();
 
@@ -66,7 +96,7 @@ MainWindow::MainWindow(st::app::AppService& app, QWidget* parent)
 
     // Core workspace tabs cannot be closed
     if (auto* tb = workspace_->tabBar()) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kFixedTabs; ++i) {
             tb->setTabButton(i, QTabBar::RightSide, nullptr);
             tb->setTabButton(i, QTabBar::LeftSide, nullptr);
         }
@@ -75,15 +105,44 @@ MainWindow::MainWindow(st::app::AppService& app, QWidget* parent)
     connect(workspace_, &QTabWidget::tabCloseRequested, this, &MainWindow::onCloseTab);
     connect(databookWidget_, &DataBookWidget::statusMessage, this,
             [this](const QString& m) { statusBar()->showMessage(m, 4000); });
+    connect(databookWidget_, &DataBookWidget::sheetModified, this, &MainWindow::updateState);
+
+    // Keep the session's lists in step with what the user removes.
+    auto erased = [this](auto& list, int index) {
+        if (static_cast<std::size_t>(index) < list.size()) list.erase(list.begin() + index);
+        app_.mark_modified();
+        updateState();
+    };
+    auto emptied = [this](auto& list) {
+        list.clear();
+        app_.mark_modified();
+        updateState();
+    };
+    connect(reporterWidget_, &StatReporterWidget::entryRemoved, this,
+            [this, erased](int i) { erased(app_.session().reporter, i); });
+    connect(reporterWidget_, &StatReporterWidget::cleared, this,
+            [this, emptied]() { emptied(app_.session().reporter); });
+    connect(galleryWidget_, &StatGalleryWidget::cardRemoved, this,
+            [this, erased](int i) { erased(app_.session().gallery, i); });
+    connect(galleryWidget_, &StatGalleryWidget::cleared, this,
+            [this, emptied]() { emptied(app_.session().gallery); });
+    connect(dashboardWidget_, &DashboardWidget::cardRemoved, this,
+            [this, erased](int i) { erased(app_.session().dashboard, i); });
+    connect(dashboardWidget_, &DashboardWidget::cleared, this,
+            [this, emptied]() { emptied(app_.session().dashboard); });
 
     buildMenus();
     buildQuickToolbar();
+    updateState();
+    connect(&autosaveTimer_, &QTimer::timeout, this, &MainWindow::autosaveNow);
 
     statusBar()->showMessage(
         QStringLiteral("Ready — %1 procedures registered across %2 domains")
             .arg(static_cast<int>(app_.registry().size()))
             .arg(static_cast<int>(st::app::compiled_proc_domains().size())));
 }
+
+MainWindow::~MainWindow() = default;
 
 void MainWindow::applyLightTheme() {
     setStyleSheet(QStringLiteral(
@@ -97,7 +156,7 @@ void MainWindow::applyLightTheme() {
         "QToolButton:hover { background: #DBEAFE; color: #1D4ED8; }"
         "QTabBar::tab { background: #E2E8F0; color: #334155; padding: 6px 14px; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 2px; }"
         "QTabBar::tab:selected { background: #FFFFFF; color: #1E3A8A; font-weight: 600; border-bottom: 2px solid #2563EB; }"
-        "QTableWidget { background: #FFFFFF; alternate-background-color: #F8FAFC; gridline-color: #E2E8F0; }"
+        "QTableView { background: #FFFFFF; alternate-background-color: #F8FAFC; gridline-color: #E2E8F0; }"
         "QHeaderView::section { background: #F1F5F9; color: #1E293B; font-weight: 600; padding: 4px; border: 1px solid #E2E8F0; }"
         "QStatusBar { background: #FFFFFF; border-top: 1px solid #E2E8F0; color: #475569; }"
     ));
@@ -108,43 +167,47 @@ void MainWindow::buildMenus() {
 
     // File
     auto* fileMenu = mb->addMenu(QStringLiteral("&File"));
-    fileMenu->addAction(QStringLiteral("&New Project"), this, &MainWindow::onNewProject);
-    fileMenu->addAction(QStringLiteral("&Open Project (.stproj)..."), this, &MainWindow::onOpenProject);
-    fileMenu->addAction(QStringLiteral("&Save Project (.stproj)..."), this, &MainWindow::onSaveProject);
+    fileMenu->addAction(QStringLiteral("&New Project"), QKeySequence::New, this, &MainWindow::onNewProject);
+    fileMenu->addAction(QStringLiteral("&Open Project (.stproj)..."), QKeySequence::Open, this, &MainWindow::onOpenProject);
+    auto* recentMenu = fileMenu->addMenu(QStringLiteral("Open &Recent"));
+    connect(recentMenu, &QMenu::aboutToShow, this, [this, recentMenu]() { populateRecentMenu(recentMenu); });
+    fileMenu->addAction(QStringLiteral("&Save Project"), QKeySequence::Save, this, &MainWindow::onSaveProject);
+    fileMenu->addAction(QStringLiteral("Save Project &As..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S),
+                        this, &MainWindow::onSaveProjectAs);
     fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("Import CSV/TSV..."), this, &MainWindow::onImportCsv);
-    fileMenu->addAction(QStringLiteral("Export CSV..."), this, &MainWindow::onExportCsv);
-    fileMenu->addAction(QStringLiteral("Import GeoEAS (.dat)..."), this, &MainWindow::onImportGeoEas);
-    fileMenu->addAction(QStringLiteral("Export GeoEAS (.dat)..."), this, &MainWindow::onExportGeoEas);
+    // Data files go to the sheet shown in the DataBook.
+    auto onSheet = [this](void (DataBookWidget::*slot)()) {
+        return [this, slot]() {
+            workspace_->setCurrentWidget(databookWidget_);
+            (databookWidget_->*slot)();
+        };
+    };
+    fileMenu->addAction(QStringLiteral("Import CSV/TSV..."), this, onSheet(&DataBookWidget::onImportCsv));
+    fileMenu->addAction(QStringLiteral("Export CSV..."), this, onSheet(&DataBookWidget::onExportCsv));
+    fileMenu->addAction(QStringLiteral("Import GeoEAS (.dat)..."), this, onSheet(&DataBookWidget::onImportGeoEas));
+    fileMenu->addAction(QStringLiteral("Export GeoEAS (.dat)..."), this, onSheet(&DataBookWidget::onExportGeoEas));
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("Import GeostatWorkbench Project (.gwproj)..."), this, &MainWindow::onImportGwproj);
-    fileMenu->addAction(QStringLiteral("Import GeostatWorkbench Columns (.gwcol)..."), this, &MainWindow::onImportGwcol);
-    fileMenu->addAction(QStringLiteral("Export GeostatWorkbench Columns (.gwcol)..."), this, &MainWindow::onExportGwcol);
+    fileMenu->addAction(QStringLiteral("Import GeostatWorkbench Columns (.gwcol)..."), this, onSheet(&DataBookWidget::onImportGwcol));
+    fileMenu->addAction(QStringLiteral("Export GeostatWorkbench Columns (.gwcol)..."), this, onSheet(&DataBookWidget::onExportGwcol));
     fileMenu->addSeparator();
     auto* samplesMenu = fileMenu->addMenu(QStringLiteral("Load Sample Dataset"));
     for (const auto& s : st::app::AppService::list_samples()) {
         const QString name = QString::fromStdString(s.name);
         samplesMenu->addAction(
-            QStringLiteral("%1 — %2").arg(name, QString::fromStdString(s.description).left(48)),
-            this, [this, name]() { onLoadSample(name); });
+            literalLabel(QStringLiteral("%1 — %2").arg(name, QString::fromStdString(s.description).left(48))),
+            this, [this, name]() {
+                workspace_->setCurrentWidget(databookWidget_);
+                (void)databookWidget_->loadSample(name);
+            });
     }
     fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("E&xit"), this, &QWidget::close);
+    fileMenu->addAction(QStringLiteral("E&xit"), QKeySequence::Quit, this, &QWidget::close);
 
     // Edit
     auto* editMenu = mb->addMenu(QStringLiteral("&Edit"));
-    editMenu->addAction(QStringLiteral("Undo"), this, [this]() {
-        if (app_.session().can_undo()) {
-            (void)app_.session().undo();
-            databookWidget_->refreshAll();
-        }
-    });
-    editMenu->addAction(QStringLiteral("Redo"), this, [this]() {
-        if (app_.session().can_redo()) {
-            (void)app_.session().redo();
-            databookWidget_->refreshAll();
-        }
-    });
+    undoAction_ = editMenu->addAction(QStringLiteral("Undo"), QKeySequence::Undo, this, &MainWindow::onUndo);
+    redoAction_ = editMenu->addAction(QStringLiteral("Redo"), QKeySequence::Redo, this, &MainWindow::onRedo);
     editMenu->addSeparator();
     editMenu->addAction(QStringLiteral("Preferences..."), this, &MainWindow::onPreferences);
 
@@ -160,7 +223,7 @@ void MainWindow::buildMenus() {
 
     // Tools
     auto* toolsMenu = mb->addMenu(QStringLiteral("&Tools"));
-    toolsMenu->addAction(QStringLiteral("StatWizard..."), this, &MainWindow::onStatWizard);
+    toolsMenu->addAction(QStringLiteral("StatWizard..."), QKeySequence(Qt::CTRL | Qt::Key_K), this, &MainWindow::onStatWizard);
     toolsMenu->addAction(QStringLiteral("Expression Evaluator..."), this, &MainWindow::onExpressionEvaluator);
     toolsMenu->addAction(QStringLiteral("XML Script Editor (.sgs)..."), this, &MainWindow::onXmlScript);
     toolsMenu->addSeparator();
@@ -168,8 +231,8 @@ void MainWindow::buildMenus() {
 
     // Interfaces
     auto* ifaceMenu = mb->addMenu(QStringLiteral("&Interfaces"));
-    ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Import..."), this, &MainWindow::onImportGeoEas);
-    ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Export..."), this, &MainWindow::onExportGeoEas);
+    ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Import..."), this, onSheet(&DataBookWidget::onImportGeoEas));
+    ifaceMenu->addAction(QStringLiteral("GeoEAS (.dat) Export..."), this, onSheet(&DataBookWidget::onExportGeoEas));
     ifaceMenu->addAction(QStringLiteral("Run XML Script (.sgs)..."), this, &MainWindow::onXmlScript);
     ifaceMenu->addSeparator();
     populateCategoryMenu(ifaceMenu, "Interfaces");
@@ -186,7 +249,7 @@ void MainWindow::buildMenus() {
     helpMenu->addAction(QStringLiteral("Run Self-Test"), this, [this]() {
         QString report;
         const bool ok = runSelfTest(&report);
-        QMessageBox::information(this, ok ? QStringLiteral("Self-Test Passed") : QStringLiteral("Self-Test Issues"), report);
+        prompts().info(this, ok ? QStringLiteral("Self-Test Passed") : QStringLiteral("Self-Test Issues"), report);
     });
     helpMenu->addAction(QStringLiteral("About StatStudio"), this, &MainWindow::onAbout);
 }
@@ -211,7 +274,7 @@ void MainWindow::populateCategoryMenu(QMenu* menu, const std::string& category) 
                 if (!sub.empty()) {
                     auto it = submenus.find(sub);
                     if (it == submenus.end()) {
-                        auto* sm = menu->addMenu(QString::fromStdString(sub));
+                        auto* sm = menu->addMenu(literalLabel(sub));
                         submenus[sub] = sm;
                         target = sm;
                     } else {
@@ -221,7 +284,7 @@ void MainWindow::populateCategoryMenu(QMenu* menu, const std::string& category) 
             }
         }
         const std::string id = m.id;
-        auto* act = target->addAction(QString::fromStdString(m.display_name));
+        auto* act = target->addAction(literalLabel(m.display_name));
         act->setToolTip(QString::fromStdString(m.summary));
         connect(act, &QAction::triggered, this, [this, id]() { launchProcedure(id); });
     }
@@ -250,61 +313,82 @@ void MainWindow::buildQuickToolbar() {
 void MainWindow::launchProcedure(const std::string& procedureId) {
     auto proc = app_.registry().find(procedureId);
     if (!proc) {
-        QMessageBox::warning(this, QStringLiteral("Unknown Procedure"),
-                             QStringLiteral("Procedure '%1' is not registered.")
-                                 .arg(QString::fromStdString(procedureId)));
+        prompts().warn(this, QStringLiteral("Unknown Procedure"),
+                       QStringLiteral("Procedure '%1' is not registered.").arg(QString::fromStdString(procedureId)));
+        emit analysisFailed();
         return;
     }
-
     st::engine::ProcedureRequest req;
     req.preferences = app_.session().preferences;
+    launch(proc, std::move(req));
+}
 
+void MainWindow::launch(const std::shared_ptr<st::engine::IProcedure>& proc, st::engine::ProcedureRequest req) {
     const auto inputSpecs = proc->inputs();
     const auto optSpecs = proc->options();
+    const bool asks = !inputSpecs.empty() || !optSpecs.empty();
     if (!inputSpecs.empty()) {
-        ProcedureInputDialog dlg(proc->metadata(), inputSpecs, app_.session().databook, req, this);
-        if (dlg.exec() != QDialog::Accepted) return;
+        ProcedureInputDialog dlg(proc->metadata(), inputSpecs, app_.session().databook, req, this, optSpecs);
+        if (prompts().exec(dlg) != QDialog::Accepted) return;
         req.inputs = dlg.selectedInputs();
         req.select_expr = dlg.selectExpression();
+        req.options = dlg.options();
     } else if (!optSpecs.empty()) {
-        ProcedureOptionsDialog odlg(proc->metadata(), optSpecs, req.options, this);
-        if (odlg.exec() != QDialog::Accepted) return;
-        req.options = odlg.optionsJson();
+        ProcedureOptionsDialog dlg(proc->metadata(), optSpecs, req.options, this);
+        if (prompts().exec(dlg) != QDialog::Accepted) return;
+        req.options = dlg.optionsJson();
     }
 
-    st::core::JobContext job;
-    auto res = app_.run_procedure(proc->metadata().id, req, job);
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Procedure Error"),
-                             QString::fromStdString(res.error().message));
+    if (!confirmExternalCode(this, app_, *proc, req)) {
+        statusBar()->showMessage(QStringLiteral("The script was not run"), 4000);
+        emit analysisFailed();
+        if (asks) launch(proc, std::move(req));  // back to the dialog, nothing typed is lost
         return;
     }
 
-    st::model::AnalysisInstance inst;
-    inst.procedure_id = proc->metadata().id;
-    inst.title = res->title.empty() ? proc->metadata().display_name : res->title;
-    inst.inputs = req.inputs;
-    inst.select_expr = req.select_expr;
-    inst.options = req.options;
-    inst.enabled_outputs = req.enabled_outputs;
-    inst.dependencies.push_back(
-        {static_cast<st::model::ObjectId>(app_.session().databook.active_sheet_index() + 1),
-         app_.session().databook.active_sheet().rev,
-         ""});
-    app_.session().add_analysis(std::move(inst));
-
-    openAnalysisWindow(proc->metadata().id, req, *res);
+    const QString name = QString::fromStdString(proc->metadata().display_name);
+    auto run = std::make_shared<AnalysisRun>(app_, proc, std::move(req));
+    Job::start(
+        this, name, [run](st::core::JobContext& job) { run->execute(job); },
+        [this, run, proc, name, asks]() {
+            if (run->cancelled()) {
+                statusBar()->showMessage(QStringLiteral("%1 was cancelled").arg(name), 4000);
+                emit analysisFailed();
+                return;
+            }
+            const auto& res = *run->result;
+            app_.session().append_run(proc->metadata().id, res.has_value(),
+                                      res ? std::string("OK") : res.error().message, run->elapsed_ms);
+            if (!res) {
+                prompts().warn(this, QStringLiteral("Procedure Error"), QString::fromStdString(res.error().message));
+                emit analysisFailed();
+                // Back to the dialog with what was entered.
+                if (asks) launch(proc, run->request);
+                return;
+            }
+            st::model::AnalysisInstance inst;
+            storeRun(inst, *run);
+            const auto id = app_.session().add_analysis(std::move(inst));
+            app_.mark_modified();
+            openAnalysisWindow(*run, id);
+            updateState();
+            if (!res->warnings.empty()) {
+                statusBar()->showMessage(QStringLiteral("%1 finished with %2 warning(s), see Summary")
+                                             .arg(name).arg(res->warnings.size()), 6000);
+            }
+            emit analysisOpened();
+        });
 }
 
-void MainWindow::openAnalysisWindow(const std::string& procId,
-                                    const st::engine::ProcedureRequest& req,
-                                    const st::engine::ProcedureOutput& out) {
-    auto* aw = new AnalysisWindow(app_, procId, req, out, workspace_);
+void MainWindow::openAnalysisWindow(const AnalysisRun& run, st::model::ObjectId id, bool select) {
+    auto* aw = new AnalysisWindow(app_, run, id, workspace_);
     connect(aw, &AnalysisWindow::addToReporter, this,
             [this](const QString& title, const QString& html, const QString& pid) {
                 reporterWidget_->appendEntry(title, html, pid);
                 app_.session().reporter.push_back(
                     {title.toStdString(), html.toStdString(), pid.toStdString()});
+                app_.mark_modified();
+                updateState();
             });
     connect(aw, &AnalysisWindow::addToGallery, this,
             [this](const QString& title, const st::engine::PlotSpec& spec) {
@@ -312,6 +396,8 @@ void MainWindow::openAnalysisWindow(const std::string& procId,
                 const int slotIdx = static_cast<int>(app_.session().gallery.size());
                 app_.session().gallery.push_back(
                     {0, slotIdx, title.toStdString(), spec.to_json()});
+                app_.mark_modified();
+                updateState();
             });
     connect(aw, &AnalysisWindow::addToDashboard, this,
             [this](const QString& title, const QString& status, const QString& summary,
@@ -322,227 +408,506 @@ void MainWindow::openAnalysisWindow(const std::string& procId,
                 app_.session().dashboard.push_back(
                     {cardIdx, title.toStdString(), status.toStdString(),
                      summary.toStdString(), pid.toStdString(), spec.to_json()});
+                app_.mark_modified();
+                updateState();
             });
-    connect(aw, &AnalysisWindow::dataBookChanged, databookWidget_, &DataBookWidget::refreshSheet);
-    connect(aw, &AnalysisWindow::statusMessage, this,
-            [this](const QString& m) { statusBar()->showMessage(m, 4000); });
+    connect(aw, &AnalysisWindow::dataBookChanged, this, [this](std::size_t sheet) {
+        databookWidget_->refreshSheet(sheet);
+        updateState();
+    });
+    connect(aw, &AnalysisWindow::rerunFinished, this, &MainWindow::updateState);
+    connect(aw, &AnalysisWindow::statusMessage, this, [this](const QString& m) {
+        statusBar()->showMessage(m, 4000);
+        updateState();
+    });
 
-    const QString tabTitle = QString::fromStdString(out.title.empty() ? procId : out.title).left(28);
-    const int idx = workspace_->addTab(aw, tabTitle);
-    workspace_->setCurrentIndex(idx);
+    const int idx = workspace_->addTab(aw, QString());
+    workspace_->setTabToolTip(idx, QString::fromStdString(run.procedure->metadata().display_name));
+    if (select) workspace_->setCurrentIndex(idx);
 }
 
-void MainWindow::onNewProject() {
-    app_.session().reset();
-    databookWidget_->refreshAll();
-    reporterWidget_->clearAll();
-    galleryWidget_->clearAll();
-    dashboardWidget_->clearAll();
-    statusBar()->showMessage(QStringLiteral("New project created"), 3000);
-}
-
-void MainWindow::onOpenProject() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Open Project"), QString(),
-        QStringLiteral("StatStudio Project (*.stproj *.json);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    auto res = app_.open_project(path.toStdString());
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Open Error"),
-                             QString::fromStdString(res.error().message));
-        return;
+std::vector<AnalysisWindow*> MainWindow::analysisWindows() const {
+    std::vector<AnalysisWindow*> out;
+    for (int i = kFixedTabs; i < workspace_->count(); ++i) {
+        if (auto* aw = qobject_cast<AnalysisWindow*>(workspace_->widget(i))) out.push_back(aw);
     }
+    return out;
+}
+
+void MainWindow::updateState() {
+    const auto& s = app_.session();
+    const QString file = s.file_path.empty() ? QStringLiteral("Untitled")
+                                             : QFileInfo(QString::fromStdString(s.file_path)).fileName();
+    setWindowTitle(QStringLiteral("%1[*] — StatStudio").arg(file));
+    setWindowModified(app_.is_modified());
+
+    auto describe = [](QAction* a, bool on, const QString& verb, const std::string& what) {
+        a->setEnabled(on);
+        a->setText(on && !what.empty() ? QStringLiteral("%1 %2").arg(verb, literalLabel(what)) : verb);
+    };
+    describe(undoAction_, s.can_undo(), QStringLiteral("Undo"), s.can_undo() ? s.undo_label() : std::string{});
+    describe(redoAction_, s.can_redo(), QStringLiteral("Redo"), s.can_redo() ? s.redo_label() : std::string{});
+
+    for (auto* aw : analysisWindows()) {
+        aw->refreshStale();
+        const auto& title = aw->output().title.empty() ? aw->procedureId() : aw->output().title;
+        QString text = literalLabel(QString::fromStdString(title).left(28));
+        if (aw->notRun()) text += QStringLiteral(" (not run yet)");
+        else if (aw->isStale()) text += QStringLiteral(" (outdated)");
+        workspace_->setTabText(workspace_->indexOf(aw), text);
+    }
+}
+
+// ---- Project life cycle -------------------------------------------------------
+
+bool MainWindow::maybeSave() {
+    if (!app_.is_modified()) return true;
+    const int choice = prompts().choose(
+        this, QStringLiteral("Unsaved Changes"),
+        QStringLiteral("The project has unsaved changes. Save them first?"),
+        {QStringLiteral("Save"), QStringLiteral("Discard"), QStringLiteral("Cancel")});
+    if (choice == 0) return onSaveProject();
+    return choice == 1;
+}
+
+void MainWindow::closeAnalysisTabs() {
+    delete restoreJob_;
+    while (workspace_->count() > kFixedTabs) {
+        QWidget* w = workspace_->widget(kFixedTabs);
+        workspace_->removeTab(kFixedTabs);
+        w->hide();
+        w->deleteLater();
+    }
+}
+
+void MainWindow::showSession() {
+    const auto& s = app_.session();
+    const auto& profile = s.preferences.graphics_profile;
     databookWidget_->refreshAll();
     reporterWidget_->clearAll();
-    for (const auto& r : app_.session().reporter) {
+    for (const auto& r : s.reporter) {
         reporterWidget_->appendEntry(QString::fromStdString(r.title),
                                      QString::fromStdString(r.html_content),
                                      QString::fromStdString(r.source_procedure));
     }
     galleryWidget_->clearAll();
-    for (const auto& g : app_.session().gallery) {
+    for (const auto& g : s.gallery) {
         galleryWidget_->addPlot(QString::fromStdString(g.title),
-                                st::engine::PlotSpec::from_json(g.plot_json),
-                                app_.session().preferences.graphics_profile);
+                                st::engine::PlotSpec::from_json(g.plot_json), profile);
     }
     dashboardWidget_->clearAll();
-    for (const auto& d : app_.session().dashboard) {
+    for (const auto& d : s.dashboard) {
         dashboardWidget_->addCard(QString::fromStdString(d.title),
                                   QString::fromStdString(d.alert_status),
                                   QString::fromStdString(d.summary),
                                   QString::fromStdString(d.source_procedure),
-                                  st::engine::PlotSpec::from_json(d.plot_json),
-                                  app_.session().preferences.graphics_profile);
+                                  st::engine::PlotSpec::from_json(d.plot_json), profile);
     }
-    st::core::JobContext job;
-    for (const auto& a : app_.session().analyses) {
-        st::engine::ProcedureRequest req;
-        req.inputs = a.inputs;
-        req.select_expr = a.select_expr;
-        req.options = a.options;
-        req.enabled_outputs = a.enabled_outputs;
-        req.preferences = app_.session().preferences;
-        auto ares = app_.run_procedure(a.procedure_id, req, job, false);
-        if (ares) {
-            openAnalysisWindow(a.procedure_id, req, *ares);
-        }
+    updateState();
+}
+
+bool MainWindow::onNewProject() {
+    if (!maybeSave()) return false;
+    closeAnalysisTabs();
+    app_.new_project();
+    app_.session().preferences = defaultPreferences();
+    discardAutosave();
+    showSession();
+    statusBar()->showMessage(QStringLiteral("New project created"), 3000);
+    return true;
+}
+
+void MainWindow::onOpenProject() {
+    const QString path = prompts().openFile(this, QStringLiteral("Open Project"),
+                                            QStringLiteral("StatStudio Project (*.stproj *.json);;All Files (*.*)"));
+    if (!path.isEmpty()) (void)openProject(path);
+}
+
+bool MainWindow::openProject(const QString& path) {
+    if (!maybeSave()) return false;
+    const auto res = app_.open_project(toPath(path));
+    if (!res) {
+        prompts().warn(this, QStringLiteral("Open Error"), QString::fromStdString(res.error().message));
+        return false;
     }
+    closeAnalysisTabs();
+    discardAutosave();
+    showSession();
+    addRecent(path);
     statusBar()->showMessage(QStringLiteral("Opened %1").arg(path), 4000);
+    restoreAnalyses();
+    return true;
 }
 
-void MainWindow::onSaveProject() {
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Save Project"), QString(),
-        QStringLiteral("StatStudio Project (*.stproj);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    auto res = app_.save_project(path.toStdString());
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Save Error"),
-                             QString::fromStdString(res.error().message));
+void MainWindow::restoreAnalyses() {
+    struct Item {
+        st::model::ObjectId id;
+        QString title;
+        std::unique_ptr<AnalysisRun> run;  // null: not run, see `why`
+        QString why;
+        bool waits{false};
+    };
+    auto items = std::make_shared<std::vector<Item>>();
+    for (const auto& a : app_.session().analyses) {
+        const auto proc = app_.registry().find(a.procedure_id);
+        std::optional<std::size_t> sheet;
+        if (!a.dependencies.empty() && a.dependencies.front().object_id >= 1 &&
+            a.dependencies.front().object_id <= st::model::DataBook::kMaxSheets) {
+            sheet = static_cast<std::size_t>(a.dependencies.front().object_id - 1);
+        }
+        Item item{a.id, QString::fromStdString(a.title.empty() ? a.procedure_id : a.title), nullptr, {}, false};
+        if (!proc) {
+            item.why = QStringLiteral("this procedure is not available");
+        } else {
+            item.run = std::make_unique<AnalysisRun>(app_, proc, requestOf(a), sheet);
+            // Scripts and exports wait for the user, see AnalysisWindow::notRun().
+            item.waits = st::app::has_side_effects(*proc);
+            // One snapshot serves every analysis of the same sheet.
+            for (const auto& other : *items) {
+                if (other.run && other.run->sheet() == item.run->sheet()) {
+                    item.run->databook = other.run->databook;
+                    break;
+                }
+            }
+        }
+        items->push_back(std::move(item));
+    }
+    if (items->empty()) {
+        emit projectRestored();
         return;
     }
+    restoreJob_ = Job::start(
+        this, QStringLiteral("Recalculating Analyses"),
+        [items](st::core::JobContext& job) {
+            for (auto& i : *items) {
+                if (job.is_cancelled()) return;
+                if (i.run && !i.waits) i.run->execute(job);
+            }
+        },
+        [this, items]() {
+            QStringList failures;
+            for (auto& i : *items) {
+                if (i.waits) {
+                    openAnalysisWindow(*i.run, i.id);
+                    continue;
+                }
+                if (i.run && i.run->result && *i.run->result) {
+                    if (auto* inst = app_.session().find_analysis(i.id)) {
+                        inst->dependencies = i.run->dependencies;
+                        inst->stale = false;
+                    }
+                    openAnalysisWindow(*i.run, i.id);
+                    continue;
+                }
+                const QString why = !i.run ? i.why
+                    : i.run->cancelled()   ? QStringLiteral("cancelled")
+                                           : QString::fromStdString(i.run->result->error().message);
+                failures.push_back(QStringLiteral("%1: %2").arg(i.title, why));
+            }
+            updateState();
+            if (!failures.isEmpty()) {
+                prompts().warn(this, QStringLiteral("Analyses Not Recalculated"),
+                               QStringLiteral("These analyses could not be shown. They stay in the project.\n\n") +
+                                   failures.join(QLatin1Char('\n')));
+            }
+            emit projectRestored();
+        });
+}
+
+bool MainWindow::onSaveProject() {
+    const auto& current = app_.session().file_path;
+    return current.empty() ? onSaveProjectAs() : saveProject(QString::fromStdString(current));
+}
+
+bool MainWindow::onSaveProjectAs() {
+    const QString path = withExtension(
+        prompts().saveFile(this, QStringLiteral("Save Project"),
+                           QStringLiteral("StatStudio Project (*.stproj);;All Files (*.*)")),
+        QStringLiteral(".stproj"));
+    return !path.isEmpty() && saveProject(path);
+}
+
+bool MainWindow::saveProject(const QString& path) {
+    const std::string before = app_.session().file_path;
+    app_.session().file_path = path.toStdString();
+    const auto res = app_.save_project(toPath(path));
+    if (!res) {
+        app_.session().file_path = before;
+        prompts().warn(this, QStringLiteral("Save Error"), QString::fromStdString(res.error().message));
+        return false;
+    }
+    app_.mark_saved();
+    discardAutosave();
+    addRecent(path);
+    updateState();
     statusBar()->showMessage(QStringLiteral("Saved %1").arg(path), 4000);
+    return true;
 }
 
-void MainWindow::onImportCsv() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Import CSV/TSV"), QString(),
-        QStringLiteral("Delimited Text (*.csv *.tsv *.txt);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    const auto idx = app_.session().databook.active_sheet_index();
-    auto res = app_.import_csv(path.toStdString(), 0, idx);
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Import Error"),
-                             QString::fromStdString(res.error().message));
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!maybeSave()) {
+        event->ignore();
         return;
     }
-    databookWidget_->refreshSheet(idx);
-    workspace_->setCurrentWidget(databookWidget_);
+    if (const auto s = appSettings()) s->setValue(QLatin1String(kGeometryKey), saveGeometry());
+    app_.mark_saved();  // saved or knowingly discarded
+    autosaveTimer_.stop();
+    discardAutosave();
+    event->accept();
 }
 
-void MainWindow::onExportCsv() {
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export CSV"), QString(),
-        QStringLiteral("CSV Files (*.csv);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    auto res = app_.export_csv(path.toStdString());
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Export Error"),
-                             QString::fromStdString(res.error().message));
+// ---- Files --------------------------------------------------------------------
+
+bool MainWindow::openPath(const QString& path) {
+    const QFileInfo info(path);
+    if (!info.exists()) {
+        prompts().warn(this, QStringLiteral("Open Error"), QStringLiteral("%1 does not exist.").arg(path));
+        return false;
+    }
+    if (info.isDir()) return importGwproj(path);
+    const QString ext = info.suffix().toLower();
+    if (ext == QStringLiteral("stproj") || ext == QStringLiteral("json")) return openProject(path);
+    if (ext == QStringLiteral("sgs") || ext == QStringLiteral("xml")) {
+        showScript(path);
+        return true;
+    }
+    const QStringList dataTypes{QStringLiteral("csv"), QStringLiteral("tsv"), QStringLiteral("txt"), QStringLiteral("dat"),
+                           QStringLiteral("gslib"), QStringLiteral("geoeas"), QStringLiteral("gwcol")};
+    if (dataTypes.contains(ext)) {
+        workspace_->setCurrentWidget(databookWidget_);
+        if (!databookWidget_->importFile(path)) return false;
+        addRecent(path);
+        return true;
+    }
+    prompts().warn(this, QStringLiteral("Open Error"), QStringLiteral("%1 is not a supported file type.").arg(path));
+    return false;
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (event->mimeData()->hasUrls() && event->mimeData()->urls().front().isLocalFile()) {
+        event->acceptProposedAction();
     }
 }
 
-void MainWindow::onImportGeoEas() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Import GeoEAS (.dat)"), QString(),
-        QStringLiteral("GeoEAS Files (*.dat *.gslib *.geoeas);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    const auto idx = app_.session().databook.active_sheet_index();
-    auto res = app_.import_geoeas(path.toStdString(), idx);
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Import Error"),
-                             QString::fromStdString(res.error().message));
+void MainWindow::dropEvent(QDropEvent* event) {
+    const auto urls = event->mimeData()->urls();
+    if (urls.isEmpty() || !urls.front().isLocalFile()) return;
+    event->acceptProposedAction();
+    // Let the drag finish first: opening may show a dialog.
+    QTimer::singleShot(0, this, [this, path = urls.front().toLocalFile()]() { (void)openPath(path); });
+}
+
+void MainWindow::addRecent(const QString& path) {
+    const auto s = appSettings();
+    if (!s) return;
+    const QString full = QFileInfo(path).absoluteFilePath();
+    QStringList list = s->value(QLatin1String(kRecentKey)).toStringList();
+    list.removeIf([&](const QString& p) { return p.compare(full, Qt::CaseInsensitive) == 0; });
+    list.prepend(full);
+    s->setValue(QLatin1String(kRecentKey), list.mid(0, kMaxRecent));
+}
+
+void MainWindow::populateRecentMenu(QMenu* menu) {
+    menu->clear();
+    const auto s = appSettings();
+    const QStringList list = s ? s->value(QLatin1String(kRecentKey)).toStringList() : QStringList();
+    if (list.isEmpty()) {
+        menu->addAction(QStringLiteral("(none)"))->setEnabled(false);
         return;
     }
-    databookWidget_->refreshSheet(idx);
-    workspace_->setCurrentWidget(databookWidget_);
-}
-
-void MainWindow::onExportGeoEas() {
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export GeoEAS (.dat)"), QString(),
-        QStringLiteral("GeoEAS Files (*.dat);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    auto res = app_.export_geoeas(path.toStdString());
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Export Error"),
-                             QString::fromStdString(res.error().message));
+    for (const auto& path : list) {
+        menu->addAction(literalLabel(QDir::toNativeSeparators(path)), this, [this, path]() { (void)openPath(path); });
     }
 }
 
 void MainWindow::onImportGwproj() {
-    const QString dir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Import GeostatWorkbench Project (.gwproj)"));
-    if (dir.isEmpty()) return;
-    auto res = app_.import_gwproj(dir.toStdString());
+    const QString dir = prompts().openDir(this, QStringLiteral("Import GeostatWorkbench Project (.gwproj)"));
+    if (!dir.isEmpty()) (void)importGwproj(dir);
+}
+
+bool MainWindow::importGwproj(const QString& dir) {
+    std::vector<std::string> skipped;
+    const auto res = app_.import_gwproj(toPath(dir), &skipped);
     if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Import Error"),
-                             QString::fromStdString(res.error().message));
-        return;
+        prompts().warn(this, QStringLiteral("Import Error"), QString::fromStdString(res.error().message));
+        return false;
     }
     databookWidget_->refreshAll();
     workspace_->setCurrentWidget(databookWidget_);
+    updateState();
     statusBar()->showMessage(
-        QStringLiteral("Imported %1 dataset(s) from GeostatWorkbench project").arg(static_cast<int>(*res)),
-        5000);
+        QStringLiteral("Imported %1 dataset(s) from GeostatWorkbench project").arg(static_cast<int>(*res)), 5000);
+    if (!skipped.empty()) {
+        QStringList names;
+        for (const auto& n : skipped) names.push_back(QString::fromStdString(n));
+        prompts().warn(this, QStringLiteral("Import"),
+                       QStringLiteral("All 26 sheets are in use. Not imported: %1").arg(names.join(QStringLiteral(", "))));
+    }
+    return true;
 }
 
-void MainWindow::onImportGwcol() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Import GeostatWorkbench Columns (.gwcol)"), QString(),
-        QStringLiteral("GeostatWorkbench Columns (*.gwcol);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    const auto idx = app_.session().databook.active_sheet_index();
-    auto res = app_.import_gwcol(path.toStdString(), idx);
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Import Error"),
-                             QString::fromStdString(res.error().message));
+// ---- Settings and autosave ------------------------------------------------------
+
+void MainWindow::loadSettings() {
+    const auto s = appSettings();
+    if (!s) return;
+    (void)restoreGeometry(s->value(QLatin1String(kGeometryKey)).toByteArray());
+    app_.session().preferences = defaultPreferences();
+    auto& code = app_.external_code().policy;
+    code.python_path = s->value(QLatin1String(kPythonKey)).toString().toStdString();
+    code.r_path = s->value(QLatin1String(kRKey)).toString().toStdString();
+    code.timeout_seconds = std::max(1, s->value(QLatin1String(kTimeoutKey), code.timeout_seconds).toInt());
+}
+
+void MainWindow::enableAutosave(const QString& folder, int intervalMs) {
+    if (!QDir().mkpath(folder)) return;
+    const QString base = QDir(folder).filePath(QStringLiteral("session-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    autosaveLock_ = std::make_unique<QLockFile>(base + QStringLiteral(".lock"));
+    autosaveLock_->setStaleLockTime(0);
+    if (!autosaveLock_->tryLock(0)) {
+        autosaveLock_.reset();
         return;
     }
-    databookWidget_->refreshSheet(idx);
-    workspace_->setCurrentWidget(databookWidget_);
+    autosaveFile_ = base + QStringLiteral(".stproj");
+    autosaveTimer_.start(intervalMs);
+    offerRecovery(folder);
 }
 
-void MainWindow::onExportGwcol() {
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export GeostatWorkbench Columns (.gwcol)"), QString(),
-        QStringLiteral("GeostatWorkbench Columns (*.gwcol);;All Files (*.*)"));
-    if (path.isEmpty()) return;
-    auto res = app_.export_gwcol(path.toStdString());
+void MainWindow::autosaveNow() {
+    if (autosaveFile_.isEmpty() || !app_.is_modified()) return;
+    const auto res = app_.save_project(toPath(autosaveFile_));
     if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Export Error"),
-                             QString::fromStdString(res.error().message));
+        statusBar()->showMessage(QStringLiteral("Autosave failed: %1").arg(QString::fromStdString(res.error().message)), 6000);
     }
 }
 
-void MainWindow::onLoadSample(const QString& name) {
-    const auto idx = app_.session().databook.active_sheet_index();
-    auto res = app_.load_sample(name.toStdString(), idx);
-    if (!res) {
-        QMessageBox::warning(this, QStringLiteral("Sample Error"),
-                             QString::fromStdString(res.error().message));
-        return;
+void MainWindow::discardAutosave() {
+    if (!autosaveFile_.isEmpty()) (void)QFile::remove(autosaveFile_);
+}
+
+void MainWindow::offerRecovery(const QString& folder) {
+    const auto files = QDir(folder).entryInfoList({QStringLiteral("session-*.stproj")}, QDir::Files, QDir::Time);
+    for (const auto& f : files) {
+        const QString path = f.absoluteFilePath();
+        if (QFileInfo(autosaveFile_) == f) continue;
+        QLockFile lock(QDir(folder).filePath(f.completeBaseName() + QStringLiteral(".lock")));
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock(0)) continue;  // belongs to a running StatStudio
+        const int choice = prompts().choose(
+            this, QStringLiteral("Recover Unsaved Work"),
+            QStringLiteral("StatStudio closed unexpectedly. Work from %1 can be recovered.")
+                .arg(QLocale().toString(f.lastModified(), QLocale::ShortFormat)),
+            {QStringLiteral("Recover"), QStringLiteral("Delete It"), QStringLiteral("Ask Later")});
+        if (choice == 1) (void)QFile::remove(path);
+        if (choice != 0) continue;
+        const auto res = app_.open_project(toPath(path));
+        if (!res) {
+            prompts().warn(this, QStringLiteral("Recovery Failed"), QString::fromStdString(res.error().message));
+            continue;
+        }
+        app_.session().file_path.clear();  // Save must ask where to
+        app_.mark_modified();
+        closeAnalysisTabs();
+        showSession();
+        autosaveNow();
+        if (QFile::exists(autosaveFile_)) (void)QFile::remove(path);
+        restoreAnalyses();
+        return;  // one project at a time; others are offered at the next start
     }
-    databookWidget_->refreshSheet(idx);
-    workspace_->setCurrentWidget(databookWidget_);
-    statusBar()->showMessage(QStringLiteral("Loaded sample dataset '%1'").arg(name), 4000);
+}
+
+// ---- Commands -------------------------------------------------------------------
+
+void MainWindow::onUndo() {
+    if (!app_.session().can_undo()) return;
+    const auto res = app_.undo();
+    if (!res) prompts().warn(this, QStringLiteral("Undo"), QString::fromStdString(res.error().message));
+    databookWidget_->refreshAll();
+    updateState();
+}
+
+void MainWindow::onRedo() {
+    if (!app_.session().can_redo()) return;
+    const auto res = app_.redo();
+    if (!res) prompts().warn(this, QStringLiteral("Redo"), QString::fromStdString(res.error().message));
+    databookWidget_->refreshAll();
+    updateState();
 }
 
 void MainWindow::onStatWizard() {
     StatWizardDialog dlg(app_.registry(), this);
-    if (dlg.exec() == QDialog::Accepted && !dlg.selectedProcedureId().empty()) {
+    if (prompts().exec(dlg) == QDialog::Accepted && !dlg.selectedProcedureId().empty()) {
         launchProcedure(dlg.selectedProcedureId());
     }
 }
 
-void MainWindow::onXmlScript() {
+void MainWindow::onXmlScript() { showScript(QString()); }
+
+void MainWindow::showScript(const QString& path) {
     XmlScriptDialog dlg(app_, this);
-    connect(&dlg, &XmlScriptDialog::scriptExecuted, this, [this](int, int) {
+    connect(&dlg, &XmlScriptDialog::scriptExecuted, this, [this]() {
         databookWidget_->refreshAll();
+        updateState();
     });
-    dlg.exec();
+    connect(&dlg, &XmlScriptDialog::scriptCommitted, this, [this](const std::shared_ptr<st::app::ScriptRun>& run) {
+        const auto& outputs = run->result->outputs;
+        const auto& records = run->session.analyses;
+        for (std::size_t k = 0; k < outputs.size() && run->base_analyses + k < records.size(); ++k) {
+            auto* inst = app_.session().find_analysis(records[run->base_analyses + k].id);
+            const auto proc = inst ? app_.registry().find(inst->procedure_id) : nullptr;
+            if (!proc) continue;
+            std::optional<std::size_t> sheet;
+            if (!inst->dependencies.empty()) {
+                sheet = static_cast<std::size_t>(inst->dependencies.front().object_id - 1);
+            }
+            const auto recorded = inst->dependencies;
+            AnalysisRun shown(app_, proc, requestOf(*inst), sheet);
+            // A later step of the script may have changed the sheet again.
+            for (auto& d : shown.dependencies) {
+                for (const auto& r : recorded) {
+                    if (r.object_id == d.object_id) d.rev = r.rev;
+                }
+            }
+            shown.result = outputs[k];
+            inst->dependencies = shown.dependencies;
+            openAnalysisWindow(shown, inst->id, false);
+        }
+        updateState();
+    });
+    if (!path.isEmpty() && !dlg.loadFile(path)) return;
+    (void)prompts().exec(dlg);
 }
 
 void MainWindow::onExpressionEvaluator() {
     ExpressionEvaluatorDialog dlg(app_, this);
-    connect(&dlg, &ExpressionEvaluatorDialog::columnCreated,
-            databookWidget_, &DataBookWidget::refreshSheet);
-    dlg.exec();
+    connect(&dlg, &ExpressionEvaluatorDialog::columnCreated, this, [this](std::size_t sheet) {
+        databookWidget_->refreshSheet(sheet);
+        updateState();
+    });
+    (void)prompts().exec(dlg);
 }
 
 void MainWindow::onPreferences() {
-    PreferencesDialog dlg(app_.session().preferences, this);
-    dlg.exec();
+    auto& prefs = app_.session().preferences;
+    const auto before = prefs.to_json();
+    auto& code = app_.external_code().policy;
+    PreferencesDialog dlg(prefs, this, &code);
+    if (prompts().exec(dlg) != QDialog::Accepted) return;
+    if (const auto s = appSettings()) {
+        s->setValue(QLatin1String(kPythonKey), QString::fromStdString(code.python_path));
+        s->setValue(QLatin1String(kRKey), QString::fromStdString(code.r_path));
+        s->setValue(QLatin1String(kTimeoutKey), code.timeout_seconds);
+    }
+    const auto after = prefs.to_json();
+    if (after == before) return;
+    if (const auto s = appSettings()) {
+        s->setValue(QLatin1String(kPreferencesKey), QString::fromStdString(after.dump()));
+    }
+    app_.mark_modified();
+    for (auto* aw : analysisWindows()) aw->applyPreferences();
+    galleryWidget_->setGraphicsProfile(prefs.graphics_profile);
+    dashboardWidget_->setGraphicsProfile(prefs.graphics_profile);
+    updateState();
 }
 
 void MainWindow::onAbout() {
@@ -552,7 +917,7 @@ void MainWindow::onAbout() {
         if (!dlist.isEmpty()) dlist += QStringLiteral(", ");
         dlist += QString::fromStdString(d);
     }
-    QMessageBox::about(
+    prompts().info(
         this, QStringLiteral("About StatStudio"),
         QStringLiteral("<h3>StatStudio</h3>"
                        "<p>Modern C++23 / Qt 6 statistical analytics, regression, SPC, DOE, and forecasting workbench.</p>"
@@ -563,13 +928,26 @@ void MainWindow::onAbout() {
 }
 
 void MainWindow::onCloseTab(int index) {
-    if (index < 4) return;
+    if (index < kFixedTabs) return;
     QWidget* w = workspace_->widget(index);
     workspace_->removeTab(index);
-    if (w) w->deleteLater();
+    if (const auto* aw = qobject_cast<AnalysisWindow*>(w); aw && app_.session().remove_analysis(aw->analysisId())) {
+        app_.mark_modified();
+    }
+    if (w) {
+        w->hide();
+        w->deleteLater();
+    }
+    updateState();
 }
 
 bool MainWindow::runSelfTest(QString* outReport) {
+    st::app::AppService service;
+    MainWindow window(service);
+    return window.selfTest(outReport);
+}
+
+bool MainWindow::selfTest(QString* outReport) {
     std::ostringstream log;
     int passed = 0;
     int failed = 0;
@@ -581,7 +959,12 @@ bool MainWindow::runSelfTest(QString* outReport) {
     auto checkProc = [&](const std::string& sample,
                          const std::string& procId,
                          const std::map<std::string, std::string>& inputs) {
-        if (!app_.registry().contains(procId)) return;
+        const auto proc = app_.registry().find(procId);
+        if (!proc) {
+            log << "[FAIL] " << procId << " is not registered\n";
+            ++failed;
+            return;
+        }
         auto lres = app_.load_sample(sample);
         if (!lres) {
             log << "[FAIL] load_sample(" << sample << "): " << lres.error().message << "\n";
@@ -590,14 +973,16 @@ bool MainWindow::runSelfTest(QString* outReport) {
         }
         st::engine::ProcedureRequest req;
         req.inputs = inputs;
-        auto res = app_.run_procedure(procId, req, job);
+        AnalysisRun run(app_, proc, req);
+        run.execute(job);
+        const auto& res = *run.result;
         if (!res) {
             log << "[FAIL] " << procId << ": " << res.error().message << "\n";
             ++failed;
             return;
         }
         databookWidget_->refreshAll();
-        openAnalysisWindow(procId, req, *res);
+        openAnalysisWindow(run, st::model::kNullObjectId);
 
         // Render first plot offscreen and verify non-blank pixels
         if (!res->plots.empty()) {
@@ -623,7 +1008,7 @@ bool MainWindow::runSelfTest(QString* outReport) {
     checkProc("process", "XBARRCHART", {{"Data", "Measurement"}, {"Subgroup", "Subgroup"}});
 
     // XML script round-trip
-    if (app_.registry().contains("ONEVAR")) {
+    {
         const std::string xml =
             "<statgraphics>\n"
             "  <data Source=\"sample:bodytemp\" Sheet=\"A\"/>\n"

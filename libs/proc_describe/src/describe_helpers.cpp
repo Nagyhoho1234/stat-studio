@@ -1,6 +1,9 @@
 #include "describe_helpers.hpp"
 
-#include <boost/math/distributions/non_central_t.hpp>
+#include "st/math/goodness_of_fit.hpp"
+
+#include <boost/math/distributions.hpp>
+#include <boost/math/quadrature/gauss.hpp>
 
 #include <algorithm>
 #include <array>
@@ -8,10 +11,69 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <sstream>
 
 namespace st::proc::detail {
+
+namespace {
+
+// Fourth powers of the data are needed for kurtosis; outside this range they overflow or vanish.
+constexpr double kMaxMagnitude = 1e75;
+constexpr double kMinRange = 1e-75;
+
+std::optional<st::core::Error> check_magnitude(const std::vector<double>& values, const std::string& name) {
+    if (values.empty()) return std::nullopt;
+    const auto [lo, hi] = std::minmax_element(values.begin(), values.end());
+    if (std::max(std::abs(*lo), std::abs(*hi)) > kMaxMagnitude) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Values in " + name + " are too large to analyze (limit 1e75); rescale the data");
+    }
+    if (*hi > *lo && *hi - *lo < kMinRange) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "Differences between values in " + name +
+                                    " are too small to analyze (limit 1e-75); rescale the data");
+    }
+    return std::nullopt;
+}
+
+// Distinct labels of a column: numeric/date columns in numeric order, text alphabetically.
+class LevelSet {
+public:
+    explicit LevelSet(const st::model::Column& col, bool order_of_appearance = false)
+        : numeric_(col.type != st::model::ColumnType::Text), by_appearance_(order_of_appearance) {}
+    void add(const std::string& label, double value) {
+        const double position = by_appearance_ ? static_cast<double>(levels_.size()) : 0.0;
+        levels_.try_emplace(label, numeric_ ? value : position);
+    }
+    [[nodiscard]] std::vector<std::string> ordered() const {
+        std::vector<std::pair<double, std::string>> v;
+        v.reserve(levels_.size());
+        for (const auto& [label, value] : levels_) v.emplace_back(value, label);
+        std::sort(v.begin(), v.end());
+        std::vector<std::string> out;
+        out.reserve(v.size());
+        for (auto& p : v) out.push_back(std::move(p.second));
+        return out;
+    }
+
+    // Scores matching ordered(): the numeric values, or 1, 2, ... for text.
+    [[nodiscard]] std::vector<double> scores() const {
+        std::vector<double> out;
+        out.reserve(levels_.size());
+        for (const auto& [label, value] : levels_) out.push_back(numeric_ ? value : static_cast<double>(out.size() + 1));
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+private:
+    bool numeric_;
+    bool by_appearance_;
+    std::map<std::string, double> levels_;
+};
+
+}  // namespace
 
 std::string fmt_num(double v, int sig) {
     if (!std::isfinite(v)) return "N/A";
@@ -25,6 +87,82 @@ double normalize_conf_level(double raw, double fallback_frac) {
     if (raw > 1.0 && raw < 100.0) return raw / 100.0;
     if (raw > 0.0 && raw < 1.0) return raw;
     return fallback_frac;
+}
+
+st::engine::CellValue num_cell(double v) {
+    if (std::isnan(v)) return std::monostate{};
+    return v;
+}
+
+std::optional<double> optional_double(const st::engine::ProcedureRequest& request, const std::string& key) {
+    const double v = request.option_double(key, std::numeric_limits<double>::quiet_NaN());
+    if (std::isnan(v)) return std::nullopt;
+    return v;
+}
+
+bool is_constant(const std::vector<double>& values) { return st::math::effectively_constant(values); }
+
+std::optional<st::core::Error> require_variation(const std::vector<double>& values, const std::string& name) {
+    if (!is_constant(values)) return std::nullopt;
+    return st::core::make_error(st::core::ErrorCode::InsufficientData,
+                                "All values of " + name + " are identical; nothing can be estimated");
+}
+
+st::math::SummaryStats describe_stats(const std::vector<double>& values, double trim_fraction,
+                                      double winsor_fraction) {
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    auto s = st::math::compute_summary_stats(values, trim_fraction, winsor_fraction);
+    if (s.count > 0 && is_constant(values)) {
+        // The accumulated mean can differ from the common value in the last bit; undo that.
+        s.mean = s.trimmed_mean = s.winsorized_mean = s.median = s.minimum;
+        s.variance = s.stddev = s.std_error = s.winsorized_sigma = 0.0;
+        s.mean_abs_deviation = s.mad = s.sbi = 0.0;
+        if (s.coeff_of_variation) s.coeff_of_variation = 0.0;
+        if (s.gini) s.gini = 0.0;
+        if (s.geometric_stddev) s.geometric_stddev = 1.0;
+        s.skewness = s.stnd_skewness = s.kurtosis = s.stnd_kurtosis = nan;
+    }
+    if (s.count < 2) s.variance = s.stddev = s.std_error = s.winsorized_sigma = nan;
+    if (s.count < 3) s.skewness = s.stnd_skewness = nan;
+    if (s.count < 4) s.kurtosis = s.stnd_kurtosis = nan;
+    return s;
+}
+
+double dist_sf(st::math::DistKind kind, double x, const std::vector<double>& p) {
+    using st::math::DistKind;
+    namespace bm = boost::math;
+    namespace bp = boost::math::policies;
+    // Invalid parameters give NaN instead of an exception.
+    using Quiet = bp::policy<bp::domain_error<bp::ignore_error>, bp::pole_error<bp::ignore_error>,
+                             bp::overflow_error<bp::ignore_error>, bp::evaluation_error<bp::ignore_error>>;
+    const double a = !p.empty() ? p[0] : 0.0;
+    const double b = p.size() > 1 ? p[1] : 1.0;
+    auto sf = [](const auto& d, double v) { return bm::cdf(bm::complement(d, v)); };
+    if (std::isnan(x)) return std::numeric_limits<double>::quiet_NaN();
+    if (std::isinf(x)) return x > 0.0 ? 0.0 : 1.0;
+    switch (kind) {
+        case DistKind::Normal:       return st::math::normal_sf(x, a, b);
+        case DistKind::Lognormal:    return x > 0.0 ? sf(bm::lognormal_distribution<double, Quiet>(a, b), x) : 1.0;
+        case DistKind::Exponential:  return x > 0.0 ? sf(bm::exponential_distribution<double, Quiet>(a), x) : 1.0;
+        case DistKind::Weibull:      return x > 0.0 ? sf(bm::weibull_distribution<double, Quiet>(a, b), x) : 1.0;
+        case DistKind::Gamma:        return st::math::gamma_sf(x, a, b);
+        case DistKind::Beta:         return st::math::beta_sf(x, a, b);
+        case DistKind::Logistic:     return sf(bm::logistic_distribution<double, Quiet>(a, b), x);
+        case DistKind::Loglogistic:  return x > 0.0 ? sf(bm::logistic_distribution<double, Quiet>(a, b), std::log(x)) : 1.0;
+        case DistKind::ExtremeValue: return sf(bm::extreme_value_distribution<double, Quiet>(a, b), x);
+        case DistKind::Uniform:      return sf(bm::uniform_distribution<double, Quiet>(a, b), x);
+        case DistKind::Cauchy:       return sf(bm::cauchy_distribution<double, Quiet>(a, b), x);
+        case DistKind::Laplace:      return sf(bm::laplace_distribution<double, Quiet>(a, b), x);
+        case DistKind::Pareto:       return x > b ? sf(bm::pareto_distribution<double, Quiet>(b, a), x) : 1.0;
+        case DistKind::ChiSquared:   return st::math::chi2_sf(x, a);
+        case DistKind::StudentT:     return st::math::t_sf(x, a);
+        case DistKind::FisherF:      return st::math::f_sf(x, a, b);
+        case DistKind::Poisson:      return x >= 0.0 ? sf(bm::poisson_distribution<double, Quiet>(a), std::floor(x)) : 1.0;
+        case DistKind::Binomial:     return x < 0.0 ? 1.0 : x >= a ? 0.0 : sf(bm::binomial_distribution<double, Quiet>(a, b), std::floor(x));
+        case DistKind::NegativeBinomial: return x >= 0.0 ? sf(bm::negative_binomial_distribution<double, Quiet>(a, b), std::floor(x)) : 1.0;
+        case DistKind::Geometric:    return x >= 0.0 ? sf(bm::geometric_distribution<double, Quiet>(a), std::floor(x)) : 1.0;
+    }
+    return std::numeric_limits<double>::quiet_NaN();
 }
 
 std::string to_lower_ascii(std::string_view s) {
@@ -69,6 +207,7 @@ st::core::Result<NumericColumnData> extract_numeric_column(
             ++out.missing_count;
         }
     }
+    if (auto err = check_magnitude(out.values, out.name)) return *err;
     return out;
 }
 
@@ -118,6 +257,9 @@ st::core::Result<MultiNumericData> extract_multi_numeric(
             out.cols[j].push_back(ptrs[j]->as_double(r));
         }
     }
+    for (std::size_t j = 0; j < ptrs.size(); ++j) {
+        if (auto err = check_magnitude(out.cols[j], out.names[j])) return *err;
+    }
     return out;
 }
 
@@ -139,6 +281,7 @@ st::core::Result<CategoryColumnData> extract_category_column(
     const std::size_t nrows = col->size();
     out.values.reserve(nrows);
     out.row_indices.reserve(nrows);
+    LevelSet levels(*col);
     for (std::size_t r = 0; r < nrows; ++r) {
         if (request.is_row_excluded(r)) continue;
         if (col->is_missing(r)) {
@@ -147,7 +290,9 @@ st::core::Result<CategoryColumnData> extract_category_column(
         }
         out.values.push_back(col->as_string(r));
         out.row_indices.push_back(r);
+        levels.add(out.values.back(), col->as_double(r));
     }
+    out.levels = levels.ordered();
     return out;
 }
 
@@ -156,7 +301,8 @@ st::core::Result<PairedCategoryData> extract_contingency(
     const st::engine::ProcedureRequest& request,
     const std::string& row_col_name,
     const std::string& col_col_name,
-    const std::string& freq_col_name) {
+    const std::string& freq_col_name,
+    bool order_of_appearance) {
     const auto* rcol = databook.resolve_column(row_col_name);
     const auto* ccol = databook.resolve_column(col_col_name);
     if (!rcol) {
@@ -178,48 +324,63 @@ st::core::Result<PairedCategoryData> extract_contingency(
     PairedCategoryData out;
     out.row_name = rcol->name;
     out.col_name = ccol->name;
-    const std::size_t nrows = std::min(rcol->size(), ccol->size());
-    std::map<std::string, std::size_t> rmap;
-    std::map<std::string, std::size_t> cmap;
+    const std::size_t nrows = std::max(rcol->size(), ccol->size());
+    LevelSet rlevels(*rcol, order_of_appearance);
+    LevelSet clevels(*ccol, order_of_appearance);
     std::vector<double> wts;
     for (std::size_t r = 0; r < nrows; ++r) {
         if (request.is_row_excluded(r)) continue;
-        if (rcol->is_missing(r) || ccol->is_missing(r)) continue;
+        if (rcol->is_missing(r) || ccol->is_missing(r)) {
+            ++out.missing_count;
+            continue;
+        }
         double w = 1.0;
         if (fcol) {
-            if (r >= fcol->size()) continue;
             w = fcol->as_double(r);
-            if (!st::core::is_finite_data(w) || w < 0.0) continue;
+            if (!st::core::is_finite_data(w)) {
+                ++out.missing_count;
+                continue;
+            }
+            if (w < 0.0) {
+                return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                            "Negative frequency in " + fcol->name + ", row " + std::to_string(r + 1));
+            }
+            if (w == 0.0) continue;  // contributes nothing; an all-zero level would distort the degrees of freedom
         }
-        const std::string rv = rcol->as_string(r);
-        const std::string cv = ccol->as_string(r);
-        out.row_vals.push_back(rv);
-        out.col_vals.push_back(cv);
+        out.row_vals.push_back(rcol->as_string(r));
+        out.col_vals.push_back(ccol->as_string(r));
         wts.push_back(w);
-        rmap.try_emplace(rv, 0);
-        cmap.try_emplace(cv, 0);
+        rlevels.add(out.row_vals.back(), rcol->as_double(r));
+        clevels.add(out.col_vals.back(), ccol->as_double(r));
     }
     if (out.row_vals.empty()) {
         return st::core::make_error(st::core::ErrorCode::InsufficientData,
-                                    "No complete paired observations found");
+                                    fcol ? "No complete rows with a positive frequency found"
+                                         : "No complete paired observations found");
     }
-    std::size_t ri = 0;
-    for (auto& [k, idx] : rmap) {
-        idx = ri++;
-        out.row_levels.push_back(k);
+    out.row_levels = rlevels.ordered();
+    out.col_levels = clevels.ordered();
+    out.row_scores = rlevels.scores();
+    out.col_scores = clevels.scores();
+    constexpr std::size_t kMaxCells = 40000;
+    if (out.row_levels.size() * out.col_levels.size() > kMaxCells) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                    "The table would have " + std::to_string(out.row_levels.size()) + " x " +
+                                    std::to_string(out.col_levels.size()) + " cells (limit " +
+                                    std::to_string(kMaxCells) + "); use columns with fewer distinct values");
     }
-    std::size_t ci = 0;
-    for (auto& [k, idx] : cmap) {
-        idx = ci++;
-        out.col_levels.push_back(k);
-    }
+    std::map<std::string, Eigen::Index> rmap;
+    std::map<std::string, Eigen::Index> cmap;
+    for (const auto& l : out.row_levels) rmap.emplace(l, static_cast<Eigen::Index>(rmap.size()));
+    for (const auto& l : out.col_levels) cmap.emplace(l, static_cast<Eigen::Index>(cmap.size()));
     out.counts = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(out.row_levels.size()),
                                        static_cast<Eigen::Index>(out.col_levels.size()));
     for (std::size_t i = 0; i < out.row_vals.size(); ++i) {
-        const auto r_idx = static_cast<Eigen::Index>(rmap[out.row_vals[i]]);
-        const auto c_idx = static_cast<Eigen::Index>(cmap[out.col_vals[i]]);
-        out.counts(r_idx, c_idx) += wts[i];
+        out.counts(rmap[out.row_vals[i]], cmap[out.col_vals[i]]) += wts[i];
         out.total += wts[i];
+    }
+    if (!std::isfinite(out.total)) {
+        return st::core::make_error(st::core::ErrorCode::InvalidArgument, "Frequencies are too large to total");
     }
     return out;
 }
@@ -242,7 +403,9 @@ st::core::Result<GroupedData> extract_grouped_numeric(
     GroupedData out;
     out.data_name = dcol->name;
     out.group_name = gcol->name;
-    const std::size_t nrows = std::min(dcol->size(), gcol->size());
+    const std::size_t nrows = std::max(dcol->size(), gcol->size());
+    LevelSet levels(*gcol);
+    std::vector<double> all;
     for (std::size_t r = 0; r < nrows; ++r) {
         if (request.is_row_excluded(r)) continue;
         const double v = dcol->as_double(r);
@@ -252,12 +415,11 @@ st::core::Result<GroupedData> extract_grouped_numeric(
         }
         const std::string grp = gcol->as_string(r);
         out.groups[grp].push_back(v);
+        levels.add(grp, gcol->as_double(r));
+        all.push_back(v);
     }
-    out.group_order.reserve(out.groups.size());
-    for (const auto& [k, unused_vals] : out.groups) {
-        (void)unused_vals;
-        out.group_order.push_back(k);
-    }
+    if (auto err = check_magnitude(all, out.data_name)) return *err;
+    out.group_order = levels.ordered();
     if (out.groups.empty()) {
         return st::core::make_error(st::core::ErrorCode::InsufficientData,
                                     "No valid grouped observations found");
@@ -266,185 +428,43 @@ st::core::Result<GroupedData> extract_grouped_numeric(
 }
 
 // ---- Shapiro-Wilk (Royston AS R94 approximation) ---------------------------
-namespace {
-double poly_eval(const std::initializer_list<double>& coeffs, double x) {
-    double acc = 0.0;
-    for (double c : coeffs) acc = acc * x + c;
-    return acc;
-}
-}  // namespace
-
 NormalityResult shapiro_wilk_test(const std::vector<double>& raw) {
-    NormalityResult res;
-    const auto x = st::math::clean_and_sort(raw);
-    const std::size_t n = x.size();
-    if (n < 3 || n > 5000) return res;
-    const double nd = static_cast<double>(n);
-
-    const double mean = std::accumulate(x.begin(), x.end(), 0.0) / nd;
-    double ss = 0.0;
-    for (double v : x) {
-        const double d = v - mean;
-        ss += d * d;
-    }
-    if (ss <= 0.0) {
-        res.stat = 1.0;
-        res.p_value = 0.0;
-        res.valid = true;
-        return res;
-    }
-
-    const std::size_t half = n / 2;
-    std::vector<double> m(n, 0.0);
-    double m_ss = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double prob = (static_cast<double>(i + 1) - 0.375) / (nd + 0.25);
-        m[i] = st::math::normal_quantile(prob);
-        m_ss += m[i] * m[i];
-    }
-
-    std::vector<double> a(n, 0.0);
-    if (n == 3) {
-        const double s = std::sqrt(0.5);
-        a[0] = -s;
-        a[2] = s;
-    } else {
-        const double u = 1.0 / std::sqrt(nd);
-        const double inv_sqrt_m = 1.0 / std::sqrt(m_ss);
-        const double an = poly_eval({-2.706056, 4.434685, -2.071190, -0.147981, 0.221157, m[n - 1] * inv_sqrt_m}, u);
-        a[n - 1] = an;
-        a[0] = -an;
-        double phi = 0.0;
-        if (n <= 5) {
-            phi = (m_ss - 2.0 * m[n - 1] * m[n - 1]) / (1.0 - 2.0 * an * an);
-        } else {
-            const double an1 = poly_eval({-3.582633, 5.682633, -1.752461, -0.293762, 0.042981, m[n - 2] * inv_sqrt_m}, u);
-            a[n - 2] = an1;
-            a[1] = -an1;
-            phi = (m_ss - 2.0 * m[n - 1] * m[n - 1] - 2.0 * m[n - 2] * m[n - 2]) /
-                  (1.0 - 2.0 * an * an - 2.0 * an1 * an1);
-        }
-        const double sqrt_phi = (phi > 0.0) ? std::sqrt(phi) : 1.0;
-        const std::size_t start_i = (n <= 5) ? 1 : 2;
-        for (std::size_t i = start_i; i < n - start_i; ++i) {
-            a[i] = m[i] / sqrt_phi;
-        }
-    }
-
-    double num = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        num += a[i] * x[i];
-    }
-    double W = (num * num) / ss;
-    W = std::clamp(W, 0.0, 1.0);
-    res.stat = W;
-    res.valid = true;
-    (void)half;
-
-    if (W >= 1.0 - 1e-12) {
-        res.p_value = 1.0;
-        return res;
-    }
-
-    // Royston p-value transformation
-    double z = 0.0;
-    if (n == 3) {
-        constexpr double stqr = 1.0471975511965976;  // pi/3
-        const double p = (6.0 / kPi) * (std::asin(std::sqrt(W)) - stqr);
-        res.p_value = std::clamp(p, 0.0, 1.0);
-        return res;
-    } else if (n <= 11) {
-        const double gamma = 0.459 * nd - 2.273;
-        const double lw = std::log(std::max(1.0 - W, 1e-15));
-        if (gamma <= lw) {
-            res.p_value = 0.0;
-            return res;
-        }
-        const double y = -std::log(gamma - lw);
-        const double mu = poly_eval({-0.0006714, 0.025054, -0.39978, 0.5440}, nd);
-        const double sigma = std::exp(poly_eval({-0.0020322, 0.062767, -0.77857, 1.3822}, nd));
-        z = (y - mu) / std::max(sigma, 1e-12);
-    } else {
-        const double ln = std::log(nd);
-        const double y = std::log(std::max(1.0 - W, 1e-15));
-        const double mu = poly_eval({0.0038915, -0.083751, -0.31082, -1.5861}, ln);
-        const double sigma = std::exp(poly_eval({0.0030302, -0.082676, -0.4803}, ln));
-        z = (y - mu) / std::max(sigma, 1e-12);
-    }
-    res.p_value = std::clamp(1.0 - st::math::normal_cdf(z), 0.0, 1.0);
-    return res;
-}
-
-NormalityResult anderson_darling_normal_test(const std::vector<double>& raw) {
-    NormalityResult res;
-    const auto x = st::math::clean_and_sort(raw);
-    const std::size_t n = x.size();
-    if (n < 5) return res;
-    const auto s = st::math::compute_summary_stats(x);
-    if (s.stddev <= 0.0) return res;
-    const double nd = static_cast<double>(n);
-    double sum = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double f1 = std::clamp(st::math::normal_cdf(x[i], s.mean, s.stddev), 1e-15, 1.0 - 1e-15);
-        const double f2 = std::clamp(st::math::normal_cdf(x[n - 1 - i], s.mean, s.stddev), 1e-15, 1.0 - 1e-15);
-        sum += (2.0 * static_cast<double>(i) + 1.0) * (std::log(f1) + std::log(1.0 - f2));
-    }
-    const double a2 = std::max(0.0, -nd - sum / nd);
-    const double a2_star = a2 * (1.0 + 0.75 / nd + 2.25 / (nd * nd));
-    double p = 1.0;
-    if (a2_star >= 0.6) {
-        p = std::exp(1.2937 - 5.709 * a2_star + 0.0186 * a2_star * a2_star);
-    } else if (a2_star > 0.34) {
-        p = std::exp(0.9177 - 4.279 * a2_star - 1.38 * a2_star * a2_star);
-    } else if (a2_star > 0.2) {
-        p = 1.0 - std::exp(-8.318 + 42.796 * a2_star - 59.938 * a2_star * a2_star);
-    } else {
-        p = 1.0 - std::exp(-13.436 + 101.14 * a2_star - 223.73 * a2_star * a2_star);
-    }
-    res.stat = a2;
-    res.aux = a2_star;
-    res.p_value = std::clamp(p, 0.0, 1.0);
-    res.valid = true;
-    return res;
+    const auto r = st::math::shapiro_wilk_test(raw);
+    if (std::isnan(r.p_value)) return {};
+    return {r.statistic, r.p_value, true};
 }
 
 Chi2IndepResult compute_chi2_independence(const Eigen::MatrixXd& obs) {
     Chi2IndepResult res;
-    const Eigen::Index r = obs.rows();
-    const Eigen::Index c = obs.cols();
-    if (r < 2 || c < 2) return res;
+    const auto base = st::math::chi2_independence(obs);
+    if (base.expected.size() == 0) return res;
+    res.chi2 = base.chi2;
+    res.df = base.df;
+    res.p_value = base.p_value;
+    res.cramers_v = base.cramers_v;
+    res.phi = base.phi;
+    res.expected = base.expected;
+
     const Eigen::VectorXd row_sums = obs.rowwise().sum();
     const Eigen::VectorXd col_sums = obs.colwise().sum();
     const double total = row_sums.sum();
-    if (total <= 0.0) return res;
-
-    res.expected = Eigen::MatrixXd::Zero(r, c);
-    res.std_residuals = Eigen::MatrixXd::Zero(r, c);
-    double chi2 = 0.0;
+    res.contingency_coeff = std::sqrt(res.chi2 / (res.chi2 + total));
+    res.adj_residuals = Eigen::MatrixXd::Constant(obs.rows(), obs.cols(), std::numeric_limits<double>::quiet_NaN());
     double yates = 0.0;
-    for (Eigen::Index i = 0; i < r; ++i) {
-        for (Eigen::Index j = 0; j < c; ++j) {
-            const double e = (row_sums(i) * col_sums(j)) / total;
-            res.expected(i, j) = e;
-            if (e > 0.0) {
-                const double d = obs(i, j) - e;
-                chi2 += (d * d) / e;
-                res.std_residuals(i, j) = d / std::sqrt(e);
-                const double dy = std::max(0.0, std::abs(d) - 0.5);
-                yates += (dy * dy) / e;
-            }
+    for (Eigen::Index i = 0; i < obs.rows(); ++i) {
+        for (Eigen::Index j = 0; j < obs.cols(); ++j) {
+            const double e = res.expected(i, j);
+            if (!(e > 0.0)) continue;
+            const double d = obs(i, j) - e;
+            const double v = e * (1.0 - row_sums(i) / total) * (1.0 - col_sums(j) / total);
+            if (v > 0.0) res.adj_residuals(i, j) = d / std::sqrt(v);
+            const double dy = std::max(0.0, std::abs(d) - 0.5);
+            yates += (dy * dy) / e;
         }
     }
-    res.chi2 = chi2;
-    res.df = static_cast<double>((r - 1) * (c - 1));
-    res.p_value = std::clamp(1.0 - st::math::chi2_cdf(chi2, res.df), 0.0, 1.0);
-    const double kmin = static_cast<double>(std::min(r - 1, c - 1));
-    res.cramers_v = (kmin > 0.0) ? std::sqrt(chi2 / (total * kmin)) : 0.0;
-    res.phi = std::sqrt(chi2 / total);
-    res.contingency_coeff = std::sqrt(chi2 / (chi2 + total));
-    if (r == 2 && c == 2) {
+    if (obs.rows() == 2 && obs.cols() == 2) {
         res.yates_chi2 = yates;
-        res.yates_p_value = std::clamp(1.0 - st::math::chi2_cdf(yates, 1.0), 0.0, 1.0);
+        res.yates_p_value = st::math::chi2_sf(yates, 1.0);
     }
     return res;
 }
@@ -453,18 +473,19 @@ namespace {
 double log_factorial(std::int64_t n) {
     return std::lgamma(static_cast<double>(n) + 1.0);
 }
-double hypergeom_pmf(std::int64_t x, std::int64_t r1, std::int64_t r2, std::int64_t c1, std::int64_t n) {
-    const double lp = log_factorial(r1) + log_factorial(r2) + log_factorial(c1) + log_factorial(n - c1)
-                      - log_factorial(n) - log_factorial(x) - log_factorial(r1 - x)
-                      - log_factorial(c1 - x) - log_factorial(r2 - c1 + x);
-    return std::exp(lp);
+double hypergeom_log_pmf(std::int64_t x, std::int64_t r1, std::int64_t r2, std::int64_t c1, std::int64_t n) {
+    return log_factorial(r1) + log_factorial(r2) + log_factorial(c1) + log_factorial(n - c1)
+           - log_factorial(n) - log_factorial(x) - log_factorial(r1 - x)
+           - log_factorial(c1 - x) - log_factorial(r2 - c1 + x);
 }
 }  // namespace
 
 Fisher2x2Result compute_fisher_exact_2x2(std::int64_t a, std::int64_t b,
                                          std::int64_t c, std::int64_t d) {
     Fisher2x2Result res;
+    constexpr std::int64_t kMaxCount = 1'000'000'000'000;  // keeps every total exact in a double
     if (a < 0 || b < 0 || c < 0 || d < 0) return res;
+    if (a > kMaxCount || b > kMaxCount || c > kMaxCount || d > kMaxCount) return res;
     const std::int64_t r1 = a + b;
     const std::int64_t r2 = c + d;
     const std::int64_t c1 = a + c;
@@ -473,149 +494,155 @@ Fisher2x2Result compute_fisher_exact_2x2(std::int64_t a, std::int64_t b,
 
     const std::int64_t xmin = std::max<std::int64_t>(0, c1 - r2);
     const std::int64_t xmax = std::min(r1, c1);
-    const double p_obs = hypergeom_pmf(a, r1, r2, c1, n);
-    double p_left = 0.0, p_right = 0.0, p_two = 0.0;
-    for (std::int64_t x = xmin; x <= xmax; ++x) {
-        const double px = hypergeom_pmf(x, r1, r2, c1, n);
-        if (x <= a) p_left += px;
-        if (x >= a) p_right += px;
-        if (px <= p_obs * (1.0 + 1e-12)) p_two += px;
-    }
-    res.p_left = std::clamp(p_left, 0.0, 1.0);
-    res.p_right = std::clamp(p_right, 0.0, 1.0);
-    res.p_two_sided = std::clamp(p_two, 0.0, 1.0);
-    if (b * c > 0) {
-        res.odds_ratio = static_cast<double>(a * d) / static_cast<double>(b * c);
-    } else if (a * d > 0) {
-        res.odds_ratio = std::numeric_limits<double>::infinity();
+    const auto mode = std::clamp(static_cast<std::int64_t>(
+        std::floor((static_cast<double>(r1) + 1.0) * (static_cast<double>(c1) + 1.0) / (static_cast<double>(n) + 2.0))),
+        xmin, xmax);
+
+    // pmf(x+1)/pmf(x)
+    auto up = [&](std::int64_t x) {
+        return static_cast<double>(r1 - x) * static_cast<double>(c1 - x) /
+               (static_cast<double>(x + 1) * static_cast<double>(r2 - c1 + x + 1));
+    };
+    // Sum of pmf from x0 outwards (away from the mode), relative to pmf(x0). Terms decrease, so the
+    // sum is cut once they no longer matter; the cost is O(sqrt(n)), not O(n).
+    auto tail = [&](std::int64_t x0, int dir) {
+        double term = 1.0;
+        double sum = 1.0;
+        for (std::int64_t x = x0; (dir > 0) ? x < xmax : x > xmin; x += dir) {
+            term *= (dir > 0) ? up(x) : 1.0 / up(x - 1);
+            sum += term;
+            if (term < 1e-18 * sum) break;
+        }
+        return sum;
+    };
+    const double lp_mode = hypergeom_log_pmf(mode, r1, r2, c1, n);
+    const double lp_obs = hypergeom_log_pmf(a, r1, r2, c1, n);
+    const double norm = tail(mode, 1) + tail(mode, -1) - 1.0;  // total mass / pmf(mode)
+    auto prob = [&](std::int64_t x0, int dir) {
+        return std::exp(hypergeom_log_pmf(x0, r1, r2, c1, n) - lp_mode) * tail(x0, dir) / norm;
+    };
+    const double p_at = std::exp(lp_obs - lp_mode) / norm;
+    if (a <= mode) {
+        res.p_left = prob(a, -1);
+        res.p_right = 1.0 - res.p_left + p_at;
     } else {
-        res.odds_ratio = 0.0;
+        res.p_right = prob(a, 1);
+        res.p_left = 1.0 - res.p_right + p_at;
     }
+
+    // Two-sided: all tables no more probable than the observed one. The relative tolerance (1e-7, as
+    // in R) keeps mirror-image tables whose log-probabilities differ only by rounding.
+    const double cut = lp_obs + 1e-7;
+    double two = 0.0;
+    if (hypergeom_log_pmf(mode, r1, r2, c1, n) <= cut) {
+        two = 1.0;
+    } else {
+        if (hypergeom_log_pmf(xmin, r1, r2, c1, n) <= cut) {
+            std::int64_t lo = xmin, hi = mode;  // pmf(lo) <= cut < pmf(hi)
+            while (hi - lo > 1) {
+                const std::int64_t mid = lo + (hi - lo) / 2;
+                (hypergeom_log_pmf(mid, r1, r2, c1, n) <= cut ? lo : hi) = mid;
+            }
+            two += prob(lo, -1);
+        }
+        if (hypergeom_log_pmf(xmax, r1, r2, c1, n) <= cut) {
+            std::int64_t lo = mode, hi = xmax;  // pmf(hi) <= cut < pmf(lo)
+            while (hi - lo > 1) {
+                const std::int64_t mid = lo + (hi - lo) / 2;
+                (hypergeom_log_pmf(mid, r1, r2, c1, n) <= cut ? hi : lo) = mid;
+            }
+            two += prob(hi, 1);
+        }
+    }
+    res.p_left = std::clamp(res.p_left, 0.0, 1.0);
+    res.p_right = std::clamp(res.p_right, 0.0, 1.0);
+    res.p_two_sided = std::clamp(two, 0.0, 1.0);
+    res.valid = true;
     return res;
 }
 
 GrubbsTestResult compute_grubbs_test(const std::vector<double>& raw, double alpha) {
     GrubbsTestResult res;
-    std::vector<double> vals;
-    std::vector<std::size_t> orig_idx;
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        if (st::core::is_finite_data(raw[i])) {
-            vals.push_back(raw[i]);
-            orig_idx.push_back(i);
-        }
-    }
-    const std::size_t n = vals.size();
-    if (n < 3) return res;
-    const auto s = st::math::compute_summary_stats(vals);
-    if (s.stddev <= 0.0) return res;
-
-    double max_abs = -1.0;
-    std::size_t best_pos = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        const double d = std::abs(vals[i] - s.mean);
-        if (d > max_abs) {
-            max_abs = d;
-            best_pos = i;
-        }
-    }
-    const double nd = static_cast<double>(n);
-    const double g = max_abs / s.stddev;
-    res.g_stat = g;
-    res.index = orig_idx[best_pos];
-    res.value = vals[best_pos];
+    const auto g = st::math::grubbs_outlier_test(raw);
+    if (std::isnan(g.p_value)) return res;
+    res.g_stat = g.g_stat;
+    res.index = g.index;
+    res.value = g.value;
+    res.p_value = g.p_value;
     res.valid = true;
-
-    const double df = nd - 2.0;
-    const double t_crit = st::math::t_quantile(1.0 - alpha / (2.0 * nd), df);
-    res.g_crit = ((nd - 1.0) / std::sqrt(nd)) * std::sqrt((t_crit * t_crit) / (df + t_crit * t_crit));
-
-    const double denom = (nd - 1.0) * (nd - 1.0) / nd - g * g;
-    if (denom <= 0.0) {
-        res.p_value = 0.0;
-    } else {
-        const double t_sq = (df * g * g) / denom;
-        const double t_abs = std::sqrt(std::max(0.0, t_sq));
-        const double p_one = 1.0 - st::math::t_cdf(t_abs, df);
-        res.p_value = std::clamp(2.0 * nd * p_one, 0.0, 1.0);
-    }
+    const double n = static_cast<double>(st::math::clean_and_sort(raw).size());
+    const double t = st::math::t_quantile(1.0 - alpha / (2.0 * n), n - 2.0);
+    res.g_crit = ((n - 1.0) / std::sqrt(n)) * std::sqrt((t * t) / (n - 2.0 + t * t));
     return res;
 }
 
-DixonTestResult compute_dixon_q_test(const std::vector<double>& raw) {
-    DixonTestResult res;
-    struct Item { double val; std::size_t idx; };
-    std::vector<Item> items;
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        if (st::core::is_finite_data(raw[i])) {
-            items.push_back({raw[i], i});
+namespace {
+
+// Normal cdf without the overhead of a distribution object; called ~10^4 times per Dixon p-value.
+double phi_cdf(double z) { return 0.5 * std::erfc(-z / std::numbers::sqrt2); }
+double phi_pdf(double z) { return std::exp(-0.5 * z * z) / std::sqrt(2.0 * kPi); }
+
+// Integral of phi(v) phi(v + w) g(v, w) over all v and w > 0, i.e. over a pair of order statistics.
+template <typename G>
+double order_pair_integral(const G& g) {
+    using Rule = boost::math::quadrature::gauss<double, 30>;
+    double total = 0.0;
+    for (double v = -8.5; v <= 8.5; v += 0.17) {  // trapezoid: spectrally accurate for this decay
+        auto inner = [&](double w) { return phi_pdf(v + w) * g(v, w); };
+        total += phi_pdf(v) * (Rule::integrate(inner, 0.0, 4.0) + Rule::integrate(inner, 4.0, 14.0));
+    }
+    return total * 0.17;
+}
+
+// P(R >= r) for R = (x(n) - x(n-k)) / (x(n) - x(2)), k = 1 or 2, in a normal sample of size n.
+double dixon_one_sided_p(double r, int n, int k) {
+    const int m = n - 3;  // observations strictly between x(2) and x(n)
+    const double coef = static_cast<double>(n) * (n - 1.0) * (n - 2.0);
+    const double p = coef * order_pair_integral([&](double v, double w) {
+        const double fv = phi_cdf(v);
+        const double fc = phi_cdf(v + w * (1.0 - r));
+        const double below = std::max(0.0, fc - fv);
+        double prob = std::pow(below, m);
+        if (k == 2) prob += m * std::pow(below, m - 1) * std::max(0.0, phi_cdf(v + w) - fc);
+        return fv * prob;
+    });
+    return std::clamp(p, 0.0, 1.0);
+}
+
+// P(max of the two end gaps / range >= r).
+double dixon_two_sided_p(double r, int n) {
+    const int m = n - 2;
+    const double p = static_cast<double>(n) * (n - 1.0) * order_pair_integral([&](double v, double w) {
+        const double one = phi_cdf(v + w * (1.0 - r)) - phi_cdf(v);
+        const double both = r < 0.5 ? phi_cdf(v + w * (1.0 - r)) - phi_cdf(v + w * r) : 0.0;
+        return 2.0 * std::pow(std::max(0.0, one), m) - std::pow(std::max(0.0, both), m);
+    });
+    return std::clamp(p, 0.0, 1.0);
+}
+
+}  // namespace
+
+std::vector<DixonSituation> compute_dixon_tests(const std::vector<double>& raw) {
+    const auto x = st::math::clean_and_sort(raw);
+    const std::size_t n = x.size();
+    std::vector<DixonSituation> out;
+    if (n < 4 || n > 30 || is_constant(x)) return out;
+    const int ni = static_cast<int>(n);
+
+    auto add = [&](const char* label, double num, double den, auto&& p_of) {
+        if (den > 0.0) {
+            const double r = num / den;
+            out.push_back({label, r, p_of(r)});
         }
-    }
-    const std::size_t n = items.size();
-    if (n < 3) return res;
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.val < b.val; });
-    const double range = items.back().val - items.front().val;
-    if (range <= 0.0) return res;
-
-    const double q_lo = (items[1].val - items[0].val) / range;
-    const double q_hi = (items[n - 1].val - items[n - 2].val) / range;
-    if (q_hi >= q_lo) {
-        res.q_stat = q_hi;
-        res.index = items[n - 1].idx;
-        res.value = items[n - 1].val;
-        res.is_high = true;
-    } else {
-        res.q_stat = q_lo;
-        res.index = items[0].idx;
-        res.value = items[0].val;
-        res.is_high = false;
-    }
-    res.valid = true;
-
-    // Rorabacher (1991) two-sided alpha = 0.05 critical values for n = 3..30
-    static constexpr std::array<double, 28> kCrit05 = {
-        0.970, 0.829, 0.710, 0.625, 0.568, 0.526, 0.493, 0.466,  // 3..10
-        0.444, 0.426, 0.410, 0.396, 0.384, 0.374, 0.365, 0.356,  // 11..18
-        0.349, 0.342, 0.337, 0.331, 0.326, 0.321, 0.317, 0.312,  // 19..26
-        0.308, 0.305, 0.301, 0.298                                // 27..30
     };
-    const std::size_t idx = std::clamp<std::size_t>(n, 3, 30) - 3;
-    res.q_crit_05 = kCrit05[idx];
-
-    if (n == 3) {
-        // Exact distribution approximation for n=3 two-sided
-        const double q = std::clamp(res.q_stat, 0.0, 1.0);
-        res.p_value = std::clamp((3.0 / kPi) * std::acos((2.0 * q - 1.0) / std::sqrt(q * q - q + 1.0)), 0.0, 1.0);
-    } else {
-        // Compare against alpha=0.10, 0.05, 0.01 critical thresholds for smooth approximation
-        static constexpr std::array<double, 28> kCrit10 = {
-            0.941, 0.765, 0.642, 0.560, 0.507, 0.468, 0.437, 0.412,
-            0.392, 0.376, 0.361, 0.349, 0.338, 0.329, 0.320, 0.313,
-            0.306, 0.300, 0.295, 0.290, 0.285, 0.281, 0.277, 0.273,
-            0.269, 0.266, 0.263, 0.260
-        };
-        static constexpr std::array<double, 28> kCrit01 = {
-            0.994, 0.926, 0.821, 0.740, 0.680, 0.634, 0.598, 0.568,
-            0.542, 0.522, 0.503, 0.488, 0.475, 0.463, 0.452, 0.442,
-            0.433, 0.425, 0.418, 0.411, 0.404, 0.399, 0.393, 0.388,
-            0.384, 0.380, 0.376, 0.372
-        };
-        const double q10 = kCrit10[idx];
-        const double q05 = kCrit05[idx];
-        const double q01 = kCrit01[idx];
-        if (res.q_stat >= q01) {
-            res.p_value = std::clamp(0.01 * (1.0 - res.q_stat) / std::max(1.0 - q01, 1e-6), 0.0, 0.01);
-        } else if (res.q_stat >= q05) {
-            const double t = (res.q_stat - q05) / std::max(q01 - q05, 1e-6);
-            res.p_value = 0.05 * (1.0 - t) + 0.01 * t;
-        } else if (res.q_stat >= q10) {
-            const double t = (res.q_stat - q10) / std::max(q05 - q10, 1e-6);
-            res.p_value = 0.10 * (1.0 - t) + 0.05 * t;
-        } else {
-            const double t = std::clamp(res.q_stat / std::max(q10, 1e-6), 0.0, 1.0);
-            res.p_value = 1.0 * (1.0 - t) + 0.10 * t;
-        }
-    }
-    return res;
+    const double hi = x[n - 1] - x[n - 2];
+    const double lo = x[1] - x[0];
+    add("1 outlier on right", hi, x[n - 1] - x[1], [&](double r) { return dixon_one_sided_p(r, ni, 1); });
+    add("1 outlier on left", lo, x[n - 2] - x[0], [&](double r) { return dixon_one_sided_p(r, ni, 1); });
+    add("2 outliers on right", x[n - 1] - x[n - 3], x[n - 1] - x[1], [&](double r) { return dixon_one_sided_p(r, ni, 2); });
+    add("2 outliers on left", x[2] - x[0], x[n - 2] - x[0], [&](double r) { return dixon_one_sided_p(r, ni, 2); });
+    add("1 outlier on either side", std::max(hi, lo), x[n - 1] - x[0], [&](double r) { return dixon_two_sided_p(r, ni); });
+    return out;
 }
 
 double normal_two_sided_k(double n, double p_prop, double conf) {
@@ -720,7 +747,7 @@ NonparamTolResult compute_nonparam_tolerance(const std::vector<double>& sorted,
     return res;
 }
 
-st::math::DistKind parse_dist_kind(const std::string& name) {
+std::optional<st::math::DistKind> parse_dist_kind(const std::string& name) {
     const std::string s = to_lower_ascii(name);
     if (s == "normal" || s == "gaussian" || s == "norm") return st::math::DistKind::Normal;
     if (s == "lognormal" || s == "lognorm") return st::math::DistKind::Lognormal;
@@ -744,7 +771,7 @@ st::math::DistKind parse_dist_kind(const std::string& name) {
     if (s == "negativebinomial" || s == "negative binomial" || s == "negbin")
         return st::math::DistKind::NegativeBinomial;
     if (s == "geometric") return st::math::DistKind::Geometric;
-    return st::math::DistKind::Normal;
+    return std::nullopt;
 }
 
 std::string dist_kind_label(st::math::DistKind kind) {
@@ -774,12 +801,12 @@ std::string dist_kind_label(st::math::DistKind kind) {
 }
 
 double corr_pvalue(double r, std::size_t n) {
-    if (n < 3 || !std::isfinite(r)) return 1.0;
+    if (n < 3 || !std::isfinite(r)) return std::numeric_limits<double>::quiet_NaN();
     const double r_clamped = std::clamp(r, -1.0, 1.0);
     if (std::abs(r_clamped) >= 1.0 - 1e-12) return 0.0;
     const double df = static_cast<double>(n - 2);
     const double t_abs = std::abs(r_clamped) * std::sqrt(df / (1.0 - r_clamped * r_clamped));
-    return std::clamp(2.0 * (1.0 - st::math::t_cdf(t_abs, df)), 0.0, 1.0);
+    return std::clamp(2.0 * dist_sf(st::math::DistKind::StudentT, t_abs, {df}), 0.0, 1.0);
 }
 
 double log_normal_pdf(double x, double mu, double sigma) {

@@ -6,6 +6,7 @@
 #include "st/model/datasheet.hpp"
 #include "st/proc/relate.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <random>
@@ -352,7 +353,7 @@ TEST_CASE("TEXTMINING extracts TF-IDF terms and document similarity", "[proc_rel
 TEST_CASE("Smoke test remaining Relate procedures", "[proc_relate][smoke]") {
     auto reg = make_registry();
     DataBook db;
-    std::vector<double> x1, x2, x3, y, cnt, zcnt, bin, dose, tot;
+    std::vector<double> x1, x2, x3, y, cnt, zcnt, bin, dose, tot, killed;
     std::vector<std::string> grp, cat1, cat2, ord;
     for (int i = 0; i < 24; ++i) {
         double v = static_cast<double>(i + 1);
@@ -365,6 +366,7 @@ TEST_CASE("Smoke test remaining Relate procedures", "[proc_relate][smoke]") {
         bin.push_back(i >= 12 ? 1.0 : 0.0);
         dose.push_back(0.5 * v);
         tot.push_back(10.0);
+        killed.push_back(std::min(10.0, std::round(v / 2.5)));
         grp.push_back(i < 12 ? "G1" : "G2");
         cat1.push_back(i % 2 == 0 ? "R1" : "R2");
         cat2.push_back(i % 3 == 0 ? "C1" : (i % 3 == 1 ? "C2" : "C3"));
@@ -380,6 +382,7 @@ TEST_CASE("Smoke test remaining Relate procedures", "[proc_relate][smoke]") {
     sh.add_column(Column::make_numeric("BIN", bin));
     sh.add_column(Column::make_numeric("DOSE", dose));
     sh.add_column(Column::make_numeric("TOT", tot));
+    sh.add_column(Column::make_numeric("KILLED", killed));
     sh.add_column(Column::make_text("GRP", grp));
     sh.add_column(Column::make_text("CAT1", cat1));
     sh.add_column(Column::make_text("CAT2", cat2));
@@ -409,7 +412,8 @@ TEST_CASE("Smoke test remaining Relate procedures", "[proc_relate][smoke]") {
     check_run("ORDINALREG", {{"Y", "ORD"}, {"X", "X1"}});
     check_run("NEGBINREG", {{"Y", "CNT"}, {"X", "X1"}});
     check_run("ZINB", {{"Y", "ZCNT"}, {"X", "X1"}});
-    check_run("PROBIT", {{"Dose", "DOSE"}, {"Response", "CNT"}, {"Total", "TOT"}});
+    // KILLED never exceeds TOT; CNT does, which is now an error.
+    check_run("PROBIT", {{"Dose", "DOSE"}, {"Response", "KILLED"}, {"Total", "TOT"}});
     check_run("FACTOR", {{"Variables", "X1, X2, X3"}}, {{"n_factors", 2}});
     check_run("CLUSTER", {{"Variables", "X1, X2, X3"}}, {{"n_clusters", 3}});
     check_run("CANONICAL", {{"Set1", "X1, X2"}, {"Set2", "X3, Y"}});

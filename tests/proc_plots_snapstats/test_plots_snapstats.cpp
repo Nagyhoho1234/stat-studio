@@ -246,7 +246,8 @@ TEST_CASE("All 7 SnapStats produce executive summaries and accurate metrics", "[
         REQUIRE(r.has_value());
         CHECK(r->scalars.at("mean") == Approx(10.075).epsilon(1e-3));
         CHECK(!r->analysis_summary.empty());
-        CHECK(r->plots.size() == 2);
+        // Histogram, Q-Q plot, plus the box plot and time sequence plot the specification asks for.
+        CHECK(r->plots.size() == 4);
     }
     {
         ProcedureRequest req; req.inputs = {{"Sample1", "W"}, {"Sample2", "G2"}};

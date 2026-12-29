@@ -7,6 +7,7 @@ st_add_library(proc_spc
         src/spc_capability.cpp
         src/spc_gage.cpp
         src/spc_sampling_qm.cpp
+        src/spc_milstd_tables.cpp
         src/spc_register.cpp
     HEADERS
         include/st/proc/spc.hpp

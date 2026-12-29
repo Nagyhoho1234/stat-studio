@@ -1,4 +1,5 @@
 #include "st/engine/output.hpp"
+#include "st/model/json_util.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +28,8 @@ std::string cell_to_string(const CellValue& c, int sig_digits) {
         if constexpr (std::is_same_v<T, std::monostate>) {
             return "";
         } else if constexpr (std::is_same_v<T, double>) {
-            if (!std::isfinite(v)) return "NA";
+            if (std::isnan(v)) return "NA";
+            if (std::isinf(v)) return v > 0.0 ? "Infinity" : "-Infinity";
             std::ostringstream oss;
             oss << std::setprecision(sig_digits) << v;
             return oss.str();
@@ -142,7 +144,8 @@ nlohmann::json PlotSpec::to_json() const {
             {"line_width", s.line_width},
             {"marker_size", s.marker_size},
             {"show_markers", s.show_markers},
-            {"show_line", s.show_line}
+            {"show_line", s.show_line},
+            {"stacked", s.stacked}
         });
     }
     nlohmann::json refs_j = nlohmann::json::array();
@@ -181,21 +184,37 @@ nlohmann::json PlotSpec::to_json() const {
     };
 }
 
+namespace {
+using st::model::json_field_or;
+
+PlotKind plot_kind(const nlohmann::json& j, PlotKind fallback) {
+    const int k = json_field_or(j, "kind", static_cast<int>(fallback));
+    return (k >= 0 && k <= static_cast<int>(PlotKind::Diagram)) ? static_cast<PlotKind>(k) : fallback;
+}
+
+// NaN is written as null; do not turn it into a line at 0.
+double number_or_nan(const nlohmann::json& j, const char* key, double fallback) {
+    if (j.is_object() && j.contains(key) && j[key].is_null()) return std::numeric_limits<double>::quiet_NaN();
+    return json_field_or(j, key, fallback);
+}
+}  // namespace
+
+// Never throws: fields of the wrong type take their defaults.
 PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
     PlotSpec p;
     if (!j.is_object()) return p;
-    p.key = j.value("key", "");
-    p.title = j.value("title", "");
-    p.subtitle = j.value("subtitle", "");
-    p.kind = static_cast<PlotKind>(j.value("kind", 0));
-    p.x_label = j.value("x_label", "");
-    p.y_label = j.value("y_label", "");
-    p.z_label = j.value("z_label", "");
+    p.key = json_field_or(j, "key", std::string(""));
+    p.title = json_field_or(j, "title", std::string(""));
+    p.subtitle = json_field_or(j, "subtitle", std::string(""));
+    p.kind = plot_kind(j, PlotKind::Scatter);
+    p.x_label = json_field_or(j, "x_label", std::string(""));
+    p.y_label = json_field_or(j, "y_label", std::string(""));
+    p.z_label = json_field_or(j, "z_label", std::string(""));
     if (j.contains("series") && j["series"].is_array()) {
         for (const auto& sj : j["series"]) {
             PlotSeries s;
-            s.name = sj.value("name", "");
-            s.kind = static_cast<PlotKind>(sj.value("kind", static_cast<int>(p.kind)));
+            s.name = json_field_or(sj, "name", std::string(""));
+            s.kind = plot_kind(sj, p.kind);
             if (sj.contains("x")) s.x = json_to_vec_double(sj["x"]);
             if (sj.contains("y")) s.y = json_to_vec_double(sj["y"]);
             if (sj.contains("z")) s.z = json_to_vec_double(sj["z"]);
@@ -203,53 +222,46 @@ PlotSpec PlotSpec::from_json(const nlohmann::json& j) {
             if (sj.contains("lower")) s.lower = json_to_vec_double(sj["lower"]);
             if (sj.contains("upper")) s.upper = json_to_vec_double(sj["upper"]);
             if (sj.contains("extra")) s.extra = json_to_vec_double(sj["extra"]);
-            if (sj.contains("labels") && sj["labels"].is_array()) {
-                s.labels = sj["labels"].get<std::vector<std::string>>();
-            }
-            if (sj.contains("row_indices") && sj["row_indices"].is_array()) {
-                s.row_indices = sj["row_indices"].get<std::vector<size_t>>();
-            }
-            s.color = sj.value("color", "");
-            s.line_style = sj.value("line_style", "solid");
-            s.line_width = sj.value("line_width", 2.0);
-            s.marker_size = sj.value("marker_size", 5.0);
-            s.show_markers = sj.value("show_markers", true);
-            s.show_line = sj.value("show_line", false);
+            s.labels = json_field_or(sj, "labels", std::vector<std::string>{});
+            s.row_indices = json_field_or(sj, "row_indices", std::vector<size_t>{});
+            s.color = json_field_or(sj, "color", std::string(""));
+            s.line_style = json_field_or(sj, "line_style", std::string("solid"));
+            s.line_width = json_field_or(sj, "line_width", 2.0);
+            s.marker_size = json_field_or(sj, "marker_size", 5.0);
+            s.show_markers = json_field_or(sj, "show_markers", true);
+            s.show_line = json_field_or(sj, "show_line", false);
+            s.stacked = json_field_or(sj, "stacked", false);
             p.series.push_back(std::move(s));
         }
     }
     if (j.contains("ref_lines") && j["ref_lines"].is_array()) {
         for (const auto& rj : j["ref_lines"]) {
             p.ref_lines.push_back(ReferenceLine{
-                rj.value("horizontal", true),
-                rj.value("value", 0.0),
-                rj.value("label", ""),
-                rj.value("color", "#DC2626"),
-                rj.value("style", "dash")
+                json_field_or(rj, "horizontal", true),
+                number_or_nan(rj, "value", 0.0),
+                json_field_or(rj, "label", std::string("")),
+                json_field_or(rj, "color", std::string("#DC2626")),
+                json_field_or(rj, "style", std::string("dash"))
             });
         }
     }
     if (j.contains("matrix") && j["matrix"].is_array()) {
         for (const auto& rj : j["matrix"]) p.matrix.push_back(json_to_vec_double(rj));
     }
-    if (j.contains("row_labels") && j["row_labels"].is_array()) {
-        p.row_labels = j["row_labels"].get<std::vector<std::string>>();
-    }
-    if (j.contains("col_labels") && j["col_labels"].is_array()) {
-        p.col_labels = j["col_labels"].get<std::vector<std::string>>();
-    }
-    p.has_x_bounds = j.value("has_x_bounds", false);
-    p.x_min = j.value("x_min", 0.0);
-    p.x_max = j.value("x_max", 0.0);
-    p.has_y_bounds = j.value("has_y_bounds", false);
-    p.y_min = j.value("y_min", 0.0);
-    p.y_max = j.value("y_max", 0.0);
-    p.jitter_x = j.value("jitter_x", 0.0);
-    p.jitter_y = j.value("jitter_y", 0.0);
-    p.show_legend = j.value("show_legend", true);
-    if (j.contains("annotations") && j["annotations"].is_array()) {
-        p.annotations = j["annotations"].get<std::vector<std::string>>();
-    }
+    p.row_labels = json_field_or(j, "row_labels", std::vector<std::string>{});
+    p.col_labels = json_field_or(j, "col_labels", std::vector<std::string>{});
+    p.has_x_bounds = json_field_or(j, "has_x_bounds", false);
+    p.x_min = number_or_nan(j, "x_min", 0.0);
+    p.x_max = number_or_nan(j, "x_max", 0.0);
+    p.has_x_bounds = p.has_x_bounds && std::isfinite(p.x_min) && std::isfinite(p.x_max);
+    p.has_y_bounds = json_field_or(j, "has_y_bounds", false);
+    p.y_min = number_or_nan(j, "y_min", 0.0);
+    p.y_max = number_or_nan(j, "y_max", 0.0);
+    p.has_y_bounds = p.has_y_bounds && std::isfinite(p.y_min) && std::isfinite(p.y_max);
+    p.jitter_x = json_field_or(j, "jitter_x", 0.0);
+    p.jitter_y = json_field_or(j, "jitter_y", 0.0);
+    p.show_legend = json_field_or(j, "show_legend", true);
+    p.annotations = json_field_or(j, "annotations", std::vector<std::string>{});
     return p;
 }
 
@@ -276,6 +288,10 @@ nlohmann::json ProcedureOutput::to_json() const {
     for (const auto& s : saveable_columns) {
         saved_j.push_back({{"key", s.key}, {"name", s.column.name}, {"size", s.column.size()}});
     }
+    nlohmann::json images_j = nlohmann::json::array();
+    for (const auto& i : images) {
+        images_j.push_back({{"key", i.key}, {"title", i.title}, {"mime", i.mime}, {"size", i.bytes.size()}});
+    }
     return nlohmann::json{
         {"procedure_id", procedure_id},
         {"title", title},
@@ -285,6 +301,7 @@ nlohmann::json ProcedureOutput::to_json() const {
         {"warnings", warnings},
         {"tables", std::move(tables_j)},
         {"plots", std::move(plots_j)},
+        {"images", std::move(images_j)},
         {"saveable_columns", std::move(saved_j)}
     };
 }

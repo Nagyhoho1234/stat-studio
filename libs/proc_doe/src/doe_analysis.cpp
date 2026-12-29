@@ -13,9 +13,11 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace st::proc::doe {
@@ -32,7 +34,9 @@ st::core::Result<DesignMatrix> load_design_from_databook(
     bool code_factors,
     bool is_mixture,
     std::vector<std::vector<double>>& out_responses,
-    std::vector<size_t>& out_row_indices) {
+    std::vector<size_t>& out_row_indices,
+    const std::string& block_name = {},
+    std::vector<std::string>* out_blocks = nullptr) {
     if (factor_names.empty()) {
         return st::core::make_error(st::core::ErrorCode::InvalidArgument,
                                     "At least one factor column is required.");
@@ -68,10 +72,20 @@ st::core::Result<DesignMatrix> load_design_from_databook(
                                     "No complete rows available.");
     }
 
+    const st::model::Column* bcol = nullptr;
+    if (!block_name.empty()) {
+        bcol = databook.resolve_column(block_name);
+        if (!bcol) {
+            return st::core::make_error(st::core::ErrorCode::InvalidArgument,
+                                        "Block column not found: " + block_name);
+        }
+        min_rows = std::min(min_rows, bcol->size());
+    }
+
     out_row_indices.clear();
     for (size_t r = 0; r < min_rows; ++r) {
         if (req.is_row_excluded(r)) continue;
-        bool missing = false;
+        bool missing = bcol != nullptr && bcol->is_missing(r);
         for (const auto* fc : fcols) {
             if (fc->is_missing(r)) {
                 missing = true;
@@ -92,6 +106,10 @@ st::core::Result<DesignMatrix> load_design_from_databook(
     if (n == 0) {
         return st::core::make_error(st::core::ErrorCode::InsufficientData,
                                     "No non-missing rows remain after filtering.");
+    }
+
+    if (out_blocks != nullptr && bcol != nullptr) {
+        for (size_t r : out_row_indices) out_blocks->push_back(bcol->as_string(r));
     }
 
     DesignMatrix dm;
@@ -168,8 +186,8 @@ st::core::Result<DesignMatrix> load_design_from_databook(
     return dm;
 }
 
-// Compute Pure Error SS & df from replicated rows in the design matrix
-void compute_pure_error(const DesignMatrix& dm, const Eigen::VectorXd& y,
+// Compute Pure Error SS & df from replicated rows (within the same block, if there are blocks)
+void compute_pure_error(const DesignMatrix& dm, const std::vector<std::string>& blocks, const Eigen::VectorXd& y,
                         double& out_ss_pe, int& out_df_pe) {
     out_ss_pe = 0.0;
     out_df_pe = 0;
@@ -178,6 +196,7 @@ void compute_pure_error(const DesignMatrix& dm, const Eigen::VectorXd& y,
     std::map<std::string, std::vector<double>> groups;
     for (int i = 0; i < n; ++i) {
         std::ostringstream key;
+        if (!blocks.empty()) key << "B:" << blocks[static_cast<size_t>(i)] << "|";
         for (int j = 0; j < k; ++j) {
             const size_t ju = static_cast<size_t>(j);
             if (ju < dm.is_categorical.size() && dm.is_categorical[ju]) {
@@ -213,10 +232,10 @@ struct DesirabilityGoal {
 };
 
 double evaluate_desirability(double y, const DesirabilityGoal& g) {
-    const std::string mode = lower_copy(g.goal);
-    const double w = std::max(0.05, g.weight);
+    const std::string& mode = g.goal;
+    const double w = g.weight;
     const double eps = 1e-12;
-    if (mode == "minimize" || mode == "min") {
+    if (mode == "minimize") {
         if (y <= g.target) return 1.0;
         if (y >= g.high) return 0.0;
         const double denom = std::max(eps, g.high - g.target);
@@ -242,49 +261,95 @@ double evaluate_desirability(double y, const DesirabilityGoal& g) {
     return std::pow((y - g.low) / denom, w);
 }
 
-Eigen::RowVectorXd eval_poly_row(const std::vector<double>& coded, int model_order, bool is_mixture) {
-    const int k = static_cast<int>(coded.size());
-    std::vector<double> vals;
-    if (is_mixture) {
-        for (int j = 0; j < k; ++j) vals.push_back(coded[static_cast<size_t>(j)]);
-        if (model_order >= 2) {
-            for (int a = 0; a < k; ++a) {
-                for (int b = a + 1; b < k; ++b) {
-                    vals.push_back(coded[static_cast<size_t>(a)] * coded[static_cast<size_t>(b)]);
-                }
-            }
+// Full-rank part of a model matrix. Columns are taken in order, so for an alias set the earlier
+// (lower-order) term is kept and the later ones are reported as combinations of the kept terms.
+struct FitBasis {
+    std::vector<int> kept;                                       // column indices of the full matrix
+    std::vector<std::pair<std::string, std::string>> aliased;    // dropped term, "= combination"
+    Eigen::MatrixXd X;                                           // kept columns
+    Eigen::MatrixXd XtX_inv;
+    double log_det{0.0};
+    [[nodiscard]] int p() const { return static_cast<int>(kept.size()); }
+};
+
+FitBasis full_rank_basis(const Eigen::MatrixXd& X, const std::vector<std::string>& names) {
+    FitBasis fb;
+    const Eigen::Index n = X.rows();
+    Eigen::MatrixXd Q(n, std::min(n, X.cols()));
+    Eigen::Index r = 0;
+    std::vector<int> dropped;
+    for (Eigen::Index j = 0; j < X.cols(); ++j) {
+        const double nrm = X.col(j).norm();
+        Eigen::VectorXd v = X.col(j);
+        for (int pass = 0; pass < 2; ++pass) v -= Q.leftCols(r) * (Q.leftCols(r).transpose() * v);
+        if (r == Q.cols() || nrm == 0.0 || v.norm() <= 1e-8 * nrm) {
+            dropped.push_back(static_cast<int>(j));
+            continue;
         }
-        if (model_order >= 3 && k >= 3) {
-            int added = 0;
-            for (int a = 0; a < k && added < 35; ++a) {
-                for (int b = a + 1; b < k && added < 35; ++b) {
-                    for (int c = b + 1; c < k && added < 35; ++c) {
-                        vals.push_back(coded[static_cast<size_t>(a)] * coded[static_cast<size_t>(b)] * coded[static_cast<size_t>(c)]);
-                        ++added;
-                    }
-                }
-            }
-        }
-    } else {
-        vals.push_back(1.0);
-        for (int j = 0; j < k; ++j) vals.push_back(coded[static_cast<size_t>(j)]);
-        if (model_order >= 2) {
-            for (int a = 0; a < k; ++a) {
-                for (int b = a + 1; b < k; ++b) {
-                    vals.push_back(coded[static_cast<size_t>(a)] * coded[static_cast<size_t>(b)]);
-                }
-            }
-        }
-        if (model_order >= 3) {
-            for (int j = 0; j < k; ++j) {
-                const double x = coded[static_cast<size_t>(j)];
-                vals.push_back(x * x);
-            }
-        }
+        Q.col(r++) = v.normalized();
+        fb.kept.push_back(static_cast<int>(j));
     }
-    Eigen::RowVectorXd row(static_cast<Eigen::Index>(vals.size()));
-    for (size_t i = 0; i < vals.size(); ++i) row(static_cast<Eigen::Index>(i)) = vals[i];
-    return row;
+    fb.X.resize(n, r);
+    for (Eigen::Index j = 0; j < r; ++j) fb.X.col(j) = X.col(fb.kept[static_cast<size_t>(j)]);
+
+    const Eigen::VectorXd scale = fb.X.colwise().norm().cwiseInverse().transpose();
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr(fb.X * scale.asDiagonal());
+    const Eigen::MatrixXd R = qr.matrixQR().topRows(r).triangularView<Eigen::Upper>();
+    const Eigen::MatrixXd Rinv = R.triangularView<Eigen::Upper>().solve(Eigen::MatrixXd::Identity(r, r));
+    fb.XtX_inv = scale.asDiagonal() * (Rinv * Rinv.transpose()) * scale.asDiagonal();
+    fb.log_det = 2.0 * (R.diagonal().array().abs().log().sum() - scale.array().log().sum());
+
+    for (int j : dropped) {
+        const Eigen::VectorXd c = fb.XtX_inv * (fb.X.transpose() * X.col(j));
+        std::string expr;
+        for (Eigen::Index t = 0; t < r; ++t) {
+            if (std::abs(c(t)) < 1e-6) continue;
+            const std::string& nm = names[static_cast<size_t>(fb.kept[static_cast<size_t>(t)])];
+            const double a = std::abs(c(t));
+            expr += expr.empty() ? (c(t) < 0.0 ? "-" : "") : (c(t) < 0.0 ? " - " : " + ");
+            expr += (std::abs(a - 1.0) < 1e-6) ? nm : fmt_double(a, 4) + " " + nm;
+        }
+        fb.aliased.emplace_back(names[static_cast<size_t>(j)], expr.empty() ? "0" : expr);
+    }
+    return fb;
+}
+
+// Least-squares coefficients with one refinement step.
+Eigen::VectorXd solve_basis(const FitBasis& fb, const Eigen::VectorXd& y) {
+    Eigen::VectorXd b = fb.XtX_inv * (fb.X.transpose() * y);
+    b += fb.XtX_inv * (fb.X.transpose() * (y - fb.X * b));
+    return b;
+}
+
+std::string alias_warning(const FitBasis& fb) {
+    std::string msg = "Aliased terms were left out of the model (their effects cannot be separated): ";
+    const size_t show = std::min<size_t>(10, fb.aliased.size());
+    for (size_t i = 0; i < show; ++i) {
+        msg += (i > 0 ? "; " : "") + fb.aliased[i].first + " = " + fb.aliased[i].second;
+    }
+    if (show < fb.aliased.size()) msg += "; and " + std::to_string(fb.aliased.size() - show) + " more";
+    return msg + ".";
+}
+
+// Sums of squares below this are rounding noise of the response values.
+double rounding_floor(const Eigen::VectorXd& y) {
+    const double m = 1e-12 * y.cwiseAbs().maxCoeff();
+    return m * m * static_cast<double>(y.size());
+}
+
+// Column with one value per sheet row; rows that were not used stay missing.
+st::engine::SavedColumn full_length_column(const std::string& name, const std::vector<double>& vals,
+                                              const std::vector<size_t>& rows, size_t n_sheet,
+                                              const std::string& comment) {
+    std::vector<double> full(n_sheet, std::numeric_limits<double>::quiet_NaN());
+    for (size_t i = 0; i < rows.size(); ++i) full[rows[i]] = vals[i];
+    return {name, st::model::Column::make_numeric(name, std::move(full), comment)};
+}
+
+size_t source_row_count(const st::model::DataBook& databook, const std::string& column) {
+    size_t sheet = databook.active_sheet_index();
+    const auto* c = databook.resolve_column(column, &sheet);
+    return std::max(databook.sheet(sheet).row_count(), c ? c->size() : 0);
 }
 
 }  // namespace
@@ -295,8 +360,11 @@ Eigen::RowVectorXd eval_poly_row(const std::vector<double>& coded, int model_ord
 
 st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job) {
+    constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    const auto& request = options.request();
     job.report_progress(0.05, "Loading DOE response and factor columns");
 
     const std::string y_name = request.input_str("Y", request.input_str("Response"));
@@ -311,15 +379,18 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
                                     "Factor columns ('Factors' or 'X') are required for DOEFIT.");
     }
 
-    const bool code_factors = request.option_bool("code_factors", true);
-    const bool is_mixture = request.option_bool("is_mixture", false);
-    const int model_order = parse_model_order(request, 2, "model_order");
-    const double alpha = std::clamp(request.option_double("alpha", 0.05), 1e-4, 0.25);
+    const bool code_factors = options.get_bool("code_factors");
+    const bool is_mixture = options.get_bool("is_mixture");
+    const int model_order = model_order_from(options.get_enum("model_order"));
+    const double alpha = options.get_double("alpha");
+    const std::string block_name = request.input_str("Block");
 
     std::vector<std::vector<double>> responses;
     std::vector<size_t> row_indices;
+    std::vector<std::string> blocks;
     auto dm_res = load_design_from_databook(databook, x_names, {y_name}, request,
-                                            code_factors, is_mixture, responses, row_indices);
+                                            code_factors, is_mixture, responses, row_indices,
+                                            block_name, &blocks);
     if (!dm_res) return dm_res.error();
     const DesignMatrix dm = std::move(*dm_res);
 
@@ -327,60 +398,176 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     Eigen::VectorXd y(n);
     for (int i = 0; i < n; ++i) y(i) = responses[0][static_cast<size_t>(i)];
 
+    // Model columns: intercept, blocks (effect coded), then the factor terms
     job.report_progress(0.25, "Building design model matrix");
-    ModelMatrixInfo mm = build_design_model_matrix(dm, model_order);
-    if (mm.X.cols() > n) {
-        return st::core::make_error(st::core::ErrorCode::InsufficientData,
-                                    "Not enough runs (" + std::to_string(n) +
-                                        ") for model with " + std::to_string(mm.X.cols()) + " terms.");
+    const ModelTerms mt = build_terms(dm, model_order);
+    if (mt.size() > 3000) fail("The requested model has " + std::to_string(mt.size()) + " terms; choose a lower model order.");
+    const std::vector<std::string> block_ids = [&] {
+        const std::set<std::string> s(blocks.begin(), blocks.end());
+        return std::vector<std::string>(s.begin(), s.end());
+    }();
+    const int nb = block_ids.empty() ? 0 : static_cast<int>(block_ids.size()) - 1;
+    const int first = mt.has_intercept ? 1 : 0;
+    const Eigen::MatrixXd F = eval_terms(dm, mt, dm.coded);
+    Eigen::MatrixXd full(n, F.cols() + nb);
+    full.leftCols(first) = F.leftCols(first);
+    full.rightCols(F.cols() - first) = F.rightCols(F.cols() - first);
+    std::vector<std::string> names, groups;     // per column: term and effect name
+    std::vector<bool> has_effect;               // 2b is the high - low difference
+    const auto add_name = [&](const std::string& nm, const std::string& group, bool eff) {
+        names.push_back(nm);
+        groups.push_back(group);
+        has_effect.push_back(eff);
+    };
+    if (first == 1) add_name("Intercept", "Intercept", false);
+    for (int b = 0; b < nb; ++b) {
+        add_name(block_name + "[" + block_ids[static_cast<size_t>(b)] + "]", "Blocks", false);
+        for (int i = 0; i < n; ++i) {
+            const std::string& id = blocks[static_cast<size_t>(i)];
+            full(i, first + b) = (id == block_ids[static_cast<size_t>(b)]) ? 1.0 : (id == block_ids.back() ? -1.0 : 0.0);
+        }
+    }
+    for (int t = first; t < mt.size(); ++t) {
+        const auto& term = mt.terms[static_cast<size_t>(t)];
+        const bool simple = std::all_of(term.parts.begin(), term.parts.end(), [&](const std::pair<int, int>& pt) {
+            const size_t j = static_cast<size_t>(pt.first);
+            return !dm.is_categorical[j] || dm.cat_levels[j].size() == 2;
+        });
+        add_name(term.name, mt.group_names[static_cast<size_t>(term.group)], simple && !is_mixture);
     }
 
-    job.report_progress(0.5, "Fitting OLS model");
-    auto ols_res = st::math::fit_ols(mm.X, y, mm.has_intercept);
-    if (!ols_res) return ols_res.error();
-    const st::math::OlsResult& ols = *ols_res;
-    const int p = ols.p;
-    const DesignEvaluation ev = evaluate_design(dm, model_order);
+    job.report_progress(0.5, "Fitting model");
+    check_cancel(&job);
+    const FitBasis fb = full_rank_basis(full, names);
+    const int p = fb.p();
+    const int df_error = n - p;
+    const Eigen::VectorXd beta = solve_basis(fb, y);
+    const Eigen::VectorXd fitted = fb.X * beta;
+    const Eigen::VectorXd resid = y - fitted;
+    const double floor = rounding_floor(y);
+    const auto denoise = [floor](double ss) { return ss <= floor ? 0.0 : ss; };
+    const double sst = denoise(mt.has_intercept ? (y.array() - y.mean()).square().sum() : y.squaredNorm());
+    const double sse = denoise(resid.squaredNorm());
+    const double ssr = std::max(0.0, sst - sse);
+    const int df_total = n - first;
+    const int df_model = p - first;
+    const double mse = (df_error > 0) ? sse / df_error : kNaN;
+    const double rmse = std::sqrt(mse);
+    // F ratio against an error mean square. Exact fits give F = inf and p = 0 for real effects;
+    // without error degrees of freedom, or with 0/0, the test is not computable.
+    const auto f_ratio = [](double ss, int df, double ms_err) {
+        if (df <= 0 || std::isnan(ms_err)) return kNaN;
+        if (ms_err > 0.0) return ss / df / ms_err;
+        return ss > 0.0 ? kInf : kNaN;
+    };
+    const double f_model = f_ratio(ssr, df_model, mse);
+    const double p_model = f_upper_tail(f_model, df_model, df_error);
+    const double r2 = (sst > 0.0) ? 1.0 - sse / sst : kNaN;
+    const double adj_r2 = (sst > 0.0 && df_error > 0) ? 1.0 - mse / (sst / df_total) : kNaN;
+
+    const Eigen::VectorXd leverage = (fb.X * fb.XtX_inv).cwiseProduct(fb.X).rowwise().sum();
+    double press = 0.0;
+    for (int i = 0; i < n; ++i) {
+        // A run with leverage 1 is fitted exactly, so its deleted residual does not exist
+        press += (leverage(i) < 1.0 - 1e-9) ? std::pow(resid(i) / (1.0 - leverage(i)), 2) : kNaN;
+    }
+    const double pred_r2 = (sst > 0.0) ? 1.0 - press / sst : kNaN;
+    double dw = kNaN;
+    if (sse > 0.0 && df_error > 0) {
+        dw = 0.0;
+        for (int i = 1; i < n; ++i) dw += std::pow(resid(i) - resid(i - 1), 2);
+        dw /= sse;
+    }
+    const double nd = static_cast<double>(n);
+    const double log_lik_term = (sse > 0.0 && df_error > 0) ? nd * std::log(sse / nd) : kNaN;
+    const double aic = log_lik_term + 2.0 * p;
+    const double bic = log_lik_term + std::log(nd) * p;
+    const double d_eff = std::min(100.0, 100.0 * std::exp(fb.log_det / p) / nd);
+    const double t_crit = (df_error > 0) ? st::math::t_quantile(1.0 - alpha / 2.0, df_error) : kNaN;
 
     // Pure error & Lack-of-Fit decomposition
     double ss_pe = 0.0;
     int df_pe = 0;
-    compute_pure_error(dm, y, ss_pe, df_pe);
-    const int df_lof = std::max(0, ols.df_error - df_pe);
-    const double ss_lof = std::max(0.0, ols.sse - ss_pe);
-    const double ms_pe = (df_pe > 0) ? (ss_pe / static_cast<double>(df_pe)) : 0.0;
-    const double ms_lof = (df_lof > 0) ? (ss_lof / static_cast<double>(df_lof)) : 0.0;
-    double lof_f = 0.0;
-    double lof_p = std::numeric_limits<double>::quiet_NaN();
-    if (df_lof > 0 && df_pe > 0 && ms_pe > 1e-15) {
-        lof_f = ms_lof / ms_pe;
-        lof_p = 1.0 - st::math::f_cdf(lof_f, static_cast<double>(df_lof), static_cast<double>(df_pe));
+    compute_pure_error(dm, blocks, y, ss_pe, df_pe);
+    ss_pe = denoise(ss_pe);
+    const int df_lof = std::max(0, df_error - df_pe);
+    const double ss_lof = denoise(std::max(0.0, sse - ss_pe));
+    const double ms_pe = (df_pe > 0) ? ss_pe / df_pe : kNaN;
+    const double lof_f = f_ratio(ss_lof, df_lof, ms_pe);
+    const double lof_p = f_upper_tail(lof_f, df_lof, df_pe);
+
+    // Partial (extra) sum of squares of every effect: b_g' [(X'X)^-1]_gg^-1 b_g
+    struct Effect {
+        std::string name;
+        std::vector<int> cols;
+        double ss{0.0}, f{0.0}, p{0.0};
+    };
+    std::vector<Effect> effects;
+    for (int j = first; j < p; ++j) {
+        const std::string& g = groups[static_cast<size_t>(fb.kept[static_cast<size_t>(j)])];
+        if (effects.empty() || effects.back().name != g) effects.push_back({g, {}, 0.0, 0.0, 0.0});
+        effects.back().cols.push_back(j);
+    }
+    for (auto& e : effects) {
+        const int d = static_cast<int>(e.cols.size());
+        const Eigen::MatrixXd Cgg = fb.XtX_inv(e.cols, e.cols);
+        const Eigen::VectorXd bg = beta(e.cols);
+        e.ss = denoise(bg.dot(Cgg.ldlt().solve(bg)));
+        e.f = f_ratio(e.ss, d, mse);
+        e.p = f_upper_tail(e.f, d, df_error);
     }
 
-    const double pred_r2 = (ols.sst > 1e-15)
-        ? std::clamp(1.0 - ols.press / ols.sst, -10.0, 1.0)
-        : 0.0;
-    const double t_crit = (ols.df_error > 0)
-        ? st::math::t_quantile(1.0 - alpha / 2.0, static_cast<double>(ols.df_error))
-        : 0.0;
-
-    // Type III partial sum of squares for each non-intercept term: SS_j = t_j^2 * MSE
     st::engine::ProcedureOutput out;
     out.procedure_id = "DOEFIT";
     out.title = "DOE Model Analysis: " + y_name;
+    if (!fb.aliased.empty()) out.warnings.push_back(alias_warning(fb));
+    if (df_error == 0) {
+        out.warnings.push_back("The model uses every run, so there is no error estimate: F tests, p-values and "
+                               "confidence limits are not available. Judge the effects by Lenth's method in the Pareto chart, "
+                               "or fit a smaller model.");
+    } else if (sse == 0.0 && sst > 0.0) {
+        out.warnings.push_back("The model fits the data exactly (zero residual error); F ratios are infinite.");
+    }
+    if (sst == 0.0) out.warnings.push_back("The response is constant, so no test can be computed.");
+
+    // Lenth's pseudo standard error for unreplicated designs (single-df factor effects, scaled so
+    // that a +/-1 orthogonal column gives the usual high - low effect)
+    double lenth_pse = kNaN, lenth_me = kNaN;
+    std::vector<std::pair<double, std::string>> contrasts;
+    if (df_error == 0) {
+        for (const auto& e : effects) {
+            if (e.cols.size() != 1 || e.name == "Blocks") continue;
+            contrasts.emplace_back(2.0 * std::sqrt(e.ss / nd), e.name);
+        }
+        if (contrasts.size() >= 3) {
+            const auto median = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                const size_t m = v.size();
+                return m % 2 == 1 ? v[m / 2] : 0.5 * (v[m / 2 - 1] + v[m / 2]);
+            };
+            std::vector<double> c;
+            for (const auto& [v, nm] : contrasts) c.push_back(v);
+            const double s0 = 1.5 * median(c);
+            std::erase_if(c, [s0](double v) { return v >= 2.5 * s0; });
+            if (!c.empty() && s0 > 0.0) {
+                lenth_pse = 1.5 * median(c);
+                lenth_me = lenth_pse * st::math::t_quantile(1.0 - alpha / 2.0, static_cast<double>(contrasts.size()) / 3.0);
+            }
+        }
+    }
 
     std::ostringstream sum;
     sum << "Response: " << y_name << " | Factors: " << x_names.size()
         << " | Runs: " << n << " | Model Terms: " << p << "\n";
-    sum << "R-squared: " << fmt_double(ols.r_squared * 100.0, 4) << "%"
-        << " | Adj R-squared: " << fmt_double(ols.adj_r_squared * 100.0, 4) << "%"
-        << " | Pred R-squared: " << fmt_double(pred_r2 * 100.0, 4) << "%\n";
-    sum << "RMSE: " << fmt_double(ols.rmse, 5)
-        << " | Model F = " << fmt_double(ols.f_stat, 4)
-        << " (p = " << fmt_double(ols.f_pvalue, 4) << ")"
-        << " | Durbin-Watson = " << fmt_double(ols.durbin_watson, 4);
-    if (std::isfinite(lof_p)) {
-        sum << "\nLack-of-Fit F = " << fmt_double(lof_f, 4) << " (p = " << fmt_double(lof_p, 4) << ")";
+    const auto pct = [](double v) { return std::isnan(v) ? std::string("n/a") : fmt_double(v * 100.0, 4) + "%"; };
+    const auto txt = [](double v, int digits) {
+        return std::isnan(v) ? std::string("n/a") : (std::isinf(v) ? std::string("infinite") : fmt_double(v, digits));
+    };
+    sum << "R-squared: " << pct(r2) << " | Adj R-squared: " << pct(adj_r2) << " | Pred R-squared: " << pct(pred_r2) << "\n";
+    sum << "RMSE: " << txt(rmse, 5) << " | Model F = " << txt(f_model, 4) << " (p = " << txt(p_model, 4) << ")"
+        << " | Durbin-Watson = " << txt(dw, 4);
+    if (!std::isnan(lof_p)) {
+        sum << "\nLack-of-Fit F = " << txt(lof_f, 4) << " (p = " << txt(lof_p, 4) << ")";
     }
     out.analysis_summary = sum.str();
 
@@ -391,57 +578,56 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     ms_tbl.headers = {"Metric", "Value"};
     ms_tbl.rows.push_back({std::string("Observations (N)"), static_cast<int64_t>(n)});
     ms_tbl.rows.push_back({std::string("Model Terms (p)"), static_cast<int64_t>(p)});
-    ms_tbl.rows.push_back({std::string("R-Squared (%)"), ols.r_squared * 100.0});
-    ms_tbl.rows.push_back({std::string("Adjusted R-Squared (%)"), ols.adj_r_squared * 100.0});
-    ms_tbl.rows.push_back({std::string("Predicted R-Squared (%)"), pred_r2 * 100.0});
-    ms_tbl.rows.push_back({std::string("RMSE (S)"), ols.rmse});
-    ms_tbl.rows.push_back({std::string("PRESS"), ols.press});
-    ms_tbl.rows.push_back({std::string("Durbin-Watson"), ols.durbin_watson});
-    ms_tbl.rows.push_back({std::string("AIC"), ols.aic});
-    ms_tbl.rows.push_back({std::string("BIC"), ols.bic});
-    ms_tbl.rows.push_back({std::string("Design D-Efficiency (%)"), ev.d_efficiency});
+    ms_tbl.rows.push_back({std::string("R-Squared (%)"), num_cell(r2 * 100.0)});
+    ms_tbl.rows.push_back({std::string("Adjusted R-Squared (%)"), num_cell(adj_r2 * 100.0)});
+    ms_tbl.rows.push_back({std::string("Predicted R-Squared (%)"), num_cell(pred_r2 * 100.0)});
+    ms_tbl.rows.push_back({std::string("RMSE (S)"), num_cell(rmse)});
+    ms_tbl.rows.push_back({std::string("PRESS"), num_cell(press)});
+    ms_tbl.rows.push_back({std::string("Durbin-Watson"), num_cell(dw)});
+    ms_tbl.rows.push_back({std::string("AIC"), num_cell(aic)});
+    ms_tbl.rows.push_back({std::string("BIC"), num_cell(bic)});
+    ms_tbl.rows.push_back({std::string("Design D-Efficiency (%)"), num_cell(d_eff)});
+    if (df_error == 0) {
+        ms_tbl.rows.push_back({std::string("Lenth PSE"), num_cell(lenth_pse)});
+        ms_tbl.rows.push_back({std::string("Lenth Margin of Error"), num_cell(lenth_me)});
+    }
     out.tables.push_back(std::move(ms_tbl));
 
-    // 2. ANOVA Table
+    // 2. ANOVA Table: one line per effect, with the pooled degrees of freedom of its columns
     st::engine::TableOutput anova;
     anova.key = "anova";
     anova.title = "Analysis of Variance (ANOVA)";
     anova.headers = {"Source", "Sum of Squares", "DF", "Mean Square", "F-Ratio", "P-Value"};
-    const int df_model = mm.has_intercept ? std::max(1, p - 1) : p;
+    const st::engine::CellValue none{std::monostate{}};
     anova.rows.push_back({
-        std::string("Model"), ols.ssr, static_cast<int64_t>(df_model),
-        ols.ssr / static_cast<double>(df_model), ols.f_stat, ols.f_pvalue
+        std::string("Model"), ssr, static_cast<int64_t>(df_model),
+        num_cell(df_model > 0 ? ssr / df_model : kNaN), num_cell(f_model), num_cell(p_model)
     });
-    const int start_j = mm.has_intercept ? 1 : 0;
-    for (int j = start_j; j < p; ++j) {
-        const double ss_j = (ols.df_error > 0) ? (ols.t_stat(j) * ols.t_stat(j) * ols.mse) : 0.0;
-        const double f_j = (ols.df_error > 0 && ols.mse > 1e-15) ? (ss_j / ols.mse) : 0.0;
-        anova.rows.push_back({
-            mm.term_names[static_cast<size_t>(j)], ss_j, static_cast<int64_t>(1),
-            ss_j, f_j, ols.p_value(j)
-        });
+    for (const auto& e : effects) {
+        const int d = static_cast<int>(e.cols.size());
+        anova.rows.push_back({e.name, e.ss, static_cast<int64_t>(d), e.ss / d, num_cell(e.f), num_cell(e.p)});
     }
-    anova.rows.push_back({
-        std::string("Residual Error"), ols.sse, static_cast<int64_t>(ols.df_error),
-        ols.mse, st::engine::CellValue{std::monostate{}}, st::engine::CellValue{std::monostate{}}
-    });
+    anova.rows.push_back({std::string("Residual Error"), sse, static_cast<int64_t>(df_error), num_cell(mse), none, none});
     if (df_pe > 0) {
         anova.rows.push_back({
             std::string("  Lack-of-Fit"), ss_lof, static_cast<int64_t>(df_lof),
-            ms_lof,
-            std::isfinite(lof_p) ? st::engine::CellValue{lof_f} : st::engine::CellValue{std::monostate{}},
-            std::isfinite(lof_p) ? st::engine::CellValue{lof_p} : st::engine::CellValue{std::monostate{}}
+            num_cell(df_lof > 0 ? ss_lof / df_lof : kNaN), num_cell(lof_f), num_cell(lof_p)
         });
-        anova.rows.push_back({
-            std::string("  Pure Error"), ss_pe, static_cast<int64_t>(df_pe),
-            ms_pe, st::engine::CellValue{std::monostate{}}, st::engine::CellValue{std::monostate{}}
-        });
+        anova.rows.push_back({std::string("  Pure Error"), ss_pe, static_cast<int64_t>(df_pe), num_cell(ms_pe), none, none});
     }
-    anova.rows.push_back({
-        std::string("Total (Corr.)"), ols.sst, static_cast<int64_t>(mm.has_intercept ? (n - 1) : n),
-        st::engine::CellValue{std::monostate{}}, st::engine::CellValue{std::monostate{}}, st::engine::CellValue{std::monostate{}}
-    });
+    anova.rows.push_back({std::string("Total (Corr.)"), sst, static_cast<int64_t>(df_total), none, none, none});
+    if (!mt.has_intercept) std::get<std::string>(anova.rows.back()[0]) = "Total";
     out.tables.push_back(std::move(anova));
+
+    if (!fb.aliased.empty()) {
+        st::engine::TableOutput al;
+        al.key = "alias_structure";
+        al.title = "Aliased Terms (not in the fitted model)";
+        al.headers = {"Term", "Equals"};
+        for (const auto& [term, expr] : fb.aliased) al.rows.push_back({term, expr});
+        al.footnotes.push_back("The coefficient of a fitted term also contains the effects of the terms aliased with it.");
+        out.tables.push_back(std::move(al));
+    }
 
     // 3. Coefficients & Effects Table
     st::engine::TableOutput coef_tbl;
@@ -449,16 +635,18 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     coef_tbl.title = "Estimated Effects & Regression Coefficients";
     coef_tbl.headers = {"Term", "Effect", "Coef", "Std Error", "t-Stat", "P-Value", "CI Lower", "CI Upper", "VIF"};
     for (int j = 0; j < p; ++j) {
-        const double b = ols.beta(j);
-        const double eff = (j == 0 && mm.has_intercept) ? b : (2.0 * b);
-        const double se = ols.std_error(j);
-        const double ci_lo = b - t_crit * se;
-        const double ci_hi = b + t_crit * se;
-        const st::engine::CellValue vif_cell = (j >= start_j && static_cast<size_t>(j - start_j) < ev.vifs.size())
-            ? st::engine::CellValue{ev.vifs[static_cast<size_t>(j - start_j)]}
-            : st::engine::CellValue{std::monostate{}};
+        const size_t col = static_cast<size_t>(fb.kept[static_cast<size_t>(j)]);
+        const double b = beta(j);
+        const double cjj = fb.XtX_inv(j, j);
+        const double se = std::sqrt(mse * cjj);
+        const bool nonzero = denoise(b * b / cjj) > 0.0;
+        const double t = (se > 0.0) ? b / se : ((se == 0.0 && nonzero) ? std::copysign(kInf, b) : kNaN);
+        const double eff = (j == 0 && first == 1) ? b : (has_effect[col] ? 2.0 * b : kNaN);
+        const double mean = mt.has_intercept ? fb.X.col(j).mean() : 0.0;
+        const double vif = (j >= first) ? std::max(1.0, cjj * (fb.X.col(j).array() - mean).square().sum()) : kNaN;
         coef_tbl.rows.push_back({
-            mm.term_names[static_cast<size_t>(j)], eff, b, se, ols.t_stat(j), ols.p_value(j), ci_lo, ci_hi, vif_cell
+            names[col], num_cell(eff), b, num_cell(se), num_cell(t), num_cell(t_two_sided(t, df_error)),
+            num_cell(b - t_crit * se), num_cell(b + t_crit * se), num_cell(vif)
         });
     }
     out.tables.push_back(std::move(coef_tbl));
@@ -475,37 +663,47 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     std::vector<double> cook_v(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         const size_t iu = static_cast<size_t>(i);
-        fitted_v[iu] = ols.fitted(i);
-        resid_v[iu] = ols.residuals(i);
-        lev_v[iu] = ols.leverage(i);
-        cook_v[iu] = ols.cooks_d(i);
-        const double denom = ols.rmse * std::sqrt(std::max(1e-6, 1.0 - lev_v[iu]));
-        sresid_v[iu] = (denom > 1e-12) ? (resid_v[iu] / denom) : 0.0;
+        fitted_v[iu] = fitted(i);
+        resid_v[iu] = resid(i);
+        lev_v[iu] = leverage(i);
+        const double free = 1.0 - leverage(i);
+        const bool ok = mse > 0.0 && free > 1e-9;  // false for NaN mse as well
+        sresid_v[iu] = ok ? resid(i) / std::sqrt(mse * free) : kNaN;
+        cook_v[iu] = ok ? sresid_v[iu] * sresid_v[iu] * leverage(i) / (free * p) : kNaN;
         res_tbl.rows.push_back({
             static_cast<int64_t>(row_indices[iu] + 1), y(i), fitted_v[iu], resid_v[iu],
-            sresid_v[iu], lev_v[iu], cook_v[iu]
+            num_cell(sresid_v[iu]), lev_v[iu], num_cell(cook_v[iu])
         });
     }
     out.tables.push_back(std::move(res_tbl));
 
     // ---- Plots ----
-    // A. Standardized Effects Pareto Chart
+    // A. Standardized Effects Pareto Chart; |effect| with Lenth's limit when there is no error df
     {
-        std::vector<std::pair<double, std::string>> items;
-        for (int j = start_j; j < p; ++j) {
-            items.emplace_back(std::abs(ols.t_stat(j)), mm.term_names[static_cast<size_t>(j)]);
+        std::vector<std::pair<double, std::string>> items = contrasts;
+        if (df_error > 0) {
+            for (const auto& e : effects) {
+                if (e.name == "Blocks" || std::isnan(e.f) || std::isinf(e.f)) continue;
+                // Multi-df effects are shown at the |t| with the same p-value
+                const double eq = (e.cols.size() == 1 || e.p <= 0.0) ? std::sqrt(e.f) : st::math::t_quantile(1.0 - e.p / 2.0, df_error);
+                items.emplace_back(std::isfinite(eq) ? eq : std::sqrt(e.f), e.name);
+            }
+            if (items.empty() && mse == 0.0) {
+                for (const auto& e : effects) items.emplace_back(2.0 * std::sqrt(e.ss / nd), e.name);
+            }
         }
+        const bool as_effect = !(mse > 0.0);
         std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
             return a.first > b.first;
         });
         st::engine::PlotSpec pl;
         pl.key = "pareto_effects";
-        pl.title = "Standardized Pareto Chart for " + y_name;
+        pl.title = std::string(as_effect ? "Pareto Chart of Effects for " : "Standardized Pareto Chart for ") + y_name;
         pl.kind = st::engine::PlotKind::Pareto;
         pl.x_label = "Term";
-        pl.y_label = "|Standardized Effect (t)|";
+        pl.y_label = as_effect ? "|Effect|" : "|Standardized Effect (t)|";
         st::engine::PlotSeries s;
-        s.name = "|t-Stat|";
+        s.name = as_effect ? "|Effect|" : "|t-Stat|";
         s.kind = st::engine::PlotKind::Bar;
         s.show_markers = false;
         s.show_line = false;
@@ -515,17 +713,19 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
             s.labels.push_back(items[i].second);
         }
         pl.series.push_back(std::move(s));
-        if (t_crit > 0.0) {
-            pl.ref_lines.push_back({true, t_crit, "alpha=" + fmt_double(alpha, 3), "#DC2626", "dash"});
+        const double limit = as_effect ? lenth_me : t_crit;
+        if (!std::isnan(limit)) {
+            pl.ref_lines.push_back({true, limit, (as_effect ? "Lenth ME, alpha=" : "alpha=") + fmt_double(alpha, 3), "#DC2626", "dash"});
         }
         out.plots.push_back(std::move(pl));
     }
 
     // B. Normal Probability Plot of Effects
-    if (p > start_j) {
+    {
         std::vector<std::pair<double, std::string>> effs;
-        for (int j = start_j; j < p; ++j) {
-            effs.emplace_back(2.0 * ols.beta(j), mm.term_names[static_cast<size_t>(j)]);
+        for (int j = first; j < p; ++j) {
+            const size_t col = static_cast<size_t>(fb.kept[static_cast<size_t>(j)]);
+            if (has_effect[col]) effs.emplace_back(2.0 * beta(j), names[col]);
         }
         std::sort(effs.begin(), effs.end(), [](const auto& a, const auto& b) {
             return a.first < b.first;
@@ -534,7 +734,7 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
         pl.key = "normal_prob_effects";
         pl.title = "Normal Probability Plot of Effects (" + y_name + ")";
         pl.kind = st::engine::PlotKind::ProbabilityPlot;
-        pl.x_label = "Standardized Effect";
+        pl.x_label = "Effect";
         pl.y_label = "Normal Score (z)";
         st::engine::PlotSeries s;
         s.name = "Effects";
@@ -545,7 +745,7 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
             s.labels.push_back(effs[i].second);
         }
         pl.series.push_back(std::move(s));
-        out.plots.push_back(std::move(pl));
+        if (!effs.empty()) out.plots.push_back(std::move(pl));
     }
 
     // C. Residuals vs Fitted
@@ -655,30 +855,36 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
         if (!pl.series.empty()) out.plots.push_back(std::move(pl));
     }
 
-    // Saveable columns
-    out.saveable_columns.push_back({"Fitted", st::model::Column::make_numeric("Fitted", std::move(fitted_v), "DOE predicted response")});
-    out.saveable_columns.push_back({"Residuals", st::model::Column::make_numeric("Residuals", std::move(resid_v), "DOE model residuals")});
-    out.saveable_columns.push_back({"StudentizedResiduals", st::model::Column::make_numeric("StudentizedResiduals", std::move(sresid_v), "Internally studentized residuals")});
-    out.saveable_columns.push_back({"Leverage", st::model::Column::make_numeric("Leverage", std::move(lev_v), "Hat matrix diagonal leverage")});
-    out.saveable_columns.push_back({"CooksD", st::model::Column::make_numeric("CooksD", std::move(cook_v), "Cook's distance")});
+    // Saveable columns: one value per sheet row, missing where a row was not used
+    const size_t n_sheet = source_row_count(databook, y_name);
+    out.saveable_columns.push_back(full_length_column("Fitted", fitted_v, row_indices, n_sheet, "DOE predicted response"));
+    out.saveable_columns.push_back(full_length_column("Residuals", resid_v, row_indices, n_sheet, "DOE model residuals"));
+    out.saveable_columns.push_back(full_length_column("StudentizedResiduals", sresid_v, row_indices, n_sheet, "Internally studentized residuals"));
+    out.saveable_columns.push_back(full_length_column("Leverage", lev_v, row_indices, n_sheet, "Hat matrix diagonal leverage"));
+    out.saveable_columns.push_back(full_length_column("CooksD", cook_v, row_indices, n_sheet, "Cook's distance"));
 
-    // Scalars
-    out.scalars["n_obs"] = static_cast<double>(n);
+    // Scalars (values that cannot be computed are left out)
+    out.scalars["n_obs"] = nd;
     out.scalars["n_terms"] = static_cast<double>(p);
-    out.scalars["df_error"] = static_cast<double>(ols.df_error);
+    out.scalars["n_aliased"] = static_cast<double>(fb.aliased.size());
+    out.scalars["df_error"] = static_cast<double>(df_error);
     out.scalars["df_pure_error"] = static_cast<double>(df_pe);
     out.scalars["df_lack_of_fit"] = static_cast<double>(df_lof);
-    out.scalars["r_squared"] = ols.r_squared;
-    out.scalars["adj_r_squared"] = ols.adj_r_squared;
+    out.scalars["r_squared"] = r2;
+    out.scalars["adj_r_squared"] = adj_r2;
     out.scalars["pred_r_squared"] = pred_r2;
-    out.scalars["rmse"] = ols.rmse;
-    out.scalars["mse"] = ols.mse;
-    out.scalars["f_stat"] = ols.f_stat;
-    out.scalars["f_pvalue"] = ols.f_pvalue;
-    out.scalars["durbin_watson"] = ols.durbin_watson;
-    out.scalars["aic"] = ols.aic;
-    out.scalars["bic"] = ols.bic;
-    if (std::isfinite(lof_p)) out.scalars["lack_of_fit_pvalue"] = lof_p;
+    out.scalars["rmse"] = rmse;
+    out.scalars["mse"] = mse;
+    out.scalars["f_stat"] = f_model;
+    out.scalars["f_pvalue"] = p_model;
+    out.scalars["durbin_watson"] = dw;
+    out.scalars["aic"] = aic;
+    out.scalars["bic"] = bic;
+    out.scalars["lack_of_fit_pvalue"] = lof_p;
+    out.scalars["lenth_pse"] = lenth_pse;
+    out.scalars["lenth_me"] = lenth_me;
+    std::erase_if(out.scalars, [](const auto& kv) { return std::isnan(kv.second); });
+    if (!out.warnings.empty()) out.alert_status = "warning";
 
     job.report_progress(1.0, "Completed DOEFIT");
     return out;
@@ -688,10 +894,97 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
 //  DOEMULTRESPONSE — Derringer-Suich Multi-Response Desirability Optimization
 // =============================================================================
 
+namespace {
+
+// Default limits from the observed range, overridden by position; checked for a usable order.
+std::vector<DesirabilityGoal> read_goals(const OptionReader& options, const std::vector<std::string>& y_names,
+                                         const std::vector<std::vector<double>>& responses) {
+    const size_t n_resp = y_names.size();
+    const auto goal_strs = parse_str_list(options.get_str("goal"));
+    if (goal_strs.size() != 1 && goal_strs.size() != n_resp) {
+        fail("Give one goal for all responses or one per response (" + std::to_string(n_resp) + "), not " +
+             std::to_string(goal_strs.size()) + ".");
+    }
+    const auto list = [&](const std::string& key) {
+        auto v = parse_positional_list(options.get_str(key), "Option '" + key + "'");
+        if (v.size() > n_resp) {
+            fail("Option '" + key + "' has " + std::to_string(v.size()) + " entries for " + std::to_string(n_resp) + " response(s).");
+        }
+        v.resize(n_resp);
+        return v;
+    };
+    const auto low = list("low"), target = list("target"), high = list("high");
+    const auto weight = list("weight"), importance = list("importance");
+    const auto& raw = options.request().options;
+    const nlohmann::json per_goal = (raw.is_object() && raw.contains("goals") && raw["goals"].is_array())
+        ? raw["goals"] : nlohmann::json::array();
+
+    std::vector<DesirabilityGoal> goals;
+    for (size_t r = 0; r < n_resp; ++r) {
+        DesirabilityGoal g;
+        g.response_name = y_names[r];
+        std::string mode = lower_copy(goal_strs.size() == 1 ? goal_strs[0] : goal_strs[r]);
+        std::optional<double> lo = low[r], tg = target[r], hi = high[r];
+        g.weight = weight[r].value_or(1.0);
+        g.importance = importance[r].value_or(1.0);
+        if (r < per_goal.size() && per_goal[r].is_object()) {
+            const auto& jo = per_goal[r];
+            const auto num = [&](const char* key, double fallback) {
+                return jo.contains(key) && jo[key].is_number() ? jo[key].get<double>() : fallback;
+            };
+            if (jo.contains("goal") && jo["goal"].is_string()) mode = lower_copy(jo["goal"].get<std::string>());
+            if (jo.contains("low") && jo["low"].is_number()) lo = jo["low"].get<double>();
+            if (jo.contains("target") && jo["target"].is_number()) tg = jo["target"].get<double>();
+            if (jo.contains("high") && jo["high"].is_number()) hi = jo["high"].get<double>();
+            g.weight = num("weight", g.weight);
+            g.importance = num("importance", g.importance);
+        }
+        if (mode == "max") mode = "maximize";
+        if (mode == "min") mode = "minimize";
+        if (mode != "maximize" && mode != "minimize" && mode != "target" && mode != "range") {
+            fail("Unknown goal '" + mode + "' for " + y_names[r] + ". Use maximize, minimize, target or range.");
+        }
+        g.goal = mode;
+        const auto [mn, mx] = std::minmax_element(responses[r].begin(), responses[r].end());
+        const double ymin = *mn;
+        const double ymax = (*mx > *mn) ? *mx : *mn + std::max(1e-6, 1e-6 * std::abs(*mn));
+        g.low = lo.value_or(ymin);
+        g.high = hi.value_or(ymax);
+        const std::string where = " for " + y_names[r] + " (" + mode + "): ";
+        if (mode == "maximize") {
+            g.target = tg.value_or(hi.value_or(ymax));
+            g.high = std::max(g.high, g.target);
+            if (!(g.low < g.target)) {
+                fail("Limits" + where + "the low bound " + fmt_double(g.low, 6) + " must be below the target " + fmt_double(g.target, 6) + ".");
+            }
+        } else if (mode == "minimize") {
+            g.target = tg.value_or(lo.value_or(ymin));
+            g.low = std::min(g.low, g.target);
+            if (!(g.target < g.high)) {
+                fail("Limits" + where + "the target " + fmt_double(g.target, 6) + " must be below the high bound " + fmt_double(g.high, 6) + ".");
+            }
+        } else {
+            if (!(g.low < g.high)) {
+                fail("Limits" + where + "the low bound " + fmt_double(g.low, 6) + " must be below the high bound " + fmt_double(g.high, 6) + ".");
+            }
+            g.target = tg.value_or(0.5 * (g.low + g.high));
+            if (mode == "target" && !(g.low < g.target && g.target < g.high)) {
+                fail("Limits" + where + "the target " + fmt_double(g.target, 6) + " must lie between " + fmt_double(g.low, 6) + " and " + fmt_double(g.high, 6) + ".");
+            }
+        }
+        if (!(g.weight > 0.0) || !(g.importance > 0.0)) fail("Weights and importances must be positive" + where + "check the lists.");
+        goals.push_back(std::move(g));
+    }
+    return goals;
+}
+
+}  // namespace
+
 st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job) {
+    const auto& request = options.request();
     job.report_progress(0.05, "Loading responses and factors");
 
     std::vector<std::string> y_names = request.input_list("Y");
@@ -703,8 +996,8 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
                                     "DOEMULTRESPONSE requires response list 'Y' and factor list 'Factors'.");
     }
 
-    const int model_order = parse_model_order(request, 2, "model_order");
-    const bool is_mixture = request.option_bool("is_mixture", false);
+    const int model_order = model_order_from(options.get_enum("model_order"));
+    const bool is_mixture = options.get_bool("is_mixture");
     std::vector<std::vector<double>> responses;
     std::vector<size_t> row_indices;
     auto dm_res = load_design_from_databook(databook, x_names, y_names, request,
@@ -714,136 +1007,55 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     const int k = dm.n_factors();
     const int n = dm.n_runs();
     const size_t n_resp = y_names.size();
-
-    // Fit OLS model for each response
-    int eff_order = model_order;
-    ModelMatrixInfo mm = build_model_matrix(dm.coded, dm.factor_names, eff_order, is_mixture);
-    if (mm.X.cols() > n && eff_order > 2) {
-        eff_order = 2;
-        mm = build_model_matrix(dm.coded, dm.factor_names, eff_order, is_mixture);
-    }
-    if (mm.X.cols() > n && eff_order > 1) {
-        eff_order = 1;
-        mm = build_model_matrix(dm.coded, dm.factor_names, eff_order, is_mixture);
+    std::vector<int> num_cols, cat_cols;
+    for (int j = 0; j < k; ++j) (dm.is_categorical[static_cast<size_t>(j)] ? cat_cols : num_cols).push_back(j);
+    if (is_mixture && !cat_cols.empty()) fail("Text factors cannot be mixture components.");
+    for (int j = 0; j < k; ++j) {
+        const size_t ju = static_cast<size_t>(j);
+        if (dm.is_categorical[ju] ? dm.cat_levels[ju].size() < 2 : !(dm.low_vals[ju] < dm.high_vals[ju])) {
+            fail("Factor '" + dm.factor_names[ju] + "' has the same value in every run, so its setting cannot be optimized.");
+        }
     }
 
-    std::vector<st::math::OlsResult> models;
-    std::vector<DesirabilityGoal> goals(n_resp);
+    // One least-squares model per response, all with the same estimable terms
+    const ModelTerms mt_full = build_terms(dm, model_order);
+    std::vector<std::string> term_names;
+    for (const auto& t : mt_full.terms) term_names.push_back(t.name);
+    const FitBasis fb = full_rank_basis(eval_terms(dm, mt_full, dm.coded), term_names);
+    ModelTerms mt;
+    for (int j : fb.kept) mt.terms.push_back(mt_full.terms[static_cast<size_t>(j)]);
 
-    // Optional JSON array "goals"
-    const bool has_goals_arr = request.options.is_object() &&
-                               request.options.contains("goals") &&
-                               request.options["goals"].is_array();
-    const auto goal_strs = parse_str_list(request.option_str("goal", "maximize"));
-    const auto low_list = parse_double_list(request.option_str("low", ""));
-    const auto tgt_list = parse_double_list(request.option_str("target", ""));
-    const auto hi_list = parse_double_list(request.option_str("high", ""));
-    const auto wt_list = parse_double_list(request.option_str("weight", ""));
-    const auto imp_list = parse_double_list(request.option_str("importance", ""));
+    std::vector<std::string> warnings;
+    if (!fb.aliased.empty()) warnings.push_back(alias_warning(fb));
+    if (fb.p() == n) warnings.push_back("The models use every run, so their fit cannot be checked (R-squared is always 100%).");
 
+    const std::vector<DesirabilityGoal> goals = read_goals(options, y_names, responses);
+    Eigen::MatrixXd B(fb.p(), static_cast<Eigen::Index>(n_resp));
+    std::vector<double> r_squared;
     for (size_t r = 0; r < n_resp; ++r) {
-        Eigen::VectorXd y(n);
-        double ymin = std::numeric_limits<double>::infinity();
-        double ymax = -std::numeric_limits<double>::infinity();
-        for (int i = 0; i < n; ++i) {
-            const double v = responses[r][static_cast<size_t>(i)];
-            y(i) = v;
-            ymin = std::min(ymin, v);
-            ymax = std::max(ymax, v);
-        }
-        auto ols_r = st::math::fit_ols(mm.X, y, mm.has_intercept);
-        if (!ols_r) return ols_r.error();
-        models.push_back(std::move(*ols_r));
-
-        DesirabilityGoal g;
-        g.response_name = y_names[r];
-        g.goal = (r < goal_strs.size()) ? goal_strs[r] : (goal_strs.empty() ? "maximize" : goal_strs.back());
-        const double span = std::max(1e-6, ymax - ymin);
-        if (lower_copy(g.goal) == "minimize" || lower_copy(g.goal) == "min") {
-            g.low = ymin;
-            g.target = ymin;
-            g.high = ymax;
-        } else if (lower_copy(g.goal) == "target") {
-            g.low = ymin;
-            g.target = 0.5 * (ymin + ymax);
-            g.high = ymax;
-        } else {
-            g.low = ymin;
-            g.target = ymax;
-            g.high = ymax + 0.01 * span;
-        }
-        if (r < low_list.size()) g.low = low_list[r];
-        if (r < tgt_list.size()) g.target = tgt_list[r];
-        if (r < hi_list.size()) g.high = hi_list[r];
-        if (r < wt_list.size()) g.weight = wt_list[r];
-        if (r < imp_list.size()) g.importance = imp_list[r];
-
-        if (has_goals_arr && r < request.options["goals"].size()) {
-            const auto& jo = request.options["goals"][r];
-            if (jo.is_object()) {
-                if (jo.contains("goal") && jo["goal"].is_string()) g.goal = jo["goal"].get<std::string>();
-                if (jo.contains("low") && jo["low"].is_number()) g.low = jo["low"].get<double>();
-                if (jo.contains("target") && jo["target"].is_number()) g.target = jo["target"].get<double>();
-                if (jo.contains("high") && jo["high"].is_number()) g.high = jo["high"].get<double>();
-                if (jo.contains("weight") && jo["weight"].is_number()) g.weight = jo["weight"].get<double>();
-                if (jo.contains("importance") && jo["importance"].is_number()) g.importance = jo["importance"].get<double>();
-            }
-        }
-        goals[r] = g;
+        const Eigen::VectorXd y = Eigen::Map<const Eigen::VectorXd>(responses[r].data(), n);
+        const Eigen::VectorXd b = solve_basis(fb, y);
+        B.col(static_cast<Eigen::Index>(r)) = b;
+        const double sst = mt_full.has_intercept ? (y.array() - y.mean()).square().sum() : y.squaredNorm();
+        r_squared.push_back(sst > rounding_floor(y) ? 1.0 - (y - fb.X * b).squaredNorm() / sst
+                                                    : std::numeric_limits<double>::quiet_NaN());
     }
 
-    // Factor bounds in coded space
-    std::vector<double> lb(static_cast<size_t>(k), is_mixture ? 0.0 : -1.0);
-    std::vector<double> ub(static_cast<size_t>(k), 1.0);
-    if (!is_mixture) {
-        for (int j = 0; j < k; ++j) {
-            lb[static_cast<size_t>(j)] = std::min(-1.0, dm.coded.col(j).minCoeff());
-            ub[static_cast<size_t>(j)] = std::max(1.0, dm.coded.col(j).maxCoeff());
+    // Search box in coded units (the simplex for mixtures); text factors hold the level index
+    const double lb = is_mixture ? 0.0 : -1.0;
+    const double ub = 1.0;
+    const auto to_region = [&](std::vector<double> x) {
+        double s = 0.0;
+        for (int j : num_cols) {
+            double& v = x[static_cast<size_t>(j)];
+            v = std::clamp(v, lb, ub);
+            s += v;
         }
-    }
-
-    auto predict_all = [&](const std::vector<double>& x_raw, std::vector<double>& preds, std::vector<double>& d_vals) -> double {
-        std::vector<double> x = x_raw;
         if (is_mixture) {
-            double s = 0.0;
-            for (int j = 0; j < k; ++j) {
-                x[static_cast<size_t>(j)] = std::max(0.0, x[static_cast<size_t>(j)]);
-                s += x[static_cast<size_t>(j)];
-            }
-            if (s <= 1e-12) {
-                std::fill(x.begin(), x.end(), 1.0 / static_cast<double>(k));
-            } else {
-                for (int j = 0; j < k; ++j) x[static_cast<size_t>(j)] /= s;
-            }
-        } else {
-            for (int j = 0; j < k; ++j) {
-                x[static_cast<size_t>(j)] = std::clamp(x[static_cast<size_t>(j)], lb[static_cast<size_t>(j)], ub[static_cast<size_t>(j)]);
-            }
+            for (int j : num_cols) x[static_cast<size_t>(j)] = (s > 1e-12) ? x[static_cast<size_t>(j)] / s : 1.0 / k;
         }
-        const Eigen::RowVectorXd xr = eval_poly_row(x, eff_order, is_mixture);
-        preds.resize(n_resp);
-        d_vals.resize(n_resp);
-        double log_sum = 0.0;
-        double imp_sum = 0.0;
-        bool any_zero = false;
-        for (size_t r = 0; r < n_resp; ++r) {
-            const double yh = xr.dot(models[r].beta);
-            const double di = std::clamp(evaluate_desirability(yh, goals[r]), 0.0, 1.0);
-            preds[r] = yh;
-            d_vals[r] = di;
-            const double imp = std::max(0.01, goals[r].importance);
-            imp_sum += imp;
-            if (di <= 1e-15) any_zero = true;
-            else log_sum += imp * std::log(di);
-        }
-        return (any_zero || imp_sum <= 0.0) ? 0.0 : std::exp(log_sum / imp_sum);
+        return x;
     };
-
-    // Multi-start random search + Nelder-Mead polish
-    job.report_progress(0.45, "Searching optimal desirability solution");
-    const int n_samples = std::max(200, request.option_int("search_samples", 600));
-    const uint32_t seed = static_cast<uint32_t>(std::max(0, request.option_int("seed", 42)));
-    std::mt19937 rng(seed);
 
     struct Candidate {
         std::vector<double> x;
@@ -851,122 +1063,109 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
         std::vector<double> d_vals;
         double D{0.0};
     };
-
-    std::vector<Candidate> pool;
-    pool.reserve(static_cast<size_t>(n_samples + 10));
-
-    // Include observed design points + center
-    {
-        std::vector<double> cen(static_cast<size_t>(k), is_mixture ? (1.0 / static_cast<double>(k)) : 0.0);
-        Candidate cc;
-        cc.x = cen;
-        cc.D = predict_all(cc.x, cc.preds, cc.d_vals);
-        pool.push_back(std::move(cc));
-    }
-    for (int s = 0; s < n_samples; ++s) {
+    const auto evaluate = [&](const std::vector<double>& x_raw) {
         Candidate c;
-        c.x.resize(static_cast<size_t>(k));
-        if (is_mixture) {
-            std::exponential_distribution<double> ed(1.0);
-            double sum = 0.0;
-            for (int j = 0; j < k; ++j) {
-                c.x[static_cast<size_t>(j)] = ed(rng);
-                sum += c.x[static_cast<size_t>(j)];
-            }
-            for (int j = 0; j < k; ++j) c.x[static_cast<size_t>(j)] /= sum;
-        } else {
-            for (int j = 0; j < k; ++j) {
-                std::uniform_real_distribution<double> ud(lb[static_cast<size_t>(j)], ub[static_cast<size_t>(j)]);
-                c.x[static_cast<size_t>(j)] = ud(rng);
-            }
+        c.x = to_region(x_raw);
+        const Eigen::MatrixXd row = Eigen::Map<const Eigen::RowVectorXd>(c.x.data(), k);
+        const Eigen::RowVectorXd yh = eval_terms(dm, mt, row) * B;
+        double log_sum = 0.0;
+        double imp_sum = 0.0;
+        for (size_t r = 0; r < n_resp; ++r) {
+            c.preds.push_back(yh(static_cast<Eigen::Index>(r)));
+            c.d_vals.push_back(std::clamp(evaluate_desirability(c.preds.back(), goals[r]), 0.0, 1.0));
+            imp_sum += goals[r].importance;
+            log_sum += goals[r].importance * std::log(c.d_vals.back());  // log(0) = -inf gives D = 0
         }
-        c.D = predict_all(c.x, c.preds, c.d_vals);
-        pool.push_back(std::move(c));
-    }
+        c.D = std::exp(log_sum / imp_sum);
+        return c;
+    };
 
-    std::sort(pool.begin(), pool.end(), [](const Candidate& a, const Candidate& b) {
-        return a.D > b.D;
-    });
+    // Random search in every combination of text levels, then Nelder-Mead from the best starts
+    job.report_progress(0.45, "Searching optimal desirability solution");
+    const int n_samples = options.get_int("search_samples");
+    std::mt19937 rng(options.seed());
+    double n_combo_d = 1.0;
+    for (int j : cat_cols) n_combo_d *= static_cast<double>(dm.cat_levels[static_cast<size_t>(j)].size());
+    check_run_count(n_combo_d, "Searching all combinations of the text factors");
+    const int n_combo = static_cast<int>(n_combo_d);
+    const int per_combo = num_cols.empty() ? 0 : std::max(20, n_samples / n_combo);
+    std::uniform_real_distribution<double> uniform(lb, ub);
+    std::exponential_distribution<double> expo(1.0);
 
-    // Polish top 5 starts via Nelder-Mead
-    const int n_polish = std::min(5, static_cast<int>(pool.size()));
-    std::vector<Candidate> polished;
-    for (int t = 0; t < n_polish; ++t) {
-        auto obj = [&](const std::vector<double>& xv) -> double {
-            double pen = 0.0;
-            std::vector<double> xc = xv;
+    std::vector<Candidate> pool, starts;
+    for (int c = 0; c < n_combo; ++c) {
+        check_cancel(&job);
+        std::vector<double> x(static_cast<size_t>(k), is_mixture ? 1.0 / k : 0.0);
+        int rest = c;
+        for (int j : cat_cols) {
+            const int L = static_cast<int>(dm.cat_levels[static_cast<size_t>(j)].size());
+            x[static_cast<size_t>(j)] = static_cast<double>(rest % L);
+            rest /= L;
+        }
+        Candidate top = evaluate(x);
+        pool.push_back(top);
+        for (int s = 0; s < per_combo; ++s) {
+            for (int j : num_cols) x[static_cast<size_t>(j)] = is_mixture ? expo(rng) : uniform(rng);
             if (is_mixture) {
-                double sum = 0.0;
-                for (int j = 0; j < k; ++j) {
-                    if (xc[static_cast<size_t>(j)] < 0.0) {
-                        pen += 10.0 * xc[static_cast<size_t>(j)] * xc[static_cast<size_t>(j)];
-                        xc[static_cast<size_t>(j)] = 0.0;
-                    }
-                    sum += xc[static_cast<size_t>(j)];
-                }
-                if (sum <= 1e-12) return 10.0;
-                for (int j = 0; j < k; ++j) xc[static_cast<size_t>(j)] /= sum;
-            } else {
-                for (int j = 0; j < k; ++j) {
-                    const size_t ju = static_cast<size_t>(j);
-                    if (xc[ju] < lb[ju]) {
-                        const double d = lb[ju] - xc[ju];
-                        pen += 10.0 * d * d;
-                        xc[ju] = lb[ju];
-                    } else if (xc[ju] > ub[ju]) {
-                        const double d = xc[ju] - ub[ju];
-                        pen += 10.0 * d * d;
-                        xc[ju] = ub[ju];
-                    }
-                }
+                const double total = std::accumulate(x.begin(), x.end(), 0.0);
+                for (double& v : x) v /= total;
             }
-            std::vector<double> pr, dv;
-            const double D = predict_all(xc, pr, dv);
-            return -D + pen;
-        };
-        const auto res = st::math::nelder_mead(obj, pool[static_cast<size_t>(t)].x, 0.2, 1e-6, 400);
-        Candidate pc;
-        pc.x = res.x;
-        if (is_mixture) {
-            double sum = 0.0;
-            for (int j = 0; j < k; ++j) {
-                pc.x[static_cast<size_t>(j)] = std::max(0.0, pc.x[static_cast<size_t>(j)]);
-                sum += pc.x[static_cast<size_t>(j)];
-            }
-            if (sum > 1e-12) {
-                for (int j = 0; j < k; ++j) pc.x[static_cast<size_t>(j)] /= sum;
-            } else {
-                std::fill(pc.x.begin(), pc.x.end(), 1.0 / static_cast<double>(k));
-            }
-        } else {
-            for (int j = 0; j < k; ++j) {
-                const size_t ju = static_cast<size_t>(j);
-                pc.x[ju] = std::clamp(pc.x[ju], lb[ju], ub[ju]);
-            }
+            pool.push_back(evaluate(x));
+            if (pool.back().D > top.D) top = pool.back();
         }
-        pc.D = predict_all(pc.x, pc.preds, pc.d_vals);
-        polished.push_back(std::move(pc));
+        starts.push_back(std::move(top));
     }
-    pool.insert(pool.end(), polished.begin(), polished.end());
-    std::sort(pool.begin(), pool.end(), [](const Candidate& a, const Candidate& b) {
-        return a.D > b.D;
-    });
-
+    const auto by_desirability = [](const Candidate& a, const Candidate& b) { return a.D > b.D; };
+    std::stable_sort(pool.begin(), pool.end(), by_desirability);
+    std::stable_sort(starts.begin(), starts.end(), by_desirability);
+    if (starts.size() > 12) starts.resize(12);
+    for (size_t i = 0; i < std::min<size_t>(5, pool.size()); ++i) starts.push_back(pool[i]);
+    if (!num_cols.empty()) {
+        for (const auto& start : starts) {
+            check_cancel(&job);
+            std::vector<double> v0;
+            for (int j : num_cols) v0.push_back(start.x[static_cast<size_t>(j)]);
+            const auto place = [&](const std::vector<double>& v) {
+                std::vector<double> x = start.x;
+                for (size_t i = 0; i < num_cols.size(); ++i) x[static_cast<size_t>(num_cols[i])] = v[i];
+                return x;
+            };
+            const auto res = st::math::nelder_mead([&](const std::vector<double>& v) {
+                double pen = 0.0;
+                for (double a : v) pen += 10.0 * std::pow(a - std::clamp(a, lb, ub), 2);
+                return pen - evaluate(place(v)).D;
+            }, v0, 0.2, 1e-9, 600);
+            pool.push_back(evaluate(place(res.x)));
+        }
+    }
+    std::stable_sort(pool.begin(), pool.end(), by_desirability);
     const Candidate& best = pool.front();
+    if (best.D <= 0.0) {
+        warnings.push_back("No factor setting inside the experimental region satisfies all goals (composite desirability is 0 everywhere searched). "
+                           "The settings shown are not an optimum; relax the limits.");
+    }
+
+    // Setting in natural units; text factors give the level name
+    const auto natural = [&](const Candidate& c, int j) -> st::engine::CellValue {
+        const size_t ju = static_cast<size_t>(j);
+        if (dm.is_categorical[ju]) return dm.cat_levels[ju][static_cast<size_t>(std::lround(c.x[ju]))];
+        if (is_mixture) return c.x[ju];
+        return 0.5 * (dm.low_vals[ju] + dm.high_vals[ju]) + 0.5 * (dm.high_vals[ju] - dm.low_vals[ju]) * c.x[ju];
+    };
 
     st::engine::ProcedureOutput out;
     out.procedure_id = "DOEMULTRESPONSE";
     out.title = "Multiple Response Optimization (Desirability)";
+    out.warnings = warnings;
+    if (!out.warnings.empty()) out.alert_status = "warning";
 
     std::ostringstream sum;
     sum << "Optimized " << n_resp << " response(s) over " << k << " factor(s).\n";
     sum << "Maximum Composite Desirability (D): " << fmt_double(best.D, 4) << "\n";
     for (int j = 0; j < k; ++j) {
-        const double lo = dm.low_vals[static_cast<size_t>(j)];
-        const double hi = dm.high_vals[static_cast<size_t>(j)];
-        const double nat = is_mixture ? best.x[static_cast<size_t>(j)]
-                                      : (0.5 * (lo + hi) + 0.5 * (hi - lo) * best.x[static_cast<size_t>(j)]);
-        sum << "  " << dm.factor_names[static_cast<size_t>(j)] << " = " << fmt_double(nat, 4);
+        const auto cell = natural(best, j);
+        sum << "  " << dm.factor_names[static_cast<size_t>(j)] << " = "
+            << (std::holds_alternative<double>(cell) ? fmt_double(std::get<double>(cell), 4) : std::get<std::string>(cell));
     }
     out.analysis_summary = sum.str();
 
@@ -976,9 +1175,11 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     gtbl.title = "Response Goals & Model Fit";
     gtbl.headers = {"Response", "Goal", "Low", "Target", "High", "Weight", "Importance", "R^2 (%)"};
     for (size_t r = 0; r < n_resp; ++r) {
+        const auto& g = goals[r];
         gtbl.rows.push_back({
-            goals[r].response_name, goals[r].goal, goals[r].low, goals[r].target, goals[r].high,
-            goals[r].weight, goals[r].importance, models[r].r_squared * 100.0
+            g.response_name, g.goal, g.low,
+            g.goal == "range" ? st::engine::CellValue{std::monostate{}} : st::engine::CellValue{g.target},
+            g.high, g.weight, g.importance, num_cell(r_squared[r] * 100.0)
         });
     }
     out.tables.push_back(std::move(gtbl));
@@ -990,11 +1191,10 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     otbl.headers = {"Item", "Type", "Coded", "Natural / Predicted", "Desirability"};
     for (int j = 0; j < k; ++j) {
         const size_t ju = static_cast<size_t>(j);
-        const double nat = is_mixture ? best.x[ju]
-            : (0.5 * (dm.low_vals[ju] + dm.high_vals[ju]) + 0.5 * (dm.high_vals[ju] - dm.low_vals[ju]) * best.x[ju]);
         otbl.rows.push_back({
-            dm.factor_names[ju], std::string("Factor"), best.x[ju], nat,
-            st::engine::CellValue{std::monostate{}}
+            dm.factor_names[ju], std::string("Factor"),
+            dm.is_categorical[ju] ? st::engine::CellValue{std::monostate{}} : st::engine::CellValue{best.x[ju]},
+            natural(best, j), st::engine::CellValue{std::monostate{}}
         });
     }
     for (size_t r = 0; r < n_resp; ++r) {
@@ -1021,12 +1221,7 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     for (size_t i = 0; i < show; ++i) {
         std::vector<st::engine::CellValue> row;
         row.emplace_back(static_cast<int64_t>(i + 1));
-        for (int j = 0; j < k; ++j) {
-            const size_t ju = static_cast<size_t>(j);
-            const double nat = is_mixture ? pool[i].x[ju]
-                : (0.5 * (dm.low_vals[ju] + dm.high_vals[ju]) + 0.5 * (dm.high_vals[ju] - dm.low_vals[ju]) * pool[i].x[ju]);
-            row.emplace_back(nat);
-        }
+        for (int j = 0; j < k; ++j) row.push_back(natural(pool[i], j));
         for (size_t r = 0; r < n_resp; ++r) row.emplace_back(pool[i].preds[r]);
         row.emplace_back(pool[i].D);
         top_tbl.rows.push_back(std::move(row));
@@ -1059,27 +1254,26 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
         out.plots.push_back(std::move(pl));
     }
 
-    // Plot 2: 2D Desirability Contour / Heatmap over first two factors
-    if (k >= 2 && !is_mixture) {
+    // Plot 2: 2D Desirability Contour / Heatmap over the first two numeric factors
+    if (num_cols.size() >= 2 && !is_mixture) {
         const int grid_n = 21;
+        const size_t fa = static_cast<size_t>(num_cols[0]);
+        const size_t fb2 = static_cast<size_t>(num_cols[1]);
         st::engine::PlotSpec pl;
         pl.key = "desirability_contour";
-        pl.title = "Desirability Surface (" + dm.factor_names[0] + " vs " + dm.factor_names[1] + ")";
+        pl.title = "Desirability Surface (" + dm.factor_names[fa] + " vs " + dm.factor_names[fb2] + ")";
         pl.kind = st::engine::PlotKind::Heatmap;
-        pl.x_label = dm.factor_names[0];
-        pl.y_label = dm.factor_names[1];
+        pl.x_label = dm.factor_names[fa];
+        pl.y_label = dm.factor_names[fb2];
         pl.matrix.resize(static_cast<size_t>(grid_n), std::vector<double>(static_cast<size_t>(grid_n), 0.0));
         std::vector<double> x = best.x;
         for (int iy = 0; iy < grid_n; ++iy) {
-            const double fy = lb[1] + (ub[1] - lb[1]) * static_cast<double>(iy) / static_cast<double>(grid_n - 1);
-            pl.row_labels.push_back(fmt_double(fy, 3));
+            x[fb2] = lb + (ub - lb) * static_cast<double>(iy) / static_cast<double>(grid_n - 1);
+            pl.row_labels.push_back(fmt_double(x[fb2], 3));
             for (int ix = 0; ix < grid_n; ++ix) {
-                const double fx = lb[0] + (ub[0] - lb[0]) * static_cast<double>(ix) / static_cast<double>(grid_n - 1);
-                if (iy == 0) pl.col_labels.push_back(fmt_double(fx, 3));
-                x[0] = fx;
-                x[1] = fy;
-                std::vector<double> pr, dv;
-                pl.matrix[static_cast<size_t>(iy)][static_cast<size_t>(ix)] = predict_all(x, pr, dv);
+                x[fa] = lb + (ub - lb) * static_cast<double>(ix) / static_cast<double>(grid_n - 1);
+                if (iy == 0) pl.col_labels.push_back(fmt_double(x[fa], 3));
+                pl.matrix[static_cast<size_t>(iy)][static_cast<size_t>(ix)] = evaluate(x).D;
             }
         }
         out.plots.push_back(std::move(pl));
@@ -1098,8 +1292,9 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
 
 st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job) {
+    const auto& request = options.request();
     job.report_progress(0.1, "Loading existing design");
     std::vector<std::string> x_names = request.input_list("Factors");
     if (x_names.empty()) x_names = request.input_list("X");
@@ -1114,32 +1309,67 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
     } else {
         // Fallback: generate a base 2^(4-1) fractional factorial to augment
         FactorialOptions fo;
-        fo.k = std::clamp(request.option_int("n_factors", 4), 2, 10);
+        fo.k = options.get_int("n_factors");
         fo.p = (fo.k >= 4) ? 1 : 0;
         fo.factor_names = parse_factor_names(request, fo.k);
         orig = generate_factorial_2level(fo);
+        orig.alias_lines.clear();        // these describe the design before augmentation
+        orig.defining_relation.clear();
+        orig.generators.clear();
     }
 
     const int n0 = orig.n_runs();
     const int k = orig.n_factors();
-    const std::string mode = lower_copy(request.option_str("augment_type", "foldover"));
-    const int eval_order = parse_model_order(request, (mode == "axial" || mode == "star") ? 3 : 2, "model_order");
-    const DesignEvaluation before_ev = evaluate_design(orig, eval_order);
+    const std::string mode = options.get_enum("augment_type");
+    int eval_order = model_order_from(options.get_enum("model_order"));
+    if (eval_order == 0) eval_order = (mode == "axial") ? 3 : 2;
+
+    // Sign-change arithmetic needs -1/+1 columns: two-level text factors are mapped to them.
+    Eigen::MatrixXd signs = orig.coded;
+    std::vector<int> text_cols;
+    for (int j = 0; j < k; ++j) {
+        const size_t ju = static_cast<size_t>(j);
+        if (!orig.is_categorical[ju]) continue;
+        text_cols.push_back(j);
+        if (orig.cat_levels[ju].size() == 2) signs.col(j) = 2.0 * orig.coded.col(j).array() - 1.0;
+    }
+    const auto require_two_levels = [&](int j) {
+        const size_t ju = static_cast<size_t>(j);
+        if (orig.is_categorical[ju] && orig.cat_levels[ju].size() != 2) {
+            fail("Fold-over switches between two levels, but text factor '" + orig.factor_names[ju] + "' has " +
+                 std::to_string(orig.cat_levels[ju].size()) + ".");
+        }
+    };
+    const auto require_numeric = [&](const std::string& what) {
+        if (!text_cols.empty()) {
+            fail(what + " need numeric factors; '" + orig.factor_names[static_cast<size_t>(text_cols.front())] + "' is a text column.");
+        }
+    };
 
     DesignMatrix aug = orig;
     aug.design_name = "Augmented Design (" + mode + ")";
     aug.design_type = "Augmented (" + mode + ")";
+    aug.resolution.clear();
     aug.block.assign(static_cast<size_t>(n0), 1);
     aug.point_type.assign(static_cast<size_t>(n0), "Original");
 
     Eigen::MatrixXd extra;
     std::string ptype = "Augmented";
-    if (mode == "axial" || mode == "star") {
-        const std::string at = lower_copy(request.option_str("alpha_type", "rotatable"));
-        double alpha = std::pow(static_cast<double>(n0), 0.25);
-        if (at == "face" || at == "ccf") alpha = 1.0;
-        else if (at == "spherical") alpha = std::sqrt(static_cast<double>(k));
-        else if (at == "custom") alpha = std::max(0.1, request.option_double("alpha", 1.0));
+    if (mode == "axial") {
+        require_numeric("Axial points");
+        const std::string at = options.get_enum("alpha_type");
+        // Rotatability depends on the factorial points only, not on centre points
+        const auto n_fact = (signs.array().abs() - 1.0).abs().rowwise().maxCoeff().unaryExpr(
+            [](double d) { return d < 1e-9 ? 1.0 : 0.0; }).sum();
+        double alpha = 1.0;
+        if (at == "rotatable") {
+            if (n_fact < 1.0) fail("The design has no factorial points, so the rotatable axial distance is undefined. Choose face, spherical or custom.");
+            alpha = std::pow(n_fact, 0.25);
+        } else if (at == "spherical") {
+            alpha = std::sqrt(static_cast<double>(k));
+        } else if (at == "custom") {
+            alpha = options.get_double("alpha");
+        }
         extra = Eigen::MatrixXd::Zero(2 * k, k);
         for (int j = 0; j < k; ++j) {
             extra(2 * j, j) = -alpha;
@@ -1147,28 +1377,43 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
         }
         ptype = "Axial";
         aug.default_model_order = 3;
+        aug.notes.push_back("Axial distance alpha = " + fmt_double(alpha, 5) + ".");
     } else if (mode == "center") {
-        const int nc = std::clamp(request.option_int("center_points", 4), 1, 50);
+        require_numeric("Center points");
+        const int nc = options.get_int("center_points");
         extra = Eigen::MatrixXd::Zero(nc, k);
         aug.n_center_points += nc;
         ptype = "Center";
     } else if (mode == "replicate") {
-        extra = orig.coded;
+        extra = signs;
         ptype = "Replicate";
-    } else if (mode == "single_factor_foldover" || mode == "single_foldover") {
-        const int keep_col = std::clamp(request.option_int("foldover_factor", 0), 0, std::max(0, k - 1));
-        extra = -orig.coded;
-        extra.col(keep_col) = orig.coded.col(keep_col);
+    } else if (mode == "single_factor_foldover") {
+        const int col = options.get_int("foldover_factor");
+        if (col >= k) fail("There is no factor at position " + std::to_string(col) + "; positions run from 0 to " + std::to_string(k - 1) + ".");
+        require_two_levels(col);
+        extra = signs;
+        extra.col(col) = -signs.col(col);
         ptype = "Fold-Over";
-    } else if (mode == "optimal" || mode == "d_optimal") {
-        const int n_add = std::clamp(request.option_int("n_add", 4), 1, 50);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, request.option_int("seed", 42)));
-        extra = select_optimal_augmentation(orig.coded, orig.factor_names, n_add, eval_order, 3, seed);
+        aug.notes.push_back("Signs switched in " + orig.factor_names[static_cast<size_t>(col)] +
+                            " only: this clears that factor and its interactions from other two-factor aliases.");
+    } else if (mode == "optimal") {
+        require_numeric("Optimal runs");
+        extra = select_optimal_augmentation(orig.coded, orig.factor_names, options.get_int("n_add"), eval_order,
+                                            eval_order >= 3 ? 3 : 2, options.seed(), &job);
         ptype = "D-Optimal";
     } else {
-        // Default: full fold-over
-        extra = -orig.coded;
+        for (int j = 0; j < k; ++j) require_two_levels(j);
+        extra = -signs;
         ptype = "Fold-Over";
+    }
+
+    // Back from signs to level indices and labels for the text factors
+    for (int j : text_cols) {
+        const size_t ju = static_cast<size_t>(j);
+        if (orig.cat_levels[ju].size() == 2) extra.col(j) = 0.5 * (extra.col(j).array() + 1.0);
+        for (Eigen::Index i = 0; i < extra.rows(); ++i) {
+            aug.text_values[ju].push_back(orig.cat_levels[ju][static_cast<size_t>(std::lround(extra(i, j)))]);
+        }
     }
 
     const int n_add = static_cast<int>(extra.rows());
@@ -1181,15 +1426,13 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
         aug.run_order.push_back(n0 + i + 1);
         aug.block.push_back(2);
         aug.point_type.push_back(ptype);
-        for (size_t j = 0; j < aug.text_values.size(); ++j) {
-            if (!aug.text_values[j].empty()) {
-                aug.text_values[j].push_back(aug.text_values[j][static_cast<size_t>(i) % aug.text_values[j].size()]);
-            }
-        }
     }
+    aug.has_blocks = true;  // the added runs are made later than the original ones
     sync_natural_from_coded(aug);
 
     const DesignEvaluation after_ev = evaluate_design(aug, eval_order);
+    // Compare both designs for the same model
+    const DesignEvaluation before_ev = evaluate_design(orig, after_ev.model_order_used);
 
     // Before vs After comparison table
     st::engine::TableOutput cmp;
@@ -1197,7 +1440,8 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
     cmp.title = "Augmentation Before vs After Comparison";
     cmp.headers = {"Metric", "Original", "Augmented", "Change"};
     auto add_cmp = [&](const std::string& label, double b, double a) {
-        cmp.rows.push_back({label, b, a, a - b});
+        const double d = (std::isfinite(a) && std::isfinite(b)) ? a - b : std::numeric_limits<double>::quiet_NaN();
+        cmp.rows.push_back({label, num_cell(b), num_cell(a), num_cell(d)});
     };
     add_cmp("Runs (N)", static_cast<double>(before_ev.n_runs), static_cast<double>(after_ev.n_runs));
     add_cmp("Error DF", static_cast<double>(before_ev.df_error), static_cast<double>(after_ev.df_error));
@@ -1219,13 +1463,13 @@ st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
 
 st::core::Result<st::engine::ProcedureOutput> run_screening_select(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job) {
     (void)databook;
     job.report_progress(0.2, "Evaluating screening design catalog");
 
-    const int k = std::clamp(request.option_int("n_factors", 5), 2, 23);
-    const int max_runs = std::clamp(request.option_int("max_runs", 32), k + 1, 256);
+    const int k = options.get_int("n_factors");
+    const int max_runs = options.get_int("max_runs");
 
     struct CatalogEntry {
         std::string name;
@@ -1243,20 +1487,22 @@ st::core::Result<st::engine::ProcedureOutput> run_screening_select(
         if (k <= pb_n - 1 && pb_n <= max_runs) {
             entries.push_back({
                 "Plackett-Burman N=" + std::to_string(pb_n), "Plackett-Burman",
-                pb_n, "III", false, "Orthogonal main effects; partial 2FI aliasing."
+                pb_n, "III", false,
+                (pb_n == 8 || pb_n == 16) ? "Orthogonal main effects; 2FI fully aliased." : "Orthogonal main effects; partial 2FI aliasing."
             });
             break;
         }
     }
 
-    // 2. Fractional Factorials 2^(k-p)
-    for (int p = std::max(0, k - 2); p >= 0; --p) {
+    // 2. Fractional Factorials 2^(k-p); only fractions that exist, with their computed resolution
+    for (int p = max_fraction_power(k); p >= 0; --p) {
+        if (k - p > 8) continue;
         const int runs = 1 << (k - p);
-        if (runs < k + 1 || runs > max_runs || (k - p) > 8) continue;
-        int res_num = k;
+        if (runs > max_runs) continue;
+        int res_num = 0;
         (void)classic_fractional_generators(k, p, res_num);
-        std::string res_str = (p == 0) ? "Full" :
-            (res_num == 3 ? "III" : (res_num == 4 ? "IV" : (res_num == 5 ? "V" : (res_num == 6 ? "VI" : "VII+"))));
+        static const std::map<int, std::string> kRoman = {{3, "III"}, {4, "IV"}, {5, "V"}, {6, "VI"}};
+        const std::string res_str = (p == 0) ? "Full" : (kRoman.contains(res_num) ? kRoman.at(res_num) : "VII+");
         entries.push_back({
             p == 0 ? ("Full Factorial 2^" + std::to_string(k))
                    : ("Fractional 2^(" + std::to_string(k) + "-" + std::to_string(p) + ")"),
@@ -1268,14 +1514,12 @@ st::core::Result<st::engine::ProcedureOutput> run_screening_select(
     }
 
     // 3. Definitive Screening Design (DSD)
-    if (k >= 4 && k <= 24) {
-        const int m = (k % 2 == 0) ? k : (k + 1);
-        const int cm = (m == 10) ? 10 : (m == 16 ? 18 : (m == 22 ? 24 : m));
-        const int dsd_n = 2 * cm + 1;
+    if (k >= 3) {
+        const int dsd_n = 2 * static_cast<int>(build_conference_matrix(k).rows()) + 1;
         if (dsd_n <= max_runs) {
             entries.push_back({
                 "Definitive Screening (DSD)", "DSD",
-                dsd_n, "IV+", true, "Main effects orthogonal to 2FI & quadratic terms; 3 levels."
+                dsd_n, "IV", true, "Main effects orthogonal to 2FI & quadratic terms; 3 levels."
             });
         }
     }
@@ -1289,7 +1533,7 @@ st::core::Result<st::engine::ProcedureOutput> run_screening_select(
 
     // 5. D-Optimal minimal screening
     const int d_min = std::min(max_runs, k + 2);
-    if (d_min >= k + 1) {
+    if (max_runs >= k + 1) {
         entries.push_back({
             "D-Optimal Main Effects", "Computer-Generated",
             d_min, "Custom", false, "Flexible run count via Fedorov exchange."
@@ -1313,6 +1557,12 @@ st::core::Result<st::engine::ProcedureOutput> run_screening_select(
             << " (" << entries.front().runs << " runs, Resolution " << entries.front().resolution << ").";
     }
     out.analysis_summary = sum.str();
+
+    if (entries.empty()) {
+        out.warnings.push_back("No screening design for " + std::to_string(k) + " factors fits " + std::to_string(max_runs) +
+                               " runs; at least " + std::to_string(k + 1) + " runs are needed.");
+        out.alert_status = "warning";
+    }
 
     st::engine::TableOutput tbl;
     tbl.key = "screening_catalog";

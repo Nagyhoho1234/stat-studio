@@ -4,6 +4,7 @@ st_add_library(st_model
         src/session.cpp
     HEADERS
         include/st/model/ids.hpp
+        include/st/model/json_util.hpp
         include/st/model/column.hpp
         include/st/model/datasheet.hpp
         include/st/model/preferences.hpp

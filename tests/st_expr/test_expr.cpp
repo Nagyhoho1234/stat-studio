@@ -189,12 +189,15 @@ TEST_CASE("st_expr math, trig, rounding, and distribution functions", "[expr]") 
     REQUIRE(evaluate_expression(db, "LOG10(1000)")->scalar_value == Approx(3.0));
     REQUIRE(evaluate_expression(db, "PI()")->scalar_value == Approx(std::numbers::pi));
     REQUIRE(evaluate_expression(db, "PI")->scalar_value == Approx(std::numbers::pi));
-    REQUIRE(evaluate_expression(db, "SIN(PI()/2)")->scalar_value == Approx(1.0));
+    // The operator documentation measures the plain names in degrees, the R names in radians.
+    REQUIRE(evaluate_expression(db, "SINR(PI()/2)")->scalar_value == Approx(1.0));
+    REQUIRE(evaluate_expression(db, "ATANR(1)")->scalar_value == Approx(std::numbers::pi / 4.0));
+    REQUIRE(evaluate_expression(db, "SIN(90)")->scalar_value == Approx(1.0));
     REQUIRE(evaluate_expression(db, "COS(0)")->scalar_value == Approx(1.0));
-    REQUIRE(evaluate_expression(db, "TAN(PI()/4)")->scalar_value == Approx(1.0));
-    REQUIRE(evaluate_expression(db, "ASIN(1)")->scalar_value == Approx(std::numbers::pi / 2.0));
+    REQUIRE(evaluate_expression(db, "TAN(45)")->scalar_value == Approx(1.0));
+    REQUIRE(evaluate_expression(db, "ASIN(1)")->scalar_value == Approx(90.0));
     REQUIRE(evaluate_expression(db, "ACOS(1)")->scalar_value == Approx(0.0));
-    REQUIRE(evaluate_expression(db, "ATAN(1)")->scalar_value == Approx(std::numbers::pi / 4.0));
+    REQUIRE(evaluate_expression(db, "ATAN(1)")->scalar_value == Approx(45.0));
     REQUIRE(evaluate_expression(db, "SINH(0)")->scalar_value == Approx(0.0));
     REQUIRE(evaluate_expression(db, "COSH(0)")->scalar_value == Approx(1.0));
     REQUIRE(evaluate_expression(db, "TANH(0)")->scalar_value == Approx(0.0));

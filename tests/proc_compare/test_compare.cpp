@@ -10,8 +10,12 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <chrono>
 #include <cmath>
+#include <limits>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using Catch::Approx;
@@ -38,6 +42,41 @@ ProcedureOutput run_ok(const ProcedureRegistry& reg,
     REQUIRE(res.has_value());
     return std::move(*res);
 }
+
+std::string run_error(const DataBook& db, const std::string& id, const ProcedureRequest& req) {
+    const auto reg = make_registry();
+    st::core::JobContext job;
+    const auto res = reg.find(id)->run(db, req, job);
+    INFO("Procedure: " << id);
+    REQUIRE_FALSE(res.has_value());
+    return res.error().message;
+}
+
+ProcedureOutput run_new(const DataBook& db, const std::string& id, nlohmann::json options,
+                        std::map<std::string, std::string> inputs = {}) {
+    ProcedureRequest req;
+    for (const auto& [k, v] : inputs) req.inputs[k] = v;
+    req.options = std::move(options);
+    return run_ok(make_registry(), db, id, req);
+}
+
+double num_cell(const TableOutput& t, std::size_t row, std::size_t col) {
+    const auto& c = t.rows.at(row).at(col);
+    if (const auto* d = std::get_if<double>(&c)) return *d;
+    if (const auto* i = std::get_if<std::int64_t>(&c)) return static_cast<double>(*i);
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+bool is_blank(const TableOutput& t, std::size_t row, std::size_t col) {
+    return std::holds_alternative<std::monostate>(t.rows.at(row).at(col));
+}
+
+std::string text_cell(const TableOutput& t, std::size_t row, std::size_t col) {
+    const auto* v = std::get_if<std::string>(&t.rows.at(row).at(col));
+    return v ? *v : std::string{};
+}
+
+#include "linear_model_cases.inc"
 
 }  // namespace
 
@@ -301,12 +340,13 @@ TEST_CASE("SAMSIZE1, SAMSIZE2, SAMSIZECAP, SAMSIZETOL sample size checks", "[pro
     const auto otol = run_ok(reg, db, "SAMSIZETOL", rtol);
     REQUIRE(otol.scalars.at("required_n") == Approx(93.0).margin(0.1));
 
-    // Capability Cpk sample size
+    // Capability: the specification asks for a lower bound within a relative error of the estimate, not a two-sided
+    // half-width (the old "Margin" option). Its example: Cpk 1.33, 10%, 95% -> 154.
     ProcedureRequest rcap;
-    rcap.options = {{"Index", "Cpk"}, {"ExpectedValue", 1.33}, {"Margin", 0.2}, {"Confidence", 95.0}};
+    rcap.options = {{"Index", "Cpk"}, {"ExpectedValue", 1.33}, {"RelativeError", 10.0}, {"Confidence", 95.0}};
     const auto ocap = run_ok(reg, db, "SAMSIZECAP", rcap);
-    REQUIRE(ocap.scalars.at("required_n") > 50.0);
-    REQUIRE(ocap.scalars.at("achieved_half_width") <= 0.2);
+    REQUIRE(ocap.scalars.at("required_n") == 154.0);
+    REQUIRE(ocap.scalars.at("lower_bound") >= 0.9 * 1.33);
 }
 
 TEST_CASE("Smoke test remaining registered procedures", "[proc_compare][smoke]") {
@@ -377,10 +417,10 @@ TEST_CASE("Smoke test remaining registered procedures", "[proc_compare][smoke]")
         req.options = {{"LowerLimit", -5.0}, {"UpperLimit", 5.0}};
         REQUIRE(run_ok(reg, db, "EQUIVCROSSED", req).find_table("effects") != nullptr);
     }
-    // EQUIVVAR1
+    // EQUIVVAR1: limits are differences from the target standard deviation (specification), no longer variances
     {
         ProcedureRequest req;
-        req.options = {{"StdDev", 1.0}, {"N", 50.0}, {"LowerLimit", 0.5}, {"UpperLimit", 2.0}};
+        req.options = {{"StdDev", 1.0}, {"N", 50.0}, {"Target", 1.0}, {"LowerLimit", -0.5}, {"UpperLimit", 1.0}};
         REQUIRE(run_ok(reg, db, "EQUIVVAR1", req).scalars.at("p_tost") < 0.05);
     }
     // EQUIVVAR2
@@ -388,5 +428,1081 @@ TEST_CASE("Smoke test remaining registered procedures", "[proc_compare][smoke]")
         ProcedureRequest req;
         req.options = {{"StdDev1", 1.0}, {"StdDev2", 1.0}, {"N1", 60.0}, {"N2", 60.0}, {"LowerLimit", 0.5}, {"UpperLimit", 2.0}};
         REQUIRE(run_ok(reg, db, "EQUIVVAR2", req).scalars.at("p_tost") < 0.05);
+    }
+}
+
+// ---- Regression tests. Expected values: specification examples, SciPy or statsmodels ("oracle" below) ----
+
+TEST_CASE("Linear models match least squares for rank-deficient designs", "[proc_compare][ANOVA][GLM][rank]") {
+    for (const auto& c : kLinearCases) {
+        DataBook db;
+        db.active_sheet().add_column(Column::make_numeric("Y", c.y));
+        std::string factors, covariates;
+        for (const auto& [name, v] : c.factors) {
+            db.active_sheet().add_column(Column::make_text(name, v));
+            factors += (factors.empty() ? "" : ",") + name;
+        }
+        for (const auto& [name, v] : c.covariates) {
+            db.active_sheet().add_column(Column::make_numeric(name, v));
+            covariates += (covariates.empty() ? "" : ",") + name;
+        }
+        INFO(c.name);
+        const auto out = run_new(db, c.procedure, {{"MaxOrder", c.max_order}},
+                                 {{"Y", "Y"}, {"Factors", factors}, {"Covariates", covariates}});
+        CHECK(out.scalars.at("sse") == Approx(c.sse).epsilon(1e-8));
+        CHECK(out.scalars.at("df_error") == c.df_error);
+        CHECK(out.scalars.at("f_stat") == Approx(c.f).epsilon(1e-7));
+        CHECK(out.scalars.at("p_value") == Approx(c.p).epsilon(1e-7));
+        CHECK(out.scalars.at("adj_r_squared") == Approx(c.adj_r2).epsilon(1e-7).margin(1e-10));
+        bool untestable = false;
+        for (const auto& t : c.terms) {
+            INFO(t.name);
+            CHECK(out.scalars.at("df_" + t.name) == t.df);
+            if (t.df > 0) {
+                CHECK(out.scalars.at("ss3_" + t.name) == Approx(t.ss3).epsilon(1e-7).margin(1e-7));
+            } else {
+                CHECK(std::isnan(out.scalars.at("p_" + t.name)));
+                untestable = true;
+            }
+        }
+        if (untestable) CHECK_FALSE(out.warnings.empty());
+    }
+}
+
+TEST_CASE("ANOVA blanks means that empty cells leave undetermined", "[proc_compare][ANOVA][rank]") {
+    // Cell a2/b2 is empty. With the interaction, the means of a2 and of b2 would need that cell.
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {1, 2, 4, 3, 6, 7}));
+    db.active_sheet().add_column(Column::make_text("A", {"a1", "a1", "a1", "a1", "a2", "a2"}));
+    db.active_sheet().add_column(Column::make_text("B", {"b1", "b1", "b2", "b2", "b1", "b1"}));
+    const auto out = run_new(db, "ANOVA", {{"MaxOrder", 2}}, {{"Y", "Y"}, {"Factors", "A,B"}});
+    CHECK(out.scalars.at("sse") == Approx(1.5));
+    CHECK(out.scalars.at("df_error") == 3.0);
+    CHECK_FALSE(out.warnings.empty());
+    const auto* t = out.find_table("ls_means");
+    REQUIRE(t != nullptr);
+    CHECK(num_cell(*t, 0, 2) == Approx(2.5));  // a1: (1.5 + 3.5) / 2
+    CHECK(is_blank(*t, 1, 2));
+    CHECK(num_cell(*t, 2, 2) == Approx(4.0));  // b1: (1.5 + 6.5) / 2
+    CHECK(is_blank(*t, 3, 2));
+}
+
+TEST_CASE("ANOVA never fits more parameters than rows", "[proc_compare][ANOVA][rank]") {
+    DataBook db;  // used to read outside the matrix
+    db.active_sheet().add_column(Column::make_numeric("Y", {1, 5, 2, 7, 3, 4}));
+    db.active_sheet().add_column(Column::make_text("Id", {"a", "b", "c", "d", "e", "f"}));
+    db.active_sheet().add_column(Column::make_text("B", {"x", "x", "y", "y", "z", "z"}));
+    for (const char* f : {"Id", "Id,B"}) {
+        ProcedureRequest req;
+        req.inputs = {{"Y", "Y"}, {"Factors", f}};
+        CHECK(run_error(db, "ANOVA", req).find("residual degrees of freedom") != std::string::npos);
+        CHECK(run_error(db, "GLM", req).find("residual degrees of freedom") != std::string::npos);
+    }
+    // 2 x 3 with one value per cell: the interaction is dropped, and the user is told
+    db.active_sheet().add_column(Column::make_text("A", {"p", "q", "p", "q", "p", "q"}));
+    const auto out = run_new(db, "ANOVA", {{"MaxOrder", 2}}, {{"Y", "Y"}, {"Factors", "A,B"}});
+    CHECK(out.scalars.at("df_error") == 2.0);
+    REQUIRE_FALSE(out.warnings.empty());
+    CHECK(out.warnings.front().find("interactions were left out") != std::string::npos);
+}
+
+TEST_CASE("ANOVA accepts covariates, keeps scalars without panes and saves aligned columns", "[proc_compare][ANOVA]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {1, nan, 3, 4, 100, 6.5, 7}));
+    db.active_sheet().add_column(Column::make_text("G", {"a", "a", "a", "b", "b", "b", "b"}));
+    ProcedureRequest req;
+    req.inputs = {{"Y", "Y"}, {"Factors", "G"}};
+    req.excluded_rows = {4};
+    req.enabled_outputs = {"ls_means"};
+    const auto out = run_ok(make_registry(), db, "ANOVA", req);
+    CHECK(out.find_table("anova") == nullptr);
+    CHECK(std::isfinite(out.scalars.at("f_G")));
+    REQUIRE(out.saveable_columns.size() == 2);
+    const auto& fit = out.saveable_columns.front().column;
+    REQUIRE(fit.size() == 7);
+    CHECK(fit.is_missing(1));
+    CHECK(fit.is_missing(4));
+    CHECK(fit.as_double(0) == Approx(2.0));
+    CHECK(fit.as_double(6) == Approx(17.5 / 3.0));
+
+    db.active_sheet().add_column(Column::make_numeric("X", {1, 2, 3, 4, 5, 6, 8}));
+    req.inputs["Covariates"] = "X";
+    CHECK(run_ok(make_registry(), db, "ANOVA", req).scalars.count("f_X") == 1);
+}
+
+TEST_CASE("Zero and tiny variance never look like a pass", "[proc_compare][zero-variance]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("C5", {5, 5, 5, 5}));
+    db.active_sheet().add_column(Column::make_numeric("C7", {7, 7, 7, 7}));
+    db.active_sheet().add_column(Column::make_numeric("V", {1, 2, 3, 5}));
+    db.active_sheet().add_column(Column::make_numeric("Tiny", {1e-10, 2e-10, 3e-10, 11e-10, 12e-10, 13e-10}));
+    db.active_sheet().add_column(Column::make_text("G", {"a", "a", "a", "b", "b", "b"}));
+    db.active_sheet().add_column(Column::make_numeric("Step", {1, 1, 1, 2, 2, 2}));
+
+    const auto diff = run_new(db, "TWOSAM", {}, {{"Sample1", "C5"}, {"Sample2", "C7"}});
+    CHECK(std::isinf(diff.scalars.at("t_pooled")));
+    CHECK(diff.scalars.at("p_pooled") == 0.0);
+    CHECK(std::isnan(diff.scalars.at("f_ratio")));
+    const auto same = run_new(db, "TWOSAM", {}, {{"Sample1", "C5"}, {"Sample2", "C5"}});
+    CHECK(std::isnan(same.scalars.at("p_pooled")));
+    CHECK_FALSE(same.warnings.empty());
+    const auto one = run_new(db, "TWOSAM", {}, {{"Sample1", "V"}, {"Sample2", "C5"}});
+    CHECK(std::isinf(one.scalars.at("f_ratio")));
+    CHECK(one.scalars.at("p_f") == 0.0);
+
+    // Means 2e-10 and 12e-10, within SS 4e-20: F = 1.5e-18 / 1e-20 = 150
+    const auto tiny = run_new(db, "ONEWAY", {}, {{"Data", "Tiny"}, {"Group", "G"}});
+    CHECK(tiny.scalars.at("f_stat") == Approx(150.0).epsilon(1e-9));
+    CHECK(tiny.scalars.at("p_value") == Approx(0.000255217).epsilon(1e-5));
+    const auto step = run_new(db, "ONEWAY", {}, {{"Data", "Step"}, {"Group", "G"}});
+    CHECK(std::isinf(step.scalars.at("f_stat")));
+    CHECK(step.scalars.at("p_value") == 0.0);
+
+    const auto h = run_new(db, "HYPTEST1", {{"SampleMean", 5.0}, {"StdDev", 0.0}, {"N", 10}});
+    CHECK(h.scalars.at("p_value") == 0.0);
+    CHECK(std::isnan(run_new(db, "HYPTEST1", {{"SampleMean", 0.0}, {"StdDev", 0.0}, {"N", 10}}).scalars.at("p_value")));
+
+    // Equivalence with no spread is decided by position
+    const auto in = run_new(db, "EQUIVPAIRED", {{"LowerLimit", -3.0}, {"UpperLimit", 3.0}}, {{"Sample1", "C5"}, {"Sample2", "C7"}});
+    CHECK(in.scalars.at("equivalent") == 1.0);
+    const auto outside = run_new(db, "EQUIVPAIRED", {{"LowerLimit", -1.0}, {"UpperLimit", 1.0}}, {{"Sample1", "C5"}, {"Sample2", "C7"}});
+    CHECK(outside.scalars.at("equivalent") == 0.0);
+}
+
+TEST_CASE("Two-sample and paired tests follow the chosen alternative", "[proc_compare][TWOSAM][PAIRED]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("A", {10, 12, 14, 16, 18}));
+    db.active_sheet().add_column(Column::make_numeric("B", {6, 8, 10, 12, 14}));
+    db.active_sheet().add_column(Column::make_numeric("D", {2, 4, 6, -1, 10.5, 3.5}));
+    db.active_sheet().add_column(Column::make_numeric("Z", {0, 0, 0, 0, 0, 0}));
+    auto p = [&](const char* alt, const char* key) {
+        return run_new(db, "TWOSAM", {{"Alternative", alt}}, {{"Sample1", "A"}, {"Sample2", "B"}}).scalars.at(key);
+    };
+    // oracle: scipy.stats.mannwhitneyu, tie and continuity corrected
+    CHECK(p("two-sided", "mann_whitney_p") == Approx(0.11384629800665805));
+    CHECK(p("Greater", "mann_whitney_p") == Approx(0.056923149003329024));
+    CHECK(p("less", "mann_whitney_p") == Approx(0.9634301001705455));
+    CHECK(p("greater", "p_f") == Approx(0.5));
+
+    auto q = [&](const char* alt, const char* key) {
+        return run_new(db, "PAIRED", {{"Alternative", alt}}, {{"Sample1", "D"}, {"Sample2", "Z"}}).scalars.at(key);
+    };
+    CHECK(q("two-sided", "wilcoxon_p") == Approx(0.0625));
+    CHECK(q("greater", "wilcoxon_p") == Approx(0.03125));
+    CHECK(q("less", "wilcoxon_p") == Approx(0.984375));
+    CHECK(q("two-sided", "sign_p") == Approx(0.21875));
+    CHECK(q("greater", "sign_p") == Approx(0.109375));
+
+    ProcedureRequest bad;
+    bad.inputs = {{"Sample1", "A"}, {"Sample2", "B"}};
+    bad.options = {{"Alternative", "bigger"}};
+    CHECK(run_error(db, "TWOSAM", bad).find("two-sided, greater, less") != std::string::npos);
+    bad.options = nlohmann::json::object();
+    bad.inputs.erase("Sample2");
+    CHECK(run_error(db, "TWOSAM", bad).find("Sample2") != std::string::npos);
+}
+
+TEST_CASE("TWOSAM reproduces the specification example", "[proc_compare][TWOSAM][spec]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("A", {113, 116, 147, 114, 111, 132, 125, 109, 107, 114, 116, 98, 123, 126, 123}));
+    db.active_sheet().add_column(Column::make_numeric("B", {112, 106, 100, 100, 100, 96, 97, 98, 104, 93, 96, 98}));
+    const auto o = run_new(db, "TWOSAM", {}, {{"Sample1", "A"}, {"Sample2", "B"}});
+    CHECK(o.scalars.at("t_welch") == Approx(5.42298).epsilon(1e-5));
+    CHECK(o.scalars.at("mann_whitney_p") == Approx(0.00010177233831302964).epsilon(1e-8));  // SciPy; the text prints 0.000101812
+    CHECK(o.scalars.at("ks_p") == Approx(0.000131017).epsilon(1e-5));  // large-sample form, as documented
+}
+
+TEST_CASE("Pairwise comparison methods and Welch's test", "[proc_compare][ONEWAY]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("G1", {4, 5, 6, 5, 7}));
+    db.active_sheet().add_column(Column::make_numeric("G2", {8, 9, 7, 12, 10, 9}));
+    db.active_sheet().add_column(Column::make_numeric("G3", {5, 6, 5, 4}));
+    auto table = [&](const char* method) {
+        return *run_new(db, "ONEWAY", {{"Method", method}}, {{"Data", "G1,G2,G3"}}).find_table("multiple_range");
+    };
+    const auto gh = table("games-howell");  // oracle: scipy.stats.tukey_hsd(equal_var=False)
+    CHECK(num_cell(gh, 0, 3) == Approx(-6.209898495710711).epsilon(1e-5));
+    CHECK(num_cell(gh, 0, 4) == Approx(-1.3234348376226213).epsilon(1e-5));
+    CHECK(num_cell(gh, 1, 3) == Approx(-1.5264608008090852).epsilon(1e-5));
+    const auto sch = table("Scheffe");
+    CHECK(0.5 * (num_cell(sch, 0, 4) - num_cell(sch, 0, 3)) == Approx(2.287242050696344).epsilon(1e-8));
+    for (const char* step : {"SNK", "Duncan"}) {
+        const auto t = table(step);
+        CHECK(text_cell(t, 0, 5) == "*");
+        CHECK(text_cell(t, 1, 5).empty());
+        CHECK(text_cell(t, 2, 5) == "*");
+        CHECK(is_blank(t, 0, 3));
+    }
+    const auto o = run_new(db, "ONEWAY", {}, {{"Data", "G1,G2,G3"}});  // oracle: statsmodels anova_oneway, scipy kruskal
+    CHECK(o.scalars.at("welch_f") == Approx(12.627742342927942).epsilon(1e-9));
+    CHECK(o.scalars.at("welch_p") == Approx(0.003349858356734546).epsilon(1e-8));
+    CHECK(o.scalars.at("kw_stat") == Approx(10.117521367521363).epsilon(1e-9));
+    CHECK(o.scalars.at("kw_p") == Approx(0.006353428542962218).epsilon(1e-8));
+    ProcedureRequest bad;
+    bad.inputs = {{"Data", "G1,G2,G3"}};
+    bad.options = {{"Method", "Tuckey"}};
+    CHECK(run_error(db, "ONEWAY", bad).find("Method") != std::string::npos);
+
+    // Wide data: residuals come back as one column per sample
+    REQUIRE(o.saveable_columns.size() == 9);
+    CHECK(o.saveable_columns[0].column.as_double(0) == Approx(5.4));
+}
+
+TEST_CASE("Tukey intervals use accurate studentized range quantiles", "[proc_compare][ONEWAY][tukey]") {
+    struct Case { int k; int df; double conf; double q; };  // oracle: scipy.stats.studentized_range.ppf
+    for (const Case& c : {Case{10, 10, 99.0, 7.213349202850769}, Case{3, 5, 95.0, 4.601726054362554},
+                          Case{4, 20, 95.0, 3.9582935609453833}, Case{3, 2, 95.0, 8.330782645637045},
+                          Case{20, 60, 99.9, 6.994835590635151}}) {
+        const int n = c.k + c.df;
+        std::vector<double> y, g;
+        for (int i = 0; i < n; ++i) {
+            y.push_back(std::sin(1.7 * i) + 0.1 * (i % c.k));
+            g.push_back(i % c.k + 1);
+        }
+        DataBook db;
+        db.active_sheet().add_column(Column::make_numeric("Y", y));
+        db.active_sheet().add_column(Column::make_numeric("G", g));
+        const auto o = run_new(db, "ONEWAY", {{"Method", "Tukey"}, {"Confidence", c.conf}}, {{"Data", "Y"}, {"Group", "G"}});
+        const auto* t = o.find_table("multiple_range");
+        const double q = 0.5 * (num_cell(*t, 0, 4) - num_cell(*t, 0, 3)) / num_cell(*t, 0, 2) * std::sqrt(2.0);
+        INFO("k=" << c.k << " df=" << c.df);
+        CHECK(q == Approx(c.q).epsilon(2e-6));
+    }
+}
+
+TEST_CASE("ANOM limits follow each sample's own size", "[proc_compare][MULTSAM][anom]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("A", {1, 2, 3}));
+    db.active_sheet().add_column(Column::make_numeric("B", {2, 3, 4, 5, 6, 4, 3, 5, 2}));
+    const auto o = run_new(db, "MULTSAM", {}, {{"Data", "A,B"}});
+    const auto* t = o.find_table("anom");
+    REQUIRE(t != nullptr);
+    const double w1 = num_cell(*t, 0, 4) - num_cell(*t, 0, 3);
+    const double w2 = num_cell(*t, 1, 4) - num_cell(*t, 1, 3);
+    CHECK(w1 / w2 == Approx(std::sqrt((9.0 / 3.0) / (3.0 / 9.0))));  // sqrt((N-n)/(N n)) with N = 12
+    // For two samples ANOM is the t-test: |mean - grand| / half-width = |t| / t_crit
+    const double t_crit = 2.2281388519649385;                        // t(.975, 10)
+    const double half = 0.5 * w1;
+    const double grand = 40.0 / 12.0;
+    const double t_stat = std::sqrt(o.scalars.at("f_stat"));
+    CHECK((grand - 2.0) / half == Approx(t_stat / t_crit).epsilon(1e-9));
+}
+
+TEST_CASE("Factor levels keep full precision and numeric order", "[proc_compare][levels]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {1, 2, 5, 6, 9, 8}));
+    db.active_sheet().add_column(Column::make_numeric("Close", {123456.781, 123456.781, 123456.784, 123456.784, 10, 10}));
+    CHECK(run_new(db, "ONEWAY", {}, {{"Data", "Y"}, {"Group", "Close"}}).scalars.at("k") == 3.0);
+
+    db.active_sheet().add_column(Column::make_numeric("S", {1, 1, 1, 2, 2, 2}));
+    db.active_sheet().add_column(Column::make_numeric("T", {10, 2, 1, 10, 2, 1}));
+    const auto o = run_new(db, "RM_ONEWAY", {}, {{"Y", "Y"}, {"Subject", "S"}, {"Condition", "T"}});
+    bool found = false;
+    for (const auto& t : o.tables) {
+        if (t.rows.size() != 3 || text_cell(t, 0, 0) != "1") continue;
+        found = true;
+        CHECK(text_cell(t, 1, 0) == "2");
+        CHECK(text_cell(t, 2, 0) == "10");
+    }
+    CHECK(found);
+}
+
+TEST_CASE("VARCOMPS uses exact coefficients for unbalanced nesting", "[proc_compare][VARCOMPS]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {
+        20.456, 20.607, 21.063, 22.387, 19.903, 19.381, 22.996, 20.568, 19.869, 19.484, 19.88, 19.291, 18.579,
+        19.437, 19.183, 20.354, 20.647, 15.991, 16.317, 17.995, 15.843, 18.242, 13.087, 13.819, 13.607}));
+    db.active_sheet().add_column(Column::make_text("F", {
+        "f1", "f1", "f1", "f1", "f1", "f1", "f1", "f2", "f2", "f2", "f3", "f3", "f3",
+        "f3", "f3", "f3", "f3", "f4", "f4", "f4", "f4", "f4", "f4", "f4", "f4"}));
+    db.active_sheet().add_column(Column::make_text("S", {
+        "0", "0", "0", "0", "1", "1", "2", "0", "0", "0", "0", "0", "1",
+        "1", "1", "1", "1", "0", "1", "1", "2", "2", "3", "3", "3"}));
+    // oracle: E(MS) coefficients computed from the projection matrices in NumPy, then solved
+    const auto o = run_new(db, "VARCOMPS", {}, {{"Y", "Y"}, {"Factors", "F,S"}});
+    CHECK(o.scalars.at("var_F") == Approx(5.611778644924776).epsilon(1e-9));
+    CHECK(o.scalars.at("var_S") == Approx(2.0456095362606233).epsilon(1e-9));
+    CHECK(o.scalars.at("var_error") == Approx(0.7129855388888889).epsilon(1e-9));
+}
+
+namespace {
+// Specification example: 8 patients, 4 times. The data table prints 75 for patient 8 at time 2, but its own results
+// (F 35.29 and every value checked below) only follow from 73, which is used here.
+DataBook heart_rate() {
+    const std::vector<std::vector<double>> v = {{72, 86, 81, 77}, {78, 83, 88, 81}, {71, 82, 81, 75}, {72, 83, 83, 69},
+                                                {66, 79, 77, 66}, {74, 83, 84, 77}, {62, 73, 78, 70}, {69, 73, 76, 70}};
+    DataBook db;
+    for (std::size_t j = 0; j < 4; ++j) {
+        std::vector<double> col;
+        for (const auto& r : v) col.push_back(r[j]);
+        db.active_sheet().add_column(Column::make_numeric("T" + std::to_string(j + 1), col));
+    }
+    return db;
+}
+}  // namespace
+
+TEST_CASE("RM_ONEWAY sphericity and multivariate tests match the specification", "[proc_compare][RM_ONEWAY][spec]") {
+    const auto o = run_new(heart_rate(), "RM_ONEWAY", {}, {{"Data", "T1,T2,T3,T4"}});
+    const auto& s = o.scalars;
+    CHECK(s.at("f_stat") == Approx(35.29).epsilon(1e-3));
+    CHECK(s.at("mauchly_w") == Approx(0.682477).epsilon(1e-5));
+    CHECK(s.at("mauchly_chi2") == Approx(2.18604).epsilon(1e-5));
+    CHECK(s.at("mauchly_p") == Approx(0.82285).epsilon(1e-4));
+    CHECK(s.at("gg_epsilon") == Approx(0.78935).epsilon(1e-4));
+    CHECK(s.at("hf_epsilon") == Approx(1.0));
+    CHECK(s.at("wilks_lambda") == Approx(0.0430805).epsilon(1e-5));
+    CHECK(s.at("multivariate_f") == Approx(37.0206).epsilon(1e-5));
+    CHECK(s.at("multivariate_p") == Approx(0.0008).epsilon(0.07));
+}
+
+TEST_CASE("Repeated measures reject duplicates and report dropped subjects", "[proc_compare][RM_ONEWAY][RM_FACTORIAL]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {1, 3, 2, 5, 4, 5, 9}));
+    db.active_sheet().add_column(Column::make_text("S", {"a", "a", "b", "b", "c", "c", "d"}));
+    db.active_sheet().add_column(Column::make_text("C", {"1", "2", "1", "2", "1", "2", "1"}));
+    db.active_sheet().add_column(Column::make_text("Dup", {"1", "1", "1", "2", "1", "2", "1"}));
+    for (const auto& [id, factor] : {std::pair{"RM_ONEWAY", "Condition"}, std::pair{"RM_FACTORIAL", "WithinFactor"}}) {
+        const auto o = run_new(db, id, {}, {{"Y", "Y"}, {"Subject", "S"}, {factor, "C"}});
+        REQUIRE_FALSE(o.warnings.empty());
+        CHECK(o.warnings.front().find("1 subject(s)") != std::string::npos);
+        ProcedureRequest req;
+        req.inputs = {{"Y", "Y"}, {"Subject", "S"}, {factor, "Dup"}};
+        CHECK(run_error(db, id, req).find("more than one value") != std::string::npos);
+    }
+}
+
+TEST_CASE("RM_FACTORIAL separates subjects by group and handles unequal groups", "[proc_compare][RM_FACTORIAL]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", kRmY));
+    db.active_sheet().add_column(Column::make_text("S", kRmSubject));
+    db.active_sheet().add_column(Column::make_numeric("T", kRmTime));
+    db.active_sheet().add_column(Column::make_text("G", kRmGroup));
+    const auto o = run_new(db, "RM_FACTORIAL", {}, {{"Y", "Y"}, {"Subject", "S"}, {"WithinFactor", "T"}, {"BetweenFactor", "G"}});
+    CHECK(o.scalars.at("ss_error_within") == Approx(kRmSseWithin).epsilon(1e-8));
+    CHECK(o.scalars.at("ss_within") == Approx(kRmSsTime).epsilon(1e-8));
+    CHECK(o.scalars.at("ss_interaction") == Approx(kRmSsInteraction).epsilon(1e-8));
+    CHECK(o.scalars.at("df_error_within") == 16.0);
+    CHECK(o.scalars.at("f_between") == Approx(kRmFGroup).epsilon(1e-8));
+}
+
+TEST_CASE("Summary-statistics tests are exact and validate their inputs", "[proc_compare][HYPTEST1][HYPTEST2]") {
+    DataBook db;
+    // specification example: 225 of 500 against 0.5. Its formula is the exact binomial tail doubled (SciPy: 0.0283262);
+    // the printed 0.0284265 is the normal approximation with continuity correction.
+    const auto prop = run_new(db, "HYPTEST1", {{"TestType", "proportion"}, {"Events", 225}, {"N", 500}, {"NullValue", 0.5}});
+    CHECK(prop.scalars.at("p_value") == Approx(0.028326160766195617).epsilon(1e-9));
+    CHECK(prop.scalars.at("ci_lower") == Approx(0.405801).epsilon(1e-5));
+    CHECK(prop.scalars.at("ci_upper") == Approx(0.494793).epsilon(1e-5));
+    // specification example: pooled t
+    const auto t = run_new(db, "HYPTEST2", {{"Mean1", 33.5}, {"Mean2", 31.6}, {"StdDev1", 4.33}, {"StdDev2", 5.26}, {"N1", 30}, {"N2", 40}});
+    CHECK(t.scalars.at("statistic") == Approx(1.61036).epsilon(1e-5));
+    CHECK(t.scalars.at("p_value") == Approx(0.111952).epsilon(1e-5));
+    // far tail: 2 * scipy.stats.norm.sf(9)
+    const auto z = run_new(db, "HYPTEST1", {{"TestType", "mean_z"}, {"SampleMean", 9.0}, {"StdDev", 1.0}, {"N", 1}});
+    CHECK(z.scalars.at("p_value") == Approx(2 * 1.1285884059538324e-19).epsilon(1e-8).margin(0.0));
+    // a zero rate cannot produce events
+    const auto rate = run_new(db, "HYPTEST1", {{"TestType", "rate"}, {"Events", 5}, {"N", 10}, {"NullValue", 0.0}, {"Alternative", "greater"}});
+    CHECK(rate.scalars.at("p_value") == 0.0);
+    // no null value given: equal variances
+    const auto f = run_new(db, "HYPTEST2", {{"TestType", "variance_f"}, {"StdDev1", 1.0}, {"StdDev2", 1.0}});
+    CHECK(f.scalars.at("h0") == 1.0);
+    CHECK(f.scalars.at("p_value") == Approx(1.0));
+    // declared default for Events is what the code uses
+    CHECK(run_new(db, "HYPTEST1", {{"TestType", "rate"}, {"NullValue", 1.0}}).scalars.at("statistic") == 15.0);
+    // Fisher z; oracle: NumPy arctanh and scipy.stats.norm
+    const auto c1 = run_new(db, "HYPTEST1", {{"TestType", "correlation"}, {"Correlation", 0.6}, {"NullValue", 0.3}, {"N", 30}});
+    CHECK(c1.scalars.at("p_value") == Approx(0.04621904686825589).epsilon(1e-9));
+    const auto c0 = run_new(db, "HYPTEST1", {{"TestType", "correlation"}, {"Correlation", 0.6}, {"N", 30}});
+    CHECK(c0.scalars.at("p_value") == Approx(0.0004570552394050779).epsilon(1e-9));  // scipy.stats.t with r sqrt(28 / (1 - r^2))
+    const auto c2 = run_new(db, "HYPTEST2", {{"TestType", "correlation"}, {"Correlation1", 0.6}, {"Correlation2", 0.3}, {"N1", 30}, {"N2", 40}});
+    CHECK(c2.scalars.at("p_value") == Approx(0.1296046530218022).epsilon(1e-9));
+
+    const std::vector<std::pair<std::string, nlohmann::json>> bad = {
+        {"HYPTEST1", {{"TestType", "proportion"}, {"Events", 50}, {"N", 30}, {"NullValue", 0.5}}},
+        {"HYPTEST1", {{"TestType", "proportion"}, {"Events", 5}, {"N", 30}}},
+        {"HYPTEST1", {{"StdDev", -1.0}}},
+        {"HYPTEST1", {{"TestType", "median"}}},
+        {"HYPTEST2", {{"TestType", "proportion"}, {"Events1", 50}, {"N1", 30}}},
+        {"HYPTEST2", {{"StdDev2", -1.0}}},
+        {"EQUIVTWO", {{"N1", 1}, {"N2", 1}}},
+        {"EQUIVVAR1", {{"N", 1}}},
+        {"EQUIVVAR2", {{"N1", 1}}},
+        {"SAMSIZE1", {{"TestType", "median"}}},
+    };
+    for (const auto& [id, options] : bad) {
+        ProcedureRequest req;
+        req.options = options;
+        CHECK_FALSE(run_error(db, id, req).empty());
+    }
+}
+
+TEST_CASE("Comparing proportions and rates: ANOM, warnings and zero counts", "[proc_compare][COMPAREPROPORTIONS][COMPARERATES]") {
+    DataBook db;  // specification example: events With, trials With + Without
+    db.active_sheet().add_column(Column::make_numeric("E", {5, 8, 18, 3, 17, 11, 25, 19, 18}));
+    db.active_sheet().add_column(Column::make_numeric("N", {23, 43, 43, 41, 41, 42, 42, 39, 36}));
+    const auto o = run_new(db, "COMPAREPROPORTIONS", {}, {{"Events", "E"}, {"Trials", "N"}});
+    CHECK(o.scalars.at("chi2") == Approx(41.38).epsilon(1e-3));
+    const auto* t = o.find_table("anom");
+    REQUIRE(t != nullptr);
+    CHECK(o.scalars.at("anom_beyond") == 2.0);
+    CHECK(text_cell(*t, 3, 5) == "*");
+    CHECK(text_cell(*t, 6, 5) == "*");
+
+    DataBook bad;
+    bad.active_sheet().add_column(Column::make_numeric("E", {9, 3, 0}));
+    bad.active_sheet().add_column(Column::make_numeric("N", {5, 10, 12}));
+    const auto w = run_new(bad, "COMPAREPROPORTIONS", {}, {{"Events", "E"}, {"Trials", "N"}});
+    CHECK(w.scalars.at("k") == 2.0);
+    REQUIRE_FALSE(w.warnings.empty());
+    CHECK(w.warnings.front().find("row 1") != std::string::npos);
+    const auto r = run_new(bad, "COMPARERATES", {}, {{"Events", "E"}, {"Exposure", "N"}});
+    CHECK(r.find_table("pairwise")->rows.size() == 3);
+    // 9 events in 5 units against 0 in 12: given 9 in total, the Clopper-Pearson lower limit is p = 0.025^(1/9),
+    // and the rate ratio limit is p / (1 - p) * 12 / 5
+    CHECK(text_cell(*r.find_table("pairwise"), 1, 1) == "Infinity");
+    const double p_lo = std::pow(0.025, 1.0 / 9.0);
+    CHECK(num_cell(*r.find_table("pairwise"), 1, 2) == Approx(12.0 / 5.0 * p_lo / (1.0 - p_lo)).epsilon(1e-8));
+}
+
+TEST_CASE("Equivalence tests reproduce the specification examples", "[proc_compare][equivalence][spec]") {
+    DataBook db;
+    const auto one = run_new(db, "EQUIVONE", {{"SampleMean", 744.26}, {"StdDev", 46.5586}, {"N", 50}, {"LowerLimit", 725}, {"UpperLimit", 775}});
+    CHECK(one.scalars.at("p_lower") == Approx(0.00260204).epsilon(1e-3));
+    CHECK(one.scalars.at("p_upper") == Approx(1.192740194791274e-05).epsilon(1e-8));  // SciPy t(49) tail; the text prints 0.0000120654
+
+    // Limits on the standard deviation: target 50 +/- 5
+    const auto v1 = run_new(db, "EQUIVVAR1", {{"StdDev", 46.5586}, {"N", 50}, {"Target", 50.0}, {"LowerLimit", -5.0}, {"UpperLimit", 5.0}});
+    CHECK(v1.scalars.at("chi2_lower") == Approx(52.4531).epsilon(1e-5));
+    CHECK(v1.scalars.at("chi2_upper") == Approx(35.1133).epsilon(1e-5));
+    CHECK(v1.scalars.at("p_lower") == Approx(0.3416).epsilon(1e-3));
+    CHECK(v1.scalars.at("p_upper") == Approx(0.0676).epsilon(1e-3));
+    // Limits on the ratio of standard deviations; 0.8 and 1.2 are the defaults
+    const auto v2 = run_new(db, "EQUIVVAR2", {{"StdDev1", 46.5586}, {"StdDev2", 40.3782}, {"N1", 50}, {"N2", 50}});
+    CHECK(v2.scalars.at("ratio") == Approx(1.15306).epsilon(1e-5));
+    CHECK(v2.scalars.at("f_lower") == Approx(2.07743).epsilon(1e-5));
+    CHECK(v2.scalars.at("p_lower") == Approx(0.0059).epsilon(1e-2));
+    CHECK(v2.scalars.at("p_upper") == Approx(0.3906).epsilon(1e-3));
+    CHECK(v2.scalars.at("ci_lower") == Approx(0.909508).epsilon(1e-5));
+    CHECK(v2.scalars.at("ci_upper") == Approx(1.46184).epsilon(1e-5));
+
+    // Noninferiority looks at one limit only
+    const auto ni = run_new(db, "EQUIVVAR2", {{"StdDev1", 46.5586}, {"StdDev2", 40.3782}, {"N1", 50}, {"N2", 50}, {"Hypothesis", "noninferior-lower"}});
+    CHECK(ni.scalars.at("p_tost") == Approx(0.0059).epsilon(1e-2));
+    CHECK(ni.scalars.at("equivalent") == 1.0);
+}
+
+TEST_CASE("EQUIVCROSSED direction and ratio match the specification example", "[proc_compare][EQUIVCROSSED][spec]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", kCrossY));
+    db.active_sheet().add_column(Column::make_numeric("S", kCrossSubject));
+    db.active_sheet().add_column(Column::make_numeric("P", kCrossPeriod));
+    db.active_sheet().add_column(Column::make_text("Q", kCrossSequence));
+    const std::map<std::string, std::string> in = {{"Y", "Y"}, {"Subject", "S"}, {"Period", "P"}, {"Sequence", "Q"}};
+    const auto d = run_new(db, "EQUIVCROSSED", {{"LowerLimit", -10.0}, {"UpperLimit", 10.0}}, in);
+    CHECK(d.scalars.at("treatment_effect") == Approx(-2.2875).epsilon(1e-4));  // test - reference
+    CHECK(d.scalars.at("std_error") == Approx(3.73326).epsilon(1e-4));
+    CHECK(d.scalars.at("p_treatment") == Approx(0.5463).epsilon(1e-3));
+    CHECK(d.scalars.at("sequence_effect") == Approx(-9.59167).epsilon(1e-4));
+    CHECK(d.scalars.at("period_effect") == Approx(-1.73125).epsilon(1e-4));
+    CHECK(d.scalars.at("p_period") == Approx(0.6474).epsilon(1e-3));
+    CHECK(text_cell(*d.find_table("confidence_interval"), 0, 0) == "T - R");
+
+    const auto r = run_new(db, "EQUIVCROSSED", {{"Comparison", "ratio"}}, in);  // limits default to 0.9 and 1.1
+    CHECK(r.scalars.at("ratio") == Approx(0.972293).epsilon(1e-4));
+    CHECK(r.scalars.at("t_lower") == Approx(1.66674).epsilon(5e-3));
+    CHECK(r.scalars.at("t_upper") == Approx(2.68508).epsilon(5e-3));
+    CHECK(r.scalars.at("ci_lower") == Approx(0.897871).epsilon(1e-3));
+    CHECK(r.scalars.at("ci_upper") == Approx(1.05193).epsilon(1e-3));
+}
+
+TEST_CASE("EQUIVCROSSED log analysis gives T/R and rejects bad layouts", "[proc_compare][EQUIVCROSSED]") {
+    // Test doubles the response and there is no period effect: ln(T/R) = ln 2
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {10, 20, 12, 24.5, 21, 10.5, 25, 12}));
+    db.active_sheet().add_column(Column::make_numeric("S", {1, 1, 2, 2, 3, 3, 4, 4}));
+    db.active_sheet().add_column(Column::make_numeric("P", {1, 2, 1, 2, 1, 2, 1, 2}));
+    db.active_sheet().add_column(Column::make_text("Q", {"RT", "RT", "RT", "RT", "TR", "TR", "TR", "TR"}));
+    db.active_sheet().add_column(Column::make_numeric("P1", {1, 1, 1, 2, 1, 2, 1, 2}));
+    db.active_sheet().add_column(Column::make_numeric("Zero", {0, 20, 12, 24.5, 21, 10.5, 25, 12}));
+    const auto o = run_new(db, "EQUIVCROSSED", {{"LogTransform", true}}, {{"Y", "Y"}, {"Subject", "S"}, {"Period", "P"}, {"Sequence", "Q"}});
+    const double expected = (std::log(2.0) + std::log(24.5 / 12.0) + std::log(2.0) + std::log(25.0 / 12.0)) / 4.0;
+    CHECK(o.scalars.at("estimate") == Approx(expected).epsilon(1e-10));
+    CHECK(text_cell(*o.find_table("confidence_interval"), 0, 0) == "ln(T/R)");
+    ProcedureRequest req;
+    req.inputs = {{"Y", "Y"}, {"Subject", "S"}, {"Period", "P1"}, {"Sequence", "Q"}};
+    CHECK(run_error(db, "EQUIVCROSSED", req).find("more than one value") != std::string::npos);
+    req.inputs = {{"Y", "Zero"}, {"Subject", "S"}, {"Period", "P"}, {"Sequence", "Q"}};
+    req.options = {{"LogTransform", true}};
+    CHECK(run_error(db, "EQUIVCROSSED", req).find("positive") != std::string::npos);
+}
+
+TEST_CASE("MEDIANPOLISH honours excluded rows, empty rows and duplicates", "[proc_compare][MEDIANPOLISH]") {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("C1", {7, 9, 12, 900, nan}));
+    db.active_sheet().add_column(Column::make_numeric("C2", {8, 10, 13, -50, nan}));
+    db.active_sheet().add_column(Column::make_numeric("C3", {12, 14, 17, 3, nan}));
+    ProcedureRequest req;
+    req.inputs = {{"Data", "C1,C2,C3"}};
+    req.excluded_rows = {3};
+    const auto o = run_ok(make_registry(), db, "MEDIANPOLISH", req);
+    CHECK(o.scalars.at("grand_effect") == Approx(10.0));
+    CHECK(o.scalars.at("n_rows") == 3.0);
+    CHECK_FALSE(o.warnings.empty());
+
+    DataBook dup;
+    dup.active_sheet().add_column(Column::make_numeric("Y", {1, 2, 3, 4, 5}));
+    dup.active_sheet().add_column(Column::make_numeric("R", {1, 1, 2, 2, 2}));
+    dup.active_sheet().add_column(Column::make_numeric("C", {1, 2, 1, 2, 2}));
+    ProcedureRequest d;
+    d.inputs = {{"Y", "Y"}, {"Row", "R"}, {"Col", "C"}};
+    CHECK(run_error(dup, "MEDIANPOLISH", d).find("more than one value") != std::string::npos);
+}
+
+TEST_CASE("ITEMRELIABILITY bound matches the specification; undefined entries are blank", "[proc_compare][ITEMRELIABILITY][spec]") {
+    const std::vector<std::vector<double>> q = {
+        {5, 4, 4, 5, 5, 5}, {4, 4, 5, 4, 1, 5}, {4, 4, 4, 5, 3, 4}, {3, 3, 2, 4, 3, 4}, {5, 3, 4, 4, 5, 5},
+        {1, 2, 2, 3, 5, 3}, {2, 2, 4, 3, 3, 3}, {1, 1, 2, 3, 5, 2}, {4, 5, 4, 5, 3, 5}, {3, 4, 4, 4, 2, 4},
+        {4, 4, 5, 5, 3, 4}, {5, 5, 4, 5, 3, 5}, {4, 3, 4, 4, 2, 4}, {3, 2, 2, 4, 2, 2}, {3, 4, 3, 3, 1, 1}};
+    DataBook db;
+    for (std::size_t j = 0; j < 6; ++j) {
+        std::vector<double> col;
+        for (const auto& r : q) col.push_back(r[j]);
+        db.active_sheet().add_column(Column::make_numeric("Q" + std::to_string(j + 1), col));
+    }
+    db.active_sheet().add_column(Column::make_numeric("K", std::vector<double>(15, 3.0)));
+    const auto o = run_new(db, "ITEMRELIABILITY", {}, {{"Data", "Q1,Q2,Q3,Q4,Q5,Q6"}});
+    CHECK(o.scalars.at("cronbach_alpha") == Approx(0.772503).epsilon(1e-5));
+    CHECK(o.scalars.at("alpha_lower_bound") == Approx(0.582388).epsilon(1e-5));
+    CHECK(is_blank(*run_new(db, "ITEMRELIABILITY", {}, {{"Data", "Q1,Q2"}}).find_table("item_stats"), 0, 7));
+    CHECK(is_blank(*run_new(db, "ITEMRELIABILITY", {}, {{"Data", "Q1,Q2,K"}}).find_table("item_stats"), 2, 5));
+}
+
+TEST_CASE("Sample sizes: exact tests, honest limits and fast tolerance search", "[proc_compare][SAMSIZE]") {
+    DataBook db;
+    auto n1 = [&](nlohmann::json o) { return run_new(db, "SAMSIZE1", std::move(o)).scalars.at("required_n"); };
+    // oracle: scipy.stats.binom / poisson, two-sided test with alpha/2 in each tail
+    CHECK(n1({{"TestType", "proportion"}, {"P0", 0.5}, {"P1", 0.65}}) == 90.0);
+    CHECK(n1({{"TestType", "proportion"}, {"P0", 0.05}, {"P1", 0.15}}) == 67.0);
+    CHECK(n1({{"TestType", "rate"}, {"Rate0", 1.0}, {"Rate1", 1.5}}) == 41.0);
+    CHECK(n1({{"Delta", 3.0}, {"StdDev", 3.0}, {"Power", 0.9}}) == 13.0);
+
+    auto error = [&](const char* id, nlohmann::json o) {
+        ProcedureRequest req;
+        req.options = std::move(o);
+        return run_error(db, id, req);
+    };
+    CHECK(error("SAMSIZE1", {{"Delta", 1e-6}}).find("more than 1000000") != std::string::npos);
+    CHECK(error("SAMSIZE2", {{"Delta", 1e-6}}).find("more than 1000000") != std::string::npos);
+    CHECK(error("SAMSIZE1", {{"TestType", "proportion"}, {"P0", 0.5}, {"P1", 0.5}}).find("no difference") != std::string::npos);
+
+    // oracle: chi-squared bounds from the specification evaluated with SciPy
+    CHECK(run_new(db, "SAMSIZECAP", {{"Index", "Cp"}}).scalars.at("required_n") == 139.0);
+    CHECK(run_new(db, "SAMSIZECAP", {{"Index", "Cpm"}, {"MeanMinusTarget", 0.5}}).scalars.at("required_n") == 123.0);
+
+    // One-sided normal: oracle scipy.stats.nct, k(67) = 1.998706 is the first <= 2
+    const auto tol = run_new(db, "SAMSIZETOL", {{"Distribution", "normal"}, {"Sided", "one-sided"}, {"TargetK", 2.0}});
+    CHECK(tol.scalars.at("required_n") == 67.0);
+    CHECK(tol.scalars.at("achieved_k") == Approx(1.998705988967953).epsilon(1e-7));
+    // used to hang: k very close to its limit 1.644854
+    CHECK(run_new(db, "SAMSIZETOL", {{"Distribution", "normal"}, {"Sided", "one-sided"}, {"TargetK", 1.655}}).scalars.at("required_n") > 10000.0);
+    CHECK(error("SAMSIZETOL", {{"Distribution", "normal"}, {"TargetK", 1.5}}).find("TargetK") != std::string::npos);
+
+    // Tolerance limits inside 20-80 with mean 50, sd 10. The specification prints 244 from a simulation; its own
+    // definition gives 88.8% at 244 (confirmed with 4 million simulated samples) and first reaches 90% at 254.
+    const auto inc = run_new(db, "SAMSIZETOL", {{"Distribution", "normal"}, {"Coverage", 0.99}, {"LowerSpec", 20.0}, {"UpperSpec", 80.0},
+                                                {"Mean", 50.0}, {"StdDev", 10.0}, {"InclusionPct", 90.0}});
+    CHECK(inc.scalars.at("required_n") == 254.0);
+    CHECK(inc.scalars.at("achieved_inclusion") == Approx(90.03843615349385).epsilon(1e-7));
+}
+
+namespace {
+
+// Height of a plotted line at x, by linear interpolation.
+double curve_at(const PlotSpec& p, double x) {
+    const auto& s = p.series.at(0);
+    for (std::size_t i = 1; i < s.x.size(); ++i) {
+        if (s.x[i - 1] <= x + 1e-12 && x <= s.x[i] + 1e-12) {
+            return s.y[i - 1] + (s.y[i] - s.y[i - 1]) * (x - s.x[i - 1]) / (s.x[i] - s.x[i - 1]);
+        }
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+const PlotSpec& plot_named(const ProcedureOutput& o, const std::string& key) {
+    for (const auto& p : o.plots) {
+        if (p.key == key) return p;
+    }
+    FAIL("no plot " << key);
+    return o.plots.front();
+}
+
+// The three samples of the equivalence specification, as columns of summary statistics.
+DataBook yield_statistics() {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("n", {50, 50, 50}));
+    db.active_sheet().add_column(Column::make_numeric("mean", {744.26, 752.64, 775.68}));
+    db.active_sheet().add_column(Column::make_numeric("sd", {46.5586, 40.3782, 49.4981}));
+    db.active_sheet().add_column(Column::make_text("method", {"A", "B", "C"}));
+    return db;
+}
+const std::map<std::string, std::string> kYieldInputs = {{"Sizes", "n"}, {"Means", "mean"}, {"StdDevs", "sd"}, {"Labels", "method"}};
+
+// Milliken and Johnson heart rates: 24 subjects, 3 drugs, 4 times.
+DataBook drug_heart_rate() {
+    const std::vector<double> y = {
+        72, 86, 81, 77, 78, 83, 88, 81, 71, 82, 81, 75, 72, 83, 83, 69, 66, 79, 77, 66, 74, 83, 84, 77, 62, 73, 78, 70, 69, 75, 76, 70,
+        85, 86, 83, 80, 82, 86, 80, 84, 71, 78, 70, 75, 83, 88, 79, 81, 86, 85, 76, 76, 85, 82, 83, 80, 79, 83, 80, 81, 83, 84, 78, 81,
+        69, 73, 72, 74, 66, 62, 67, 73, 84, 90, 88, 87, 80, 81, 77, 72, 72, 72, 69, 70, 65, 62, 65, 61, 75, 69, 69, 68, 71, 70, 65, 63};
+    std::vector<std::string> drug, time;
+    std::vector<double> subject;
+    for (int i = 0; i < 96; ++i) {
+        drug.push_back(i < 32 ? "AX23" : (i < 64 ? "BWW9" : "CONTROL"));
+        subject.push_back(i / 4 + 1);
+        time.push_back("T" + std::to_string(i % 4 + 1));
+    }
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("HR", y));
+    db.active_sheet().add_column(Column::make_text("Drug", drug));
+    db.active_sheet().add_column(Column::make_numeric("Subject", subject));
+    db.active_sheet().add_column(Column::make_text("Time", time));
+    return db;
+}
+
+struct CancelResult {
+    bool cancelled{false};
+    double seconds{0.0};  // from the request to the return
+};
+
+CancelResult cancel_after(const DataBook& db, const std::string& id, const ProcedureRequest& req, int delay_ms) {
+    const auto reg = make_registry();
+    st::core::JobContext job;
+    std::chrono::steady_clock::time_point asked;
+    std::thread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        asked = std::chrono::steady_clock::now();
+        job.request_cancel();
+    });
+    const auto res = execute_procedure(*reg.find(id), db, req, job);
+    const auto end = std::chrono::steady_clock::now();
+    stopper.join();
+    return {!res.has_value() && res.error().code == st::core::ErrorCode::Cancelled, std::chrono::duration<double>(end - asked).count()};
+}
+
+}  // namespace
+
+TEST_CASE("Friedman test corrects for ties", "[proc_compare][RM_ONEWAY][friedman]") {
+    // oracle: scipy.stats.friedmanchisquare; several patients have equal values at different times
+    const auto o = run_new(heart_rate(), "RM_ONEWAY", {}, {{"Data", "T1,T2,T3,T4"}});
+    CHECK(o.scalars.at("friedman_q") == Approx(20.692307692307676).epsilon(1e-10));
+    CHECK(o.scalars.at("friedman_p") == Approx(0.00012195790963640919).epsilon(1e-8));
+}
+
+TEST_CASE("VARCOMPS keeps scalars and plot when its tables are off", "[proc_compare][VARCOMPS][panes]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", {10, 12, 14, 16, 20, 22}));
+    db.active_sheet().add_column(Column::make_text("G", {"a", "a", "b", "b", "c", "c"}));
+    ProcedureRequest req;
+    req.inputs = {{"Y", "Y"}, {"Factors", "G"}};
+    const auto all = run_ok(make_registry(), db, "VARCOMPS", req);
+    req.enabled_outputs = {"plot"};
+    const auto o = run_ok(make_registry(), db, "VARCOMPS", req);
+    CHECK(o.tables.empty());
+    REQUIRE(o.plots.size() == 1);
+    CHECK(o.scalars == all.scalars);
+    // Group means 11, 15, 21: MSB = 2 * 50.6667 / 2 = 50.6667, MSE = 2, component = (50.6667 - 2) / 2
+    const auto& y = o.plots[0].series.at(0).y;
+    REQUIRE(y.size() == 2);
+    CHECK(y[0] / (y[0] + y[1]) == Approx(24.3333333333 / 26.3333333333).epsilon(1e-9));
+}
+
+TEST_CASE("Long ANOVA and Games-Howell runs stop when cancelled", "[proc_compare][cancel]") {
+    const int n = 6000;
+    std::vector<double> y;
+    std::vector<double> a, b, g;
+    std::vector<double> a2, b2;
+    for (int i = 0; i < n; ++i) {
+        const int u = (i * 7919) % 104729;
+        y.push_back(std::sin(0.37 * u) + 0.01 * (i % 40));
+        a.push_back(i % 40);
+        b.push_back((i / 40) % 40);
+        a2.push_back(i % 40);
+        b2.push_back((i / 40 + (i % 40 < 20 ? 0 : 1)) % 37 + (i % 40 == 7 ? 3 : 0));
+        g.push_back(i % 30);
+    }
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("Y", y));
+    db.active_sheet().add_column(Column::make_numeric("A", a));
+    db.active_sheet().add_column(Column::make_numeric("B", b));
+    db.active_sheet().add_column(Column::make_numeric("A2", a2));
+    db.active_sheet().add_column(Column::make_numeric("B2", b2));
+    db.active_sheet().add_column(Column::make_numeric("G", g));
+
+    ProcedureRequest full, deficient, gh;
+    full.inputs = {{"Y", "Y"}, {"Factors", "A,B"}};
+    deficient.inputs = {{"Y", "Y"}, {"Factors", "A2,B2"}};
+    gh.inputs = {{"Data", "Y"}, {"Group", "G"}};
+    gh.options = {{"Method", "Games-Howell"}};
+    for (const auto& [id, req] : {std::pair{"ANOVA", full}, std::pair{"ANOVA", deficient}, std::pair{"ONEWAY", gh}}) {
+        const auto r = cancel_after(db, id, req, 400);
+        INFO(id << " returned " << r.seconds << " s after the request");
+        CHECK(r.cancelled);
+        CHECK(r.seconds < 10.0);
+    }
+}
+
+TEST_CASE("Wald-Wolfowitz runs test", "[proc_compare][TWOSAM][runs]") {
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("A", {113, 116, 147, 114, 111, 132, 125, 109, 107, 114, 116, 98, 123, 126, 123}));
+    db.active_sheet().add_column(Column::make_numeric("B", {112, 106, 100, 100, 100, 96, 97, 98, 104, 93, 96, 98}));
+    const auto o = run_new(db, "TWOSAM", {}, {{"Sample1", "A"}, {"Sample2", "B"}});
+    CHECK(o.scalars.at("cross_sample_ties") == 2.0);
+    CHECK(o.scalars.at("runs_min") == 6.0);
+    CHECK(o.scalars.at("runs_max") == 6.0);
+    CHECK(o.scalars.at("runs_p_exact") == Approx(0.0006969683372967799).epsilon(1e-10));  // printed 0.0007
+    // Formulas (28) and (29); the text prints -3.12406 and -2.93662, which do not follow from its own variance
+    CHECK(o.scalars.at("runs_z") == Approx(-3.3135675230376296).epsilon(1e-10));
+    CHECK(o.scalars.at("runs_z_cc") == Approx(-3.114753471655372).epsilon(1e-10));
+    CHECK(o.scalars.at("runs_p_z_cc") == Approx(0.0009204935295192294).epsilon(1e-9));
+
+    // Every order of the tied values enumerated: 6 to 8 runs, average 20/3, average exact p 0.748677
+    db.active_sheet().add_column(Column::make_numeric("X", {1, 2, 2, 3, 5}));
+    db.active_sheet().add_column(Column::make_numeric("Y", {2, 3, 4, 4, 6}));
+    const auto t = run_new(db, "TWOSAM", {{"MonteCarloIterations", 200000}}, {{"Sample1", "X"}, {"Sample2", "Y"}});
+    CHECK(t.scalars.at("runs_min") == 6.0);
+    CHECK(t.scalars.at("runs_max") == 8.0);
+    CHECK(t.scalars.at("runs") == Approx(20.0 / 3.0).margin(0.01));
+    CHECK(t.scalars.at("runs_p_exact") == Approx(0.7486772486772485).margin(0.002));
+    const auto* table = t.find_table("wald_wolfowitz");
+    REQUIRE(table != nullptr);
+    CHECK(num_cell(*table, 0, 2) == Approx(0.6428571428571428).epsilon(1e-10));
+    CHECK(num_cell(*table, 0, 4) == Approx(0.9603174603174602).epsilon(1e-10));
+}
+
+TEST_CASE("Sample sizes for a confidence interval width", "[proc_compare][SAMSIZE][interval]") {
+    // oracle: the specification's inequalities searched one n at a time with SciPy
+    DataBook db;
+    auto n1 = [&](nlohmann::json o) {
+        if (!o.contains("Control")) o["Control"] = "absolute_error";
+        return run_new(db, "SAMSIZE1", std::move(o)).scalars.at("required_n");
+    };
+    CHECK(n1({{"TestType", "mean_z"}, {"StdDev", 5.0}, {"AbsoluteError", 1.0}}) == 97.0);
+    CHECK(n1({{"TestType", "mean_t"}, {"StdDev", 5.0}, {"AbsoluteError", 1.0}}) == 99.0);
+    CHECK(n1({{"TestType", "mean_t"}, {"StdDev", 5.0}, {"Mean", 20.0}, {"Control", "relative_error"}}) == 27.0);  // 10%
+    CHECK(n1({{"TestType", "variance"}, {"StdDev", 3.0}, {"AbsoluteError", 0.5}}) == 95.0);
+    CHECK(n1({{"TestType", "proportion"}, {"P0", 0.5}, {"AbsoluteError", 0.03}}) == 1098.0);
+    CHECK(n1({{"TestType", "proportion"}, {"P0", 0.1}, {"AbsoluteError", 0.05}}) == 202.0);
+    CHECK(n1({{"TestType", "rate"}, {"Rate0", 2.0}, {"AbsoluteError", 0.25}}) == 139.0);
+
+    auto n2 = [&](nlohmann::json o) {
+        o["Control"] = "absolute_error";
+        return run_new(db, "SAMSIZE2", std::move(o)).scalars.at("required_n1");
+    };
+    CHECK(n2({{"TestType", "means_z"}, {"StdDev", 3.0}, {"AbsoluteError", 1.0}}) == 70.0);
+    CHECK(n2({{"TestType", "means_t"}, {"StdDev", 3.0}, {"AbsoluteError", 1.0}}) == 71.0);
+    CHECK(n2({{"TestType", "sigmas"}, {"SigmaRatio", 1.0}, {"AbsoluteError", 0.2}}) == 118.0);
+    CHECK(n2({{"TestType", "sigmas"}, {"SigmaRatio", 1.5}, {"AbsoluteError", 0.4}, {"Ratio", 2.0}}) == 58.0);
+    CHECK(n2({{"TestType", "proportions"}, {"P1", 0.5}, {"P2", 0.5}, {"AbsoluteError", 0.1}}) == 193.0);
+    CHECK(n2({{"TestType", "rates"}, {"Rate1", 2.0}, {"Rate2", 2.0}, {"AbsoluteError", 0.3}}) == 171.0);
+    CHECK(n2({{"TestType", "k_means"}, {"NumMeans", 3}, {"StdDev", 3.0}, {"AbsoluteError", 2.0}}) == 26.0);
+
+    // Power of the two added comparisons, and power of a given sample size
+    const auto k = run_new(db, "SAMSIZE2", {{"TestType", "k_means"}, {"NumMeans", 3}, {"StdDev", 3.0}, {"Delta", 3.0}, {"Power", 0.9}});
+    CHECK(k.scalars.at("required_n1") == 27.0);
+    CHECK(k.scalars.at("total_n") == 81.0);
+    CHECK(k.scalars.at("achieved_power") == Approx(0.9077108360598454).epsilon(1e-8));
+    const auto s = run_new(db, "SAMSIZE2", {{"TestType", "sigmas"}, {"SigmaRatio", 1.5}});
+    CHECK(s.scalars.at("required_n1") == 50.0);
+    CHECK(s.scalars.at("achieved_power") == Approx(0.8023131349923541).epsilon(1e-8));
+    const auto given = run_new(db, "SAMSIZE1", {{"Control", "sample_size"}, {"SampleSize", 25}, {"Delta", 2.0}, {"StdDev", 5.0}});
+    CHECK(given.scalars.at("required_n") == 25.0);
+    CHECK(given.scalars.at("achieved_power") == Approx(0.4840182806955762).epsilon(1e-8));
+
+    ProcedureRequest req;
+    req.options = {{"Control", "absolute_error"}};
+    CHECK(run_error(db, "SAMSIZE1", req).find("AbsoluteError") != std::string::npos);
+    req.options = {{"Control", "relative_error"}};
+    CHECK(run_error(db, "SAMSIZE1", req).find("Mean") != std::string::npos);
+}
+
+TEST_CASE("Power curves of the summary-statistics tests", "[proc_compare][HYPTEST1][HYPTEST2][power]") {
+    // oracle: scipy.stats (nct, norm, binom, poisson, chi2, f)
+    DataBook db;
+    auto power = [&](const std::string& id, nlohmann::json o, double x) {
+        return curve_at(plot_named(run_new(db, id, std::move(o)), "power_curve"), x);
+    };
+    CHECK(power("HYPTEST1", {{"N", 25}, {"StdDev", 9.0}, {"AssumedSigma", 5.0}}, 2.0) == Approx(0.4840182806955762).epsilon(1e-7));
+    CHECK(power("HYPTEST1", {{"N", 25}, {"StdDev", 5.0}, {"TestType", "mean_z"}}, 2.0) == Approx(0.5160052739761748).epsilon(1e-9));
+    CHECK(power("HYPTEST1", {{"N", 25}, {"StdDev", 5.0}, {"Alternative", "greater"}}, 2.0) == Approx(0.6172589974403255).epsilon(1e-7));
+    CHECK(power("HYPTEST1", {{"N", 25}, {"StdDev", 5.0}, {"Alternative", "greater"}}, -1.0) == Approx(0.004430447735830165).epsilon(1e-6));
+    CHECK(power("HYPTEST1", {{"N", 25}, {"StdDev", 5.0}}, 0.0) == Approx(0.05).epsilon(1e-9));
+    CHECK(power("HYPTEST1", {{"TestType", "proportion"}, {"N", 100}, {"Events", 50}, {"NullValue", 0.5}}, 0.4) == Approx(0.4620933823483936).epsilon(1e-8));
+    CHECK(power("HYPTEST1", {{"TestType", "proportion"}, {"N", 500}, {"Events", 250}, {"NullValue", 0.5}}, 0.45) == Approx(0.5894567759766518).margin(1e-3));  // text: about 60%
+    CHECK(power("HYPTEST1", {{"TestType", "rate"}, {"N", 100}, {"Events", 100}, {"NullValue", 1.0}}, 1.3) == Approx(0.7964094932773366).epsilon(1e-8));
+    CHECK(power("HYPTEST1", {{"TestType", "stddev"}, {"N", 25}, {"NullValue", 1.0}}, 1.5) == Approx(0.8268225141544399).margin(1e-3));
+    CHECK(power("HYPTEST1", {{"TestType", "correlation"}, {"N", 28}}, 0.5) == Approx(0.7842334913443364).margin(1e-3));
+
+    CHECK(power("HYPTEST2", {{"N1", 30}, {"N2", 40}, {"StdDev1", 4.33}, {"StdDev2", 5.26}}, 3.0) == Approx(0.7076984922953592).margin(1e-3));  // text: about 70%
+    CHECK(power("HYPTEST2", {{"TestType", "variance_f"}}, 2.0) == Approx(0.4478027299446935).margin(1e-3));
+    CHECK(power("HYPTEST2", {{"TestType", "proportion"}, {"N1", 100}, {"N2", 100}, {"Events1", 60}, {"Events2", 40}}, 0.2) == Approx(0.8122918205911365).margin(1e-3));
+
+    // Not available for two correlations; nothing to draw without variation
+    for (const auto& p : run_new(db, "HYPTEST2", {{"TestType", "correlation"}, {"Correlation1", 0.5}}).plots) CHECK(p.key != "power_curve");
+    const auto flat = run_new(db, "HYPTEST1", {{"StdDev", 0.0}, {"SampleMean", 1.0}});
+    for (const auto& p : flat.plots) CHECK(p.key != "power_curve");
+    CHECK_FALSE(flat.warnings.empty());
+}
+
+TEST_CASE("Equivalence of three samples matches the specification", "[proc_compare][equivalence][multi][spec]") {
+    const auto db = yield_statistics();
+    const auto one = run_new(db, "EQUIVONE", {{"Target", 750.0}, {"LowerLimit", -25.0}, {"UpperLimit", 25.0}}, kYieldInputs);
+    CHECK(one.scalars.at("comparisons") == 3.0);
+    CHECK(one.scalars.at("comparisons_passed") == 2.0);
+    CHECK(one.scalars.at("difference_1") == Approx(-5.74));
+    CHECK(one.scalars.at("std_error_2") == Approx(5.71034).epsilon(1e-5));
+    CHECK(one.scalars.at("t_lower_3") == Approx(7.23991).epsilon(1e-5));
+    CHECK(one.scalars.at("p_lower_1") == Approx(0.00260204).epsilon(1e-4));
+    CHECK(one.scalars.at("p_upper_2") == Approx(0.00013939093661527883).epsilon(1e-8));  // SciPy; the text prints 0.000139494
+    CHECK(one.scalars.at("p_lower_3") == Approx(1.41071e-9).epsilon(1e-3));
+    CHECK(one.scalars.at("p_tost_3") == Approx(0.538495).epsilon(1e-5));
+    const auto* rows = one.find_table("tost_results");
+    REQUIRE(rows != nullptr);
+    REQUIRE(rows->rows.size() == 3);
+    CHECK(text_cell(*rows, 2, 0) == "C v target");
+
+    // Pooled, 1 - alpha interval: always reaches 0
+    const nlohmann::json limits = {{"LowerLimit", -25.0}, {"UpperLimit", 25.0}};
+    const auto two = run_new(db, "EQUIVTWO", limits, kYieldInputs);
+    CHECK(text_cell(*two.find_table("tost_results"), 1, 0) == "A v C");
+    CHECK(two.scalars.at("comparisons_passed") == 1.0);
+    CHECK(two.scalars.at("std_error_1") == Approx(8.71562).epsilon(1e-6));
+    CHECK(two.scalars.at("p_lower_1") == Approx(0.029729837070429286).epsilon(1e-8));
+    CHECK(two.scalars.at("p_upper_2") == Approx(2.9630713683999255e-08).epsilon(1e-6));
+    CHECK(two.scalars.at("p_tost_3") == Approx(0.41434395744434493).epsilon(1e-8));
+    CHECK(two.scalars.at("ci_lower_1") == Approx(-22.8528).epsilon(1e-5));
+    CHECK(two.scalars.at("ci_upper_1") == Approx(6.09277).epsilon(1e-5));
+    CHECK(two.scalars.at("ci_lower_2") == Approx(-47.3782).epsilon(1e-5));
+    CHECK(two.scalars.at("ci_upper_2") == 0.0);
+    CHECK(two.find_table("confidence_interval")->title.find("95%") != std::string::npos);
+
+    auto with = [&](nlohmann::json extra) {
+        nlohmann::json o = limits;
+        o.update(extra);
+        return run_new(db, "EQUIVTWO", o, kYieldInputs);
+    };
+    const auto usual = with({{"CI1Minus2Alpha", true}});
+    CHECK(usual.scalars.at("ci_upper_2") == Approx(-15.461826098346723).epsilon(1e-8));
+    CHECK(usual.find_table("confidence_interval")->title.find("90%") != std::string::npos);
+    // oracle: SciPy t and normal tails
+    const auto all = with({{"StandardError", "pool-all"}});
+    CHECK(all.scalars.at("df_1") == 147.0);
+    CHECK(all.scalars.at("p_lower_1") == Approx(0.03532801710004889).epsilon(1e-8));
+    CHECK(all.scalars.at("p_lower_3") == Approx(0.415134298822828).epsilon(1e-8));
+    const auto welch = with({{"StandardError", "unequal"}});
+    CHECK(welch.scalars.at("df_2") == Approx(97.63495709448868).epsilon(1e-9));
+    CHECK(welch.scalars.at("p_lower_2") == Approx(0.7471586925796316).epsilon(1e-8));
+    const auto z = with({{"StandardError", "z"}});
+    CHECK(z.scalars.at("p_lower_1") == Approx(0.028265411189635905).epsilon(1e-9));
+    CHECK(z.scalars.at("p_upper_1") == Approx(6.409635644897825e-05).epsilon(1e-8));
+
+    const auto v1 = run_new(db, "EQUIVVAR1", {{"Target", 50.0}, {"LowerLimit", -5.0}, {"UpperLimit", 5.0}}, kYieldInputs);
+    CHECK(v1.scalars.at("chi2_lower_3") == Approx(59.2854).epsilon(1e-5));
+    CHECK(v1.scalars.at("p_lower_2") == Approx(0.8332).epsilon(1e-3));
+    CHECK(v1.scalars.at("ci_lower_1") == Approx(40.0143).epsilon(1e-5));
+    CHECK(v1.scalars.at("ci_lower_2") == Approx(34.7026).epsilon(1e-5));
+    CHECK(v1.scalars.at("ci_upper_2") == 50.0);
+    CHECK(v1.scalars.at("ci_upper_3") == Approx(59.4829).epsilon(1e-5));
+
+    const auto v2 = run_new(db, "EQUIVVAR2", {}, kYieldInputs);
+    CHECK(v2.scalars.at("ratio_2") == Approx(0.940615).epsilon(1e-5));
+    CHECK(v2.scalars.at("p_lower_2") == Approx(0.1302).epsilon(1e-3));
+    CHECK(v2.scalars.at("p_upper_3") == Approx(0.0040).epsilon(2e-2));
+    CHECK(v2.scalars.at("ci_lower_3") == Approx(0.643445).epsilon(1e-5));
+    CHECK(v2.scalars.at("ci_upper_3") == Approx(1.0342).epsilon(1e-4));
+}
+
+TEST_CASE("Equivalence input formats agree and paired columns use complete pairs", "[proc_compare][equivalence][multi]") {
+    const double na = std::numeric_limits<double>::quiet_NaN();
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("a", {5.1, 6.2, 7.0, 5.5, 6.8, 7.7}));
+    db.active_sheet().add_column(Column::make_numeric("b", {5.4, 6.0, na, 5.9, 6.5, 8.1}));
+    db.active_sheet().add_column(Column::make_numeric("c", {4.9, 6.6, 7.3, 5.2, 7.1, 7.9}));
+    db.active_sheet().add_column(Column::make_numeric("y", {5.1, 6.2, 7.0, 5.5, 6.8, 7.7, 5.4, 6.0, 5.9, 6.5, 8.1, 4.9, 6.6, 7.3, 5.2, 7.1, 7.9}));
+    db.active_sheet().add_column(Column::make_text("s", {"a", "a", "a", "a", "a", "a", "b", "b", "b", "b", "b", "c", "c", "c", "c", "c", "c"}));
+    for (const std::string id : {"EQUIVONE", "EQUIVTWO", "EQUIVVAR1", "EQUIVVAR2"}) {
+        INFO(id);
+        const auto wide = run_new(db, id, {}, {{"Data", "a,b,c"}});
+        const auto stacked = run_new(db, id, {}, {{"Data", "y"}, {"Group", "s"}});
+        CHECK(wide.scalars == stacked.scalars);
+        REQUIRE(wide.find_table("sample_stats") != nullptr);
+        CHECK(num_cell(*wide.find_table("sample_stats"), 1, 1) == 5.0);
+        CHECK(num_cell(*wide.find_table("sample_stats"), 1, 3) == 8.1);
+    }
+    CHECK(run_new(db, "EQUIVTWO", {}, {{"Data", "a,c"}}).scalars == run_new(db, "EQUIVTWO", {}, {{"Sample1", "a"}, {"Sample2", "c"}}).scalars);
+
+    // oracle: SciPy t tails of the pairwise differences
+    const auto p = run_new(db, "EQUIVPAIRED", {{"LowerLimit", -0.5}, {"UpperLimit", 0.5}}, {{"Data", "a,b,c"}});
+    CHECK(p.scalars.at("n_pairs_1") == 5.0);
+    CHECK(p.scalars.at("n_pairs_2") == 6.0);
+    CHECK(p.scalars.at("p_lower_1") == Approx(0.03395468090113546).epsilon(1e-8));
+    CHECK(p.scalars.at("p_upper_2") == Approx(0.001791113254435184).epsilon(1e-8));
+    CHECK(p.scalars.at("p_tost_3") == Approx(0.08371595054903762).epsilon(1e-8));
+
+    ProcedureRequest req;
+    req.inputs = {{"Data", "a,b,c"}, {"Sample1", "a"}, {"Sample2", "b"}};
+    CHECK(run_error(db, "EQUIVTWO", req).find("only one kind") != std::string::npos);
+    req.inputs = {{"Data", "a"}};
+    CHECK(run_error(db, "EQUIVTWO", req).find("At least 2 samples") != std::string::npos);
+}
+
+TEST_CASE("GLM with a nested random factor matches the specification", "[proc_compare][GLM][random][spec]") {
+    const auto db = drug_heart_rate();
+    const std::map<std::string, std::string> in = {{"Y", "HR"}, {"Factors", "Drug,Subject,Time"}, {"RandomFactors", "Subject"}};
+    const auto o = run_new(db, "GLM", {{"Effects", "Drug, Subject(Drug), Time, Drug*Time"}}, in);
+    const auto& s = o.scalars;
+    CHECK(s.at("ss3_Drug") == Approx(1333.0));
+    CHECK(s.at("ss3_Subject(Drug)") == Approx(2337.91).epsilon(1e-5));
+    CHECK(s.at("df_Subject(Drug)") == 21.0);
+    // oracle: R 4.6.1 aov with Error(Subject), and nlme::lme for the variance component
+    CHECK(s.at("f_Drug") == Approx(5.98677).epsilon(1e-6));
+    CHECK(s.at("p_Drug") == Approx(0.0087612).epsilon(1e-5));
+    CHECK(s.at("error_df_Drug") == Approx(21.0));
+    CHECK(s.at("f_Time") == Approx(12.96177).epsilon(1e-6));
+    CHECK(s.at("p_Drug*Time") == Approx(7.9673e-09).epsilon(1e-4));
+    CHECK(s.at("var_Subject(Drug)") == Approx(25.97023808393).epsilon(1e-8));
+
+    const auto* ems = o.find_table("ems");
+    REQUIRE(ems != nullptr);
+    CHECK(text_cell(*ems, 0, 2) == "(5)+4(2)+Q1");
+    CHECK(text_cell(*ems, 1, 2) == "(5)+4(2)");
+    CHECK(text_cell(*ems, 2, 2) == "(5)+Q2");
+    CHECK(text_cell(*ems, 3, 2) == "(5)+Q3");
+    CHECK(text_cell(*o.find_table("f_denominators"), 0, 3) == "(2)");
+
+    // Least squares means: drugs use the subject error, subjects the residual
+    const auto* ls = o.find_table("ls_means");
+    REQUIRE(ls != nullptr);
+    REQUIRE(ls->rows.size() == 3 + 24 + 4 + 12);
+    CHECK(num_cell(*ls, 0, 2) == Approx(76.2813).epsilon(1e-6));
+    CHECK(num_cell(*ls, 0, 3) == Approx(1.86522).epsilon(1e-5));
+    CHECK(num_cell(*ls, 0, 4) == Approx(72.4023).epsilon(1e-6));
+    CHECK(num_cell(*ls, 3, 2) == Approx(79.0));
+    CHECK(num_cell(*ls, 3, 3) == Approx(1.36454).epsilon(1e-5));
+    CHECK(num_cell(*ls, 31, 3) == Approx(0.964878).epsilon(1e-5));
+
+    // The letters of the specification mean the same model
+    const auto letters = run_new(db, "GLM", {{"Effects", "A; B(A); C; A*C"}}, in);
+    CHECK(letters.scalars == o.scalars);
+}
+
+TEST_CASE("GLM expected mean squares for unbalanced mixed models", "[proc_compare][GLM][random]") {
+    // oracle: Hartley's synthesis in R 4.6.1: sums of squares of the indicator columns from lm.fit
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("y", {12.1, 13.4, 11.8, 15.2, 14.1, 9.7, 16.3, 17, 15.5, 16.8, 14.9, 13.2, 18.4, 17.7, 19.1, 10.2, 11.9, 20.3, 9.1, 16.6, 15, 8.8, 7.4, 9.9, 13.5, 14.8}));
+    db.active_sheet().add_column(Column::make_numeric("A", {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3}));
+    db.active_sheet().add_column(Column::make_numeric("B", {1, 1, 1, 2, 2, 3, 4, 4, 4, 4, 1, 1, 2, 2, 2, 3, 3, 4, 1, 2, 2, 3, 3, 3, 4, 4}));
+    // Same model from the interaction order and from an effect list
+    for (const nlohmann::json& options : {nlohmann::json{{"MaxOrder", 2}}, nlohmann::json{{"Effects", "A, B, A*B"}}}) {
+        const auto o = run_new(db, "GLM", options, {{"Y", "y"}, {"Factors", "A,B"}, {"RandomFactors", "B"}});
+        const std::string ab = options.contains("Effects") ? "A*B" : "A:B";
+        const auto& s = o.scalars;
+        CHECK(s.at("f_A") == Approx(11.714985562385).epsilon(1e-9));
+        CHECK(s.at("error_df_A") == Approx(6.3432210489996).epsilon(1e-9));
+        CHECK(s.at("p_A") == Approx(0.0074167595508684).epsilon(1e-8));
+        CHECK(s.at("f_B") == Approx(25.527151058846).epsilon(1e-9));
+        CHECK(s.at("p_B") == Approx(0.0006460482468614).epsilon(1e-8));
+        CHECK(s.at("p_" + ab) == Approx(0.048633746023415).epsilon(1e-9));
+        CHECK(s.at("var_B") == Approx(11.18632491919316).epsilon(1e-9));
+        CHECK(s.at("var_" + ab) == Approx(0.87035590215354).epsilon(1e-9));
+        CHECK(text_cell(*o.find_table("ems"), 0, 2) == "(4)+1.7802(3)+Q1");
+        CHECK(text_cell(*o.find_table("ems"), 1, 2) == "(4)+5.3914(2)+1.7971(3)");
+    }
+
+    // Unbalanced nesting with a covariate
+    DataBook nested;
+    nested.active_sheet().add_column(Column::make_numeric("y", {5.1, 6.3, 7.7, 6.9, 9.4, 11.2, 8.3, 4.1, 5.6, 8.8, 9.1, 11, 6.2, 8.9, 10.4, 13.1, 3.3, 4, 7.1, 10.6, 9.2, 8}));
+    nested.active_sheet().add_column(Column::make_numeric("Plant", {1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3}));
+    nested.active_sheet().add_column(Column::make_numeric("Batch", {1, 1, 1, 1, 2, 2, 2, 3, 3, 1, 1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 2, 2}));
+    nested.active_sheet().add_column(Column::make_numeric("x", {1, 2, 4, 3, 2, 5, 1, 3, 4, 2, 2, 5, 1, 4, 3, 6, 2, 3, 1, 5, 4, 2}));
+    const std::map<std::string, std::string> in = {{"Y", "y"}, {"Factors", "Plant,Batch"}, {"Covariates", "x"}, {"RandomFactors", "Batch"}};
+    const auto o = run_new(nested, "GLM", {{"Effects", "Plant, Batch(Plant), x"}}, in);
+    CHECK(o.scalars.at("f_Plant") == Approx(1.0499042758718).epsilon(1e-9));
+    CHECK(o.scalars.at("error_df_Plant") == Approx(5.0004178806051).epsilon(1e-9));
+    CHECK(o.scalars.at("p_Plant") == Approx(0.41620130419722).epsilon(1e-9));
+    CHECK(o.scalars.at("f_x") == Approx(361.01367365542).epsilon(1e-9));
+    CHECK(o.scalars.at("var_Batch(Plant)") == Approx(5.7124291697329).epsilon(1e-9));
+
+    ProcedureRequest req;
+    req.inputs = {{"Y", "y"}, {"Factors", "Plant,Batch"}, {"Covariates", "x"}, {"RandomFactors", "Batch"}};
+    req.options = {{"Effects", "Plant, Batch(Lot)"}};
+    CHECK(run_error(nested, "GLM", req).find("Lot") != std::string::npos);
+    req.options = {{"Effects", "Plant, x*Batch"}};
+    CHECK(run_error(nested, "GLM", req).find("Random slopes") != std::string::npos);
+}
+
+TEST_CASE("Every box plot has whiskers and lists outside points", "[proc_compare][boxplot]") {
+    // By hand: quartiles 3 and 8, median 5.5, fences -4.5 and 15.5, so the whiskers end at 1 and 9 and 30 is outside.
+    const std::vector<double> v = {1, 2, 3, 4, 5, 6, 7, 8, 9, 30};
+    std::vector<double> stacked, zero(10, 0.0), minus;
+    std::vector<std::string> group;
+    for (double x : v) minus.push_back(-x);
+    for (std::size_t i = 0; i < 20; ++i) {
+        stacked.push_back(i < 10 ? v[i] : minus[i - 10]);
+        group.push_back(i < 10 ? "g1" : "g2");
+    }
+    DataBook db;
+    db.active_sheet().add_column(Column::make_numeric("a", v));
+    db.active_sheet().add_column(Column::make_numeric("b", minus));
+    db.active_sheet().add_column(Column::make_numeric("zero", zero));
+    db.active_sheet().add_column(Column::make_numeric("y", stacked));
+    db.active_sheet().add_column(Column::make_text("g", group));
+    const std::map<std::string, std::map<std::string, std::string>> cases = {
+        {"TWOSAM", {{"Sample1", "a"}, {"Sample2", "b"}}},
+        {"PAIRED", {{"Sample1", "a"}, {"Sample2", "zero"}}},
+        {"ONEWAY", {{"Data", "y"}, {"Group", "g"}}},
+        {"MULTSAM", {{"Data", "a,b"}}},
+    };
+
+    const auto reg = make_registry();
+    for (const auto& meta : reg.list_all()) {
+        const std::string id = meta.id;
+        const auto proc = reg.find(id);
+        INFO(id);
+        for (const auto& pane : proc->outputs()) {
+            // A new procedure with a box plot must be added to the cases above
+            if (pane.kind == OutputKind::Plot && pane.key.find("box") != std::string::npos) CHECK(cases.count(id) == 1);
+        }
+        const auto it = cases.find(id);
+        if (it == cases.end()) continue;
+        std::size_t found = 0;
+        for (const auto& p : run_new(db, id, {}, it->second).plots) {
+            if (p.kind != PlotKind::BoxWhisker) continue;
+            ++found;
+            const auto& box = p.series.at(0);
+            const std::size_t n = box.x.size();
+            REQUIRE(n == (id == "PAIRED" ? 1U : 2U));
+            for (const auto* field : {&box.y, &box.lower, &box.upper, &box.extra, &box.size, &box.z}) REQUIRE(field->size() == n);
+            CHECK(box.labels.size() == n);
+            CHECK(box.y[0] == Approx(7.5));
+            CHECK(box.lower[0] == 3.0);
+            CHECK(box.extra[0] == 5.5);
+            CHECK(box.upper[0] == 8.0);
+            CHECK(box.size[0] == 1.0);
+            CHECK(box.z[0] == 9.0);
+            const auto& outside = p.series.at(1);
+            CHECK(outside.name == "Outside points");
+            CHECK(outside.kind == PlotKind::Scatter);
+            REQUIRE(outside.y.size() == n);
+            CHECK(outside.x[0] == 1.0);
+            CHECK(outside.y[0] == 30.0);
+            if (n == 2) {
+                CHECK(box.size[1] == -9.0);
+                CHECK(box.z[1] == -1.0);
+                CHECK(outside.x[1] == 2.0);
+                CHECK(outside.y[1] == -30.0);
+            }
+        }
+        CHECK(found == 1);
     }
 }

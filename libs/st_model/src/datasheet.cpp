@@ -198,30 +198,22 @@ void DataBook::set_active_sheet(std::size_t index) noexcept {
 
 const Column* DataBook::resolve_column(std::string_view qualified_name,
                                        std::size_t* out_sheet) const noexcept {
-    // Check "A.colname" prefix
+    const auto on_sheet = [&](std::size_t i, std::string_view col_name) -> const Column* {
+        const auto* col = sheets_[i].column(col_name);
+        if (col && out_sheet) *out_sheet = i;
+        return col;
+    };
+    // The literal name on the active sheet wins, so a column called "x.1" stays reachable.
+    if (const auto* col = on_sheet(active_sheet_, qualified_name)) return col;
     if (qualified_name.size() >= 3 && qualified_name[1] == '.') {
-        const auto upper = static_cast<unsigned char>(std::toupper(static_cast<unsigned char>(qualified_name[0])));
-        if (upper >= 'A' && upper <= 'Z') {
-            const auto idx = static_cast<std::size_t>(upper - 'A');
-            if (const auto* col = sheets_[idx].column(qualified_name.substr(2))) {
-                if (out_sheet) *out_sheet = idx;
-                return col;
-            }
-            return nullptr;
+        if (const auto* sheet = sheet_by_letter(qualified_name[0])) {
+            const auto idx = static_cast<std::size_t>(sheet - sheets_.data());
+            if (const auto* col = on_sheet(idx, qualified_name.substr(2))) return col;
         }
     }
-    // Check active sheet first
-    if (const auto* col = sheets_[active_sheet_].column(qualified_name)) {
-        if (out_sheet) *out_sheet = active_sheet_;
-        return col;
-    }
-    // Fallback: search remaining sheets A..Z
     for (std::size_t i = 0; i < kMaxSheets; ++i) {
         if (i == active_sheet_) continue;
-        if (const auto* col = sheets_[i].column(qualified_name)) {
-            if (out_sheet) *out_sheet = i;
-            return col;
-        }
+        if (const auto* col = on_sheet(i, qualified_name)) return col;
     }
     return nullptr;
 }

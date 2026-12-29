@@ -11,8 +11,8 @@ Every library owns exclusively its own `libs/<name>/` and `tests/<name>/` direct
 | Locked Contracts | `st_core`, `st_model`, `st_engine` | `Result<T>`/`Error`/`JobContext`/`ICommand`, 26-sheet `DataBook` (A–Z) + `WeightSet`/`TransformTable`, `Session` (StatFolio) undo/redo & staleness, declarative `IProcedure` + `ProcedureRegistry` |
 | Shared Math | `st_math` | Descriptive (all 33 stats), 20+ distributions (Boost.Math), Eigen OLS/WLS/Ridge, Nelder-Mead/LM/Brent optimizers, nonparametrics, time series/FFT/Holt-Winters/AR, goodness-of-fit, `StatRng` |
 | Platform | `st_expr`, `st_io`, `st_xmlscript`, `st_gw_bridge` | Expression & `Select` evaluator (70+ operators, `AND`/`OR` & `&`/`\|`), CSV/TSV/GeoEAS/`.stproj`/HTML+SVG StatPublish + 7 sample datasets, `tinyxml2` XML Scripting Language (`.sgs`) execute & serialize (with `<Select>` & `.gwcol` support), byte-exact `.gwcol`/`.gwproj` v1 GeostatWorkbench fusion bridge |
-| Procedure Domains | `proc_describe` (23), `proc_compare` (25), `proc_relate` (34, incl. NB2 `ZINB`), `proc_spc` (51), `proc_forecast_life` (20), `proc_doe` (29), `proc_plots_snapstats` (80) | 261 unique registered procedures covering 100% of `docs/SPEC_CATALOG.json` (0 missing) |
-| App & UI | `st_app`, `st_ui`, `apps/statcli`, `apps/stat_studio` | `AppService` (on-the-fly expression inputs, undo/redo `SheetSnapshotCommand`), `statcli.exe` CLI, and `StatStudio.exe` Qt 6 desktop app (all 261 procedures in dynamic menus, 26-sheet `DataBookWidget`, schema dialogs, multi-pane `AnalysisWindow`, custom `QPainter` `PlotCanvasWidget`, `StatReporter`, `StatGallery`, `Dashboard`, `StatWizard`, XML Script dialog, Expression Evaluator, Preferences, full `.stproj` session persistence) |
+| Procedure Domains | `proc_describe` (22), `proc_compare` (25), `proc_relate` (34, incl. NB2 `ZINB`), `proc_spc` (51), `proc_forecast_life` (20), `proc_doe` (29), `proc_plots_snapstats` (80) | 261 unique registered procedures covering 100% of `docs/SPEC_CATALOG.json` (0 missing) |
+| App & UI | `st_app`, `st_ui`, `apps/statcli`, `apps/stat_studio` | `AppService` (on-the-fly expression inputs, undoable sheet changes), `statcli.exe` CLI, and `StatStudio.exe` Qt 6 desktop app (all 261 procedures in dynamic menus, 26-sheet `DataBookWidget`, schema dialogs, multi-pane `AnalysisWindow`, custom `QPainter` `PlotCanvasWidget`, `StatReporter`, `StatGallery`, `Dashboard`, `StatWizard`, XML Script dialog, Expression Evaluator, Preferences, full `.stproj` session persistence) |
 
 ## Fusion Compatibility with Geostatistics Workbench
 
@@ -20,7 +20,7 @@ StatStudio shares the exact same toolchain and contract shapes as `C:\gridding\g
 - MSVC (VS 2026), C++23, CMake >= 3.28, Ninja, `/Z7` embedded PDB, Ninja link pool = 8, `/W4 /WX`, Qt 6.8.3, vcpkg baseline `d7d5eee2611cd25a114e65ac4d148738f206be81`.
 - Matching `Result<T>`, `ErrorCode`, `kNoDataValue` (`1.70141e+038`), `JobContext`, `ICommand`, `Column`/`ColumnRole`, `WeightSet`, `TransformTable`, and GeoEAS `.dat` format.
 - Byte-exact `.gwcol` / `.gwproj` v1 binary & project interoperability via `st_gw_bridge` (`File` menu in `StatStudio.exe`, `--data *.gwcol` and `import-gwproj` in `statcli.exe`, `<data Source="...gwcol"/>` in XML scripts).
-- `KRIGING` in `proc_forecast_life` is structured behind a clean `OrdinaryKrigingEngine` ready for GeostatWorkbench delegation.
+- `KRIGING` in `proc_forecast_life` uses its own `OrdinaryKrigingEngine`.
 
 ## Build & Verify (Windows MSVC + Ninja)
 
@@ -41,11 +41,21 @@ C:\statistics\build\msvc-local\bin\statcli.exe script analysis.sgs
 C:\statistics\build\msvc-local\bin\statcli.exe self-test
 ```
 
+- `statcli <command> --help` lists the arguments. `run --save out.csv` writes the data with the result columns; `script` accepts `--json` and `--html`.
+- Exit codes: `0` success, `1` failure, `2` wrong command line, `130` cancelled with Ctrl+C. Errors go to stderr.
+- `PYTHON_EXEC` and `R_EXEC` run their script only with `--allow-scripts`. `--python`, `--rscript` and `--script-timeout` choose the interpreter and the time limit; `run --images-dir DIR` saves the pictures a script wrote and never replaces a file.
+- `run --encoding NAME` sets the encoding of a text file that is not recognised. File names and `name=value` arguments may contain any Unicode text.
+
 ### GUI (`StatStudio.exe`)
 ```bat
 C:\statistics\build\msvc-local\bin\StatStudio.exe
 set QT_QPA_PLATFORM=offscreen&& C:\statistics\build\msvc-local\bin\StatStudio.exe --self-test
 ```
+
+- A project, script or data file can be given on the command line or dropped on the window. `Ctrl+N/O/S`, `Ctrl+Shift+S`, `Ctrl+Z/Y` and `Ctrl+K` (StatWizard) work as usual.
+- Analyses run in the background and can be cancelled. Results whose data changed are marked as outdated until `Update` is pressed.
+- Unsaved work is copied every two minutes to `recovery` in the per-user application data folder and offered at the next start after a crash.
+- Python and R scripts run only after a confirmation that shows the script; opening a project or an XML script never runs them. Analyses that run a script or write a file open as "not run yet" with a `Run` button. `Edit > Preferences` sets the interpreters, the time limit and the random seed.
 
 ### Verification & Portable Packaging
 ```bat
@@ -54,11 +64,13 @@ python tools\oracle_verify.py --statcli C:\statistics\build\msvc-local\bin\statc
 tools\run_msvc.bat powershell -NoProfile -ExecutionPolicy Bypass -File tools\package_smoke.ps1 -BuildDir C:\statistics\build\msvc-local -StageDir C:\statistics\build\stage
 ```
 
+The tools take their locations from the environment when set: `ST_VCVARS`, `VCPKG_ROOT`, `ST_VCPKG_INSTALLED`, `ST_QT_DIR`, `ST_BUILD_ROOT`, `ST_STATCLI`, `ST_SPEC_DIR`. `package_smoke.ps1` refuses to empty a stage folder it did not create.
+
 Current verified status:
-- **CTest**: `126 / 126` runnable tests passing (`1` optional external `.gwproj` sample test `SKIP`, `127` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.
+- **CTest**: `526 / 526` runnable tests passing (`1` optional external `.gwproj` sample test `SKIP`, `527` total), including Qt 6 offscreen `st_ui_tests` and `st_gw_bridge_tests`.
 - **CLI / GUI self-tests**: `statcli.exe self-test` (`10 passed, 0 failed`, including `DOEFIT`); `StatStudio.exe --self-test` (`5 passed, 0 failed`).
 - **Exhaustive smoke & oracle** ([docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md)): `261 / 261` procedures smoke-verified + `60 / 60` SciPy/Statsmodels/NumPy/scikit-learn checks passing (`0 FAIL`, `0 SKIP`).
 - **Spec coverage**: `290 / 290` specs indexed, `261` registered procedures, `0` missing.
-- **Portable package** (`cmake/st_install.cmake`): staged in `C:\statistics\build\stage` (`24` files, `55.91 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
+- **Portable package** (`cmake/st_install.cmake`): staged with `tools\package_smoke.ps1` (`25` files, `71.56 MB`), verified with stripped `PATH` (`C:\Windows\System32;C:\Windows`).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md), and [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json) for full architectural, verification, and specification details.
+See [docs/CHANGES_AUDIT_2026-12.md](docs/CHANGES_AUDIT_2026-12.md) for changed results and known gaps, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/ORACLE_REPORT.md](docs/ORACLE_REPORT.md), and [docs/SPEC_CATALOG.json](docs/SPEC_CATALOG.json) for full architectural, verification, and specification details.

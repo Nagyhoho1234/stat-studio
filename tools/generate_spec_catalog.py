@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 """
-Generate docs/SPEC_CATALOG.json mapping all 290 specification markdown files in
-C:\\statistics\\md\\.original_md to StatStudio domain libraries and procedure IDs.
+Generate docs/SPEC_CATALOG.json mapping the specification markdown files to
+StatStudio domain libraries and procedure IDs.
 
-Supports `--verify` to audit registered procedure IDs (from statcli list --json
-or C++ source scan) against the complete specification corpus.
+The files are read from --spec-dir, else $ST_SPEC_DIR, else md/.original_md next to
+the repository. `--verify` writes nothing: it compares the procedure IDs the
+specifications call for with those registered in statcli. `--scan-sources` takes the
+registered IDs from the C++ sources instead, which finds only part of them.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
 
-SPEC_DIR = pathlib.Path(r"C:\statistics\md\.original_md")
-OUT_PATH = pathlib.Path(__file__).resolve().parent.parent / "docs" / "SPEC_CATALOG.json"
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SPEC_DIR = pathlib.Path(os.environ.get("ST_SPEC_DIR") or REPO_ROOT.parent / "md" / ".original_md")
+OUT_PATH = REPO_ROOT / "docs" / "SPEC_CATALOG.json"
+DEFAULT_STATCLI = pathlib.Path(
+    os.environ.get("ST_STATCLI")
+    or pathlib.Path(os.environ.get("ST_BUILD_ROOT") or REPO_ROOT.parent / "build")
+    / "msvc-local" / "bin" / ("statcli.exe" if os.name == "nt" else "statcli")
+)
 
 # Canonical classification of every .original_md filename into a domain library
 # and one or more StatStudio procedure IDs (or "platform" for UI/docs/scripting).
@@ -370,8 +378,8 @@ def classify_spec(name: str) -> tuple[str, str, list[str]]:
     return ("unclassified", "Other", [re.sub(r"[^A-Z0-9]+", "_", stem.upper()).strip("_")])
 
 
-def generate_catalog() -> dict:
-    files = sorted(SPEC_DIR.glob("*.md"), key=lambda p: p.name.lower())
+def generate_catalog(spec_dir: pathlib.Path) -> dict:
+    files = sorted(spec_dir.glob("*.md"), key=lambda p: p.name.lower())
     entries = []
     domain_counts: dict[str, int] = {}
     for f in files:
@@ -386,28 +394,27 @@ def generate_catalog() -> dict:
             "procedure_ids": proc_ids,
         })
 
-    catalog = {
-        "source_dir": str(SPEC_DIR),
+    return {
+        "source_dir": str(spec_dir),
         "total_specs": len(entries),
         "domain_counts": dict(sorted(domain_counts.items())),
         "unique_procedure_ids": sorted({pid for e in entries for pid in e["procedure_ids"]}),
         "specs": entries,
     }
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PATH.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
-    return catalog
 
 
 def verify_catalog(catalog: dict, statcli_path: pathlib.Path | None) -> int:
+    """statcli_path None: scan the sources."""
     registered: set[str] = set()
-    if statcli_path and statcli_path.exists():
-        res = subprocess.run([str(statcli_path), "list", "--json"], capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            data = json.loads(res.stdout)
-            for item in data:
-                registered.add(item["id"].upper())
-    if not registered:
-        # Fallback: scan C++ source files for procedure id strings
+    if statcli_path is not None:
+        try:
+            res = subprocess.run([str(statcli_path), "list", "--json"], capture_output=True,
+                                 encoding="utf-8", timeout=120, check=True)
+            registered = {item["id"].upper() for item in json.loads(res.stdout)}
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"ERROR: cannot list procedures with {statcli_path}: {exc}", file=sys.stderr)
+            return 2
+    else:
         for cpp in (REPO_ROOT / "libs").rglob("*.cpp"):
             text = cpp.read_text(encoding="utf-8", errors="ignore")
             for m in re.finditer(r'meta\.id\s*=\s*"([A-Z0-9_]+)"', text):
@@ -428,15 +435,24 @@ def verify_catalog(catalog: dict, statcli_path: pathlib.Path | None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--verify", action="store_true")
-    parser.add_argument("--statcli", type=pathlib.Path, default=None)
+    parser.add_argument("--verify", action="store_true", help="check only, write nothing")
+    parser.add_argument("--statcli", type=pathlib.Path, default=DEFAULT_STATCLI)
+    parser.add_argument("--scan-sources", action="store_true")
+    parser.add_argument("--spec-dir", type=pathlib.Path, default=SPEC_DIR)
+    parser.add_argument("--out", type=pathlib.Path, default=OUT_PATH)
     args = parser.parse_args()
 
-    catalog = generate_catalog()
-    print(f"Wrote {OUT_PATH} ({catalog['total_specs']} specs, {len(catalog['unique_procedure_ids'])} unique proc IDs)")
-    print("Domain counts:", json.dumps(catalog["domain_counts"], indent=2))
+    catalog = generate_catalog(args.spec_dir)
+    if not catalog["specs"]:
+        print(f"ERROR: no specification files (*.md) in {args.spec_dir}", file=sys.stderr)
+        return 2
     if args.verify:
-        return verify_catalog(catalog, args.statcli)
+        return verify_catalog(catalog, None if args.scan_sources else args.statcli)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+    print(f"Wrote {args.out} ({catalog['total_specs']} specs, {len(catalog['unique_procedure_ids'])} unique proc IDs)")
+    print("Domain counts:", json.dumps(catalog["domain_counts"], indent=2))
     return 0
 
 

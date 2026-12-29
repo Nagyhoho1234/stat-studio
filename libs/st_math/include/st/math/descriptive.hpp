@@ -49,9 +49,15 @@ struct SummaryStats {
 // Removes NaN / kNoDataValue / non-finite entries and returns sorted copy.
 [[nodiscard]] std::vector<double> clean_and_sort(const std::vector<double>& data);
 
-// Percentile (p in [0, 100]) on an already-sorted non-empty vector.
+// True when the finite values are all equal up to rounding (also when there are none).
+[[nodiscard]] bool effectively_constant(const std::vector<double>& data);
+
+// Percentile (p in [0, 100]) of an already sorted vector, per the One Variable Analysis spec
+// (Eq. 44-47): with h = n*p/100, the mean of x(h) and x(h+1) when h is an integer, else
+// x(floor(h) + 1). Values between observations occur only as such averages.
 [[nodiscard]] double percentile_sorted(const std::vector<double>& sorted, double p);
 
+// Skewness (n < 3) and kurtosis (n < 4) are NaN when undefined, also for constant data.
 // Computes all 33 Statgraphics One-Variable Analysis summary statistics.
 [[nodiscard]] SummaryStats compute_summary_stats(const std::vector<double>& raw_data,
                                                  double trim_fraction = 0.05,
@@ -74,10 +80,13 @@ struct HistogramResult {
     double bin_width{0.0};
 };
 
+// nbins is limited to kMaxHistogramBins.
+inline constexpr int kMaxHistogramBins = 10000;
 [[nodiscard]] HistogramResult compute_histogram(const std::vector<double>& raw_data,
                                                 int nbins = 0);
 
-// Gaussian / Epanechnikov kernel density estimate.
+// Gaussian kernel density estimate; empty for fewer than 2 values, or for constant data unless a
+// bandwidth is given. grid_points is limited to 10000.
 struct KdeResult {
     std::vector<double> x;
     std::vector<double> density;
@@ -87,6 +96,10 @@ struct KdeResult {
                                     size_t grid_points = 128,
                                     double bandwidth = 0.0);
 
-[[nodiscard]] std::string format_stem_and_leaf(const std::vector<double>& raw_data);
+// Tukey stem-and-leaf display with depths, 1, 2 or 5 rows per stem, and a leaf-unit legend.
+// Leaves are truncated, not rounded. With flag_outliers, values beyond the box-plot fences
+// (1.5 IQR) go on LO and HI rows.
+[[nodiscard]] std::string format_stem_and_leaf(const std::vector<double>& raw_data,
+                                               bool flag_outliers = true);
 
 }  // namespace st::math

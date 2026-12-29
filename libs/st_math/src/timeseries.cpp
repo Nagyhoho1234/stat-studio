@@ -1,4 +1,5 @@
 #include "st/math/timeseries.hpp"
+#include "st/math/descriptive.hpp"
 #include "st/core/types.hpp"
 #include "st/math/distributions.hpp"
 #include "st/math/linalg.hpp"
@@ -125,6 +126,13 @@ std::vector<std::complex<double>> fft_bluestein(const std::vector<std::complex<d
     return out;
 }
 
+// Levels below this are zero for the purpose of dividing by them.
+double negligible_level(const std::vector<double>& z) {
+    double largest = 0.0;
+    for (double v : z) largest = std::max(largest, std::abs(v));
+    return largest > 0.0 ? 1e-12 * largest : 1e-300;
+}
+
 std::vector<double> autocovariance(const std::vector<double>& z, int max_lag) {
     const size_t n = z.size();
     if (n == 0) return {};
@@ -151,7 +159,8 @@ std::vector<double> autocorrelation(const std::vector<double>& x, int max_lag) {
     const auto gamma = autocovariance(z, max_lag);
     std::vector<double> acf(gamma.size(), 0.0);
     acf[0] = 1.0;
-    if (gamma[0] <= 1e-18) {
+    if (!(gamma[0] > 0.0) || effectively_constant(z)) {  // undefined for a constant series
+        std::fill(acf.begin() + 1, acf.end(), std::numeric_limits<double>::quiet_NaN());
         return acf;
     }
     for (size_t k = 1; k < gamma.size(); ++k) {
@@ -226,8 +235,9 @@ std::vector<double> cross_correlation(const std::vector<double>& x,
         ssx += dx * dx;
         ssy += dy * dy;
     }
-    const double denom = std::sqrt(ssx * ssy);
-    if (denom <= 1e-18) {
+    const double denom = std::sqrt(ssx) * std::sqrt(ssy);
+    if (!(denom > 0.0) || effectively_constant(cx) || effectively_constant(cy)) {
+        std::fill(ccf.begin(), ccf.end(), std::numeric_limits<double>::quiet_NaN());
         return ccf;
     }
 
@@ -270,7 +280,7 @@ TestResult ljung_box_q(const std::vector<double>& acf,
     r.statistic = nd * (nd + 2.0) * sum;
     const int df = std::max(1, static_cast<int>(h) - std::max(0, fit_df));
     r.df = static_cast<double>(df);
-    r.p_value = 1.0 - chi2_cdf(r.statistic, r.df);
+    r.p_value = chi2_sf(r.statistic, r.df);
     return r;
 }
 
@@ -405,6 +415,8 @@ HoltWintersResult holt_winters(const std::vector<double>& x,
     }
     const size_t m = static_cast<size_t>(season_len);
 
+    const double tiny = negligible_level(z);
+
     // Initialize level (at t = -1), trend, and detrended seasonal indices.
     double sum1 = 0.0;
     for (size_t i = 0; i < m; ++i) sum1 += z[i];
@@ -424,7 +436,7 @@ HoltWintersResult holt_winters(const std::vector<double>& x,
     for (size_t j = 0; j < m; ++j) {
         const double level_j = mean1 + B_prev * (static_cast<double>(j) - (md - 1.0) * 0.5);
         if (multiplicative) {
-            s_buf[j] = (std::abs(level_j) > 1e-12) ? (z[j] / level_j) : 1.0;
+            s_buf[j] = (std::abs(level_j) > tiny) ? (z[j] / level_j) : 1.0;
         } else {
             s_buf[j] = z[j] - level_j;
         }
@@ -451,7 +463,7 @@ HoltWintersResult holt_winters(const std::vector<double>& x,
             yhat = (L_prev + B_prev) * s_old;
             L_new = res.alpha * (z[t] / safe_s) + (1.0 - res.alpha) * (L_prev + B_prev);
             B_new = res.beta * (L_new - L_prev) + (1.0 - res.beta) * B_prev;
-            const double safe_L = (std::abs(L_new) > 1e-12) ? L_new : 1e-12;
+            const double safe_L = (std::abs(L_new) > tiny) ? L_new : tiny;
             S_new = res.gamma * (z[t] / safe_L) + (1.0 - res.gamma) * s_old;
         } else {
             yhat = L_prev + B_prev + s_old;
@@ -534,13 +546,14 @@ SeasonalDecomposeResult seasonal_decompose(const std::vector<double>& x,
     }
 
     // 2. Average detrended series by seasonal position.
+    const double tiny = negligible_level(z);
     std::vector<double> sums(m, 0.0);
     std::vector<size_t> counts(m, 0);
     for (size_t t = 0; t < n; ++t) {
         if (!std::isfinite(res.trend[t])) continue;
         const size_t s_idx = t % m;
         if (multiplicative) {
-            if (std::abs(res.trend[t]) > 1e-12) {
+            if (std::abs(res.trend[t]) > tiny) {
                 sums[s_idx] += z[t] / res.trend[t];
                 ++counts[s_idx];
             }
@@ -573,7 +586,7 @@ SeasonalDecomposeResult seasonal_decompose(const std::vector<double>& x,
         if (!std::isfinite(res.trend[t])) continue;
         if (multiplicative) {
             const double denom = res.trend[t] * res.seasonal[t];
-            if (std::abs(denom) > 1e-12) {
+            if (std::abs(denom) > tiny) {
                 res.residual[t] = z[t] / denom;
             }
         } else {
@@ -628,7 +641,7 @@ st::core::Result<ArFitResult> fit_ar(const std::vector<double>& x,
 
     if (use_yule_walker) {
         const auto gamma = autocovariance(z, p);
-        if (gamma.size() < ps + 1 || gamma[0] <= 1e-18) {
+        if (gamma.size() < ps + 1 || !(gamma[0] > 0.0) || effectively_constant(z)) {
             return st::core::make_error(st::core::ErrorCode::SingularMatrix,
                                         "Series has zero variance for AR fit");
         }

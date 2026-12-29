@@ -3,6 +3,8 @@
 //  doe_analysis.hpp — DOEFIT, DOEMULTRESPONSE, DOEAUGMENT, SCREENINGSELECT
 // =============================================================================
 
+#include "doe_common.hpp"
+
 #include "st/core/job.hpp"
 #include "st/core/types.hpp"
 #include "st/engine/output.hpp"
@@ -13,22 +15,22 @@ namespace st::proc::doe {
 
 [[nodiscard]] st::core::Result<st::engine::ProcedureOutput> run_doe_fit(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job);
 
 [[nodiscard]] st::core::Result<st::engine::ProcedureOutput> run_doe_multiresponse(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job);
 
 [[nodiscard]] st::core::Result<st::engine::ProcedureOutput> run_doe_augment(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job);
 
 [[nodiscard]] st::core::Result<st::engine::ProcedureOutput> run_screening_select(
     const st::model::DataBook& databook,
-    const st::engine::ProcedureRequest& request,
+    const OptionReader& options,
     st::core::JobContext& job);
 
 }  // namespace st::proc::doe

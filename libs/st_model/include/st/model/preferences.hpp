@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,7 @@ struct SystemPreferences {
         "XBARRCHART", "XYPLOT", "MATRIXPLOT", "TSFORECAST"
     };
     GraphicsProfile graphics_profile;
+    std::uint64_t random_seed{0};  // 0 = a new seed each run; otherwise results are reproducible
 
     [[nodiscard]] nlohmann::json to_json() const;
     static SystemPreferences from_json(const nlohmann::json& j);

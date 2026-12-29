@@ -11,6 +11,6 @@ target_link_libraries(StatStudio PRIVATE
     st_ui
     Qt6::Widgets
 )
-if(WIN32)
-    set_target_properties(StatStudio PROPERTIES WIN32_EXECUTABLE OFF)
-endif()
+st_use_utf8_code_page(StatStudio)
+# No console window; main() attaches to the parent's console for --self-test.
+set_target_properties(StatStudio PROPERTIES WIN32_EXECUTABLE ON)

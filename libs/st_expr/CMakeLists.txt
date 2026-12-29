@@ -1,6 +1,7 @@
 st_add_library(st_expr
     SOURCES
         src/evaluator.cpp
+        src/functions_spec.cpp
     HEADERS
         include/st/expr/evaluator.hpp
     DEPS

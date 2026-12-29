@@ -66,6 +66,8 @@ struct DixonQResult {
     bool is_high{false};
 };
 
+// Tests that cannot be computed (too few values, constant data) return p_value = NaN.
+//
 // Shapiro-Wilk normality test (Royston AS R94 approximation, valid for 3 <= n <= 5000).
 // Returns TestResult with statistic = W, p_value = p.
 [[nodiscard]] TestResult shapiro_wilk_test(const std::vector<double>& x);
@@ -99,7 +101,7 @@ struct DixonQResult {
 // Grubbs' single-outlier test (two-sided, exact t-distribution relation).
 [[nodiscard]] GrubbsResult grubbs_outlier_test(const std::vector<double>& x);
 
-// Dixon's Q (r10) single-outlier test (two-sided; exact for n = 3, Rorabacher table for 4 <= n <= 30).
+// Dixon's Q (r10) single-outlier test (two-sided; exact for n = 3, Rorabacher table for 4 <= n <= 30; p = NaN for n > 30).
 [[nodiscard]] DixonQResult dixon_q_test(const std::vector<double>& x);
 
 }  // namespace st::math

@@ -2,6 +2,7 @@ st_add_library(proc_doe
     SOURCES
         src/doe_common.cpp
         src/doe_designs.cpp
+        src/doe_optimal.cpp
         src/doe_analysis.cpp
         src/doe_procedures.cpp
         src/doe_register.cpp

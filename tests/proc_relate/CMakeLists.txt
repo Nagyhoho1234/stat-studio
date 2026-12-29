@@ -1,6 +1,9 @@
 st_add_catch2_test(proc_relate_tests
     SOURCES
         test_relate.cpp
+        test_relate_glm.cpp
+        test_relate_multivar.cpp
+        test_relate_regression.cpp
     DEPS
         proc_relate
     LABELS

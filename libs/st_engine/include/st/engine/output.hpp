@@ -78,6 +78,7 @@ struct PlotSeries {
     double marker_size{5.0};
     bool show_markers{true};
     bool show_line{false};
+    bool stacked{false};        // bars / areas stack on the preceding stacked series
 };
 
 struct ReferenceLine {
@@ -121,12 +122,22 @@ struct SavedColumn {
     st::model::Column column;
 };
 
+// A finished picture, e.g. a plot written by a user script. The bytes are untrusted: decode them
+// with an image library, and embed SVG only as an <img> data URI, never as inline markup.
+struct ImageOutput {
+    std::string key;
+    std::string title;
+    std::string mime;  // "image/png" or "image/svg+xml"
+    std::string bytes;
+};
+
 struct ProcedureOutput {
     std::string procedure_id;
     std::string title;
     std::string analysis_summary;
     std::vector<TableOutput> tables;
     std::vector<PlotSpec> plots;
+    std::vector<ImageOutput> images;
     std::vector<SavedColumn> saveable_columns;
     std::vector<std::string> warnings;
     std::map<std::string, double> scalars;  // Key headline metrics for Dashboard / alerts / tests

@@ -1,12 +1,10 @@
 #include "spc_common.hpp"
 
-#include "st/math/linalg.hpp"
-
 #include <cmath>
 #include <map>
 #include <random>
 #include <set>
-#include <unordered_map>
+#include <tuple>
 
 namespace st::proc::spc {
 
@@ -32,37 +30,119 @@ struct GageData {
     bool balanced{true};
 };
 
-Result<GageData> extract_gage_data(const DataBook& db, const ProcedureRequest& req, bool require_operator = true) {
-    auto m_res = require_column(db, req, "Measurement");
-    if (!m_res) m_res = require_column(db, req, "Data");
-    if (!m_res) return m_res.error();
-    auto p_res = require_column(db, req, "Part");
-    if (!p_res) return p_res.error();
+// One measurement with its part and operator.
+struct GageReading {
+    size_t row;
+    std::string part;
+    std::string op;
+    double value;
+};
 
-    const std::string op_name = req.input_str("Operator");
-    const st::model::Column* op_col = op_name.empty() ? nullptr : db.resolve_column(op_name);
-    if (require_operator && !op_col) {
-        return st::core::make_error(ErrorCode::InvalidArgument, "Missing required Operator column.");
+// Appraiser name from the columns that hold their trials: "A_1", "A_2" give "A".
+std::string appraiser_name(const std::vector<std::string>& columns) {
+    std::string name = columns.front();
+    if (columns.size() == 1) return name;
+    for (const auto& c : columns) {
+        size_t same = 0;
+        while (same < std::min(name.size(), c.size()) && name[same] == c[same]) ++same;
+        name.resize(same);
+    }
+    while (!name.empty() && std::string(" _-.:#").find(name.back()) != std::string::npos) name.pop_back();
+    return name;
+}
+
+// Reads either layout: one Measurement column with Part and Operator code columns, or one row
+// per part with several Measurement columns, equal consecutive groups of which belong to the
+// same appraiser (option Operators).
+Result<std::vector<GageReading>> read_gage_study(const DataBook& db, const ProcedureRequest& req) {
+    OptionReader opt(req);
+    const int n_ops = opt.integer("Operators", 0, 0, 100);
+    if (opt.failed()) return opt.error();
+    const std::string key = req.input_str("Measurement").empty() ? "Data" : "Measurement";
+    const auto names = req.input_list(key);
+    std::vector<GageReading> out;
+
+    if (names.size() <= 1) {
+        if (n_ops > 0) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The number of operators applies to data with one row per part and several measurement columns.");
+        }
+        auto m_res = require_column(db, req, key);
+        if (!m_res) return m_res.error();
+        auto p_res = require_column(db, req, "Part");
+        if (!p_res) return p_res.error();
+        auto o_res = require_column(db, req, "Operator");
+        if (!o_res) return o_res.error();
+        const size_t nrows = std::min({(*m_res)->size(), (*p_res)->size(), (*o_res)->size()});
+        for (size_t i = 0; i < nrows; ++i) {
+            if (req.is_row_excluded(i) || (*p_res)->is_missing(i) || (*o_res)->is_missing(i)) continue;
+            const double y = (*m_res)->as_double(i);
+            if (st::core::is_finite_data(y)) out.push_back({i, (*p_res)->as_string(i), (*o_res)->as_string(i), y});
+        }
+        return out;
     }
 
-    GageData gd;
-    const size_t nrows = op_col
-        ? std::min({(*m_res)->size(), (*p_res)->size(), op_col->size()})
-        : std::min((*m_res)->size(), (*p_res)->size());
-    std::set<std::string> pset, oset;
+    if (!req.input_str("Operator").empty()) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "With one row per part the operators follow from the measurement columns; leave the Operator column blank.");
+    }
+    if (n_ops < 1 || names.size() % static_cast<size_t>(n_ops) != 0) {
+        return st::core::make_error(ErrorCode::InvalidArgument,
+            "With one row per part, set Operators to the number of appraisers; it must divide the number of measurement columns (" +
+            std::to_string(names.size()) + ").");
+    }
+    auto p_res = optional_column(db, req, "Part");
+    if (!p_res) return p_res.error();
+    const auto* part_col = *p_res;
+    const size_t trials = names.size() / static_cast<size_t>(n_ops);
+    std::vector<const st::model::Column*> cols;
+    size_t nrows = 0;
+    for (const auto& name : names) {
+        const auto* c = db.resolve_column(name);
+        if (!c) return st::core::make_error(ErrorCode::InvalidArgument, "Column not found: " + name);
+        cols.push_back(c);
+        nrows = std::max(nrows, c->size());
+    }
+    std::vector<std::string> ops;
+    for (size_t j = 0; j < names.size(); j += trials) {
+        const auto first = names.begin() + static_cast<std::ptrdiff_t>(j);
+        ops.push_back(appraiser_name({first, first + static_cast<std::ptrdiff_t>(trials)}));
+    }
+    std::set<std::string> distinct(ops.begin(), ops.end());
+    if (distinct.size() != ops.size() || distinct.count("") > 0) {
+        for (size_t o = 0; o < ops.size(); ++o) ops[o] = std::to_string(o + 1);
+    }
     for (size_t i = 0; i < nrows; ++i) {
         if (req.is_row_excluded(i)) continue;
-        const double y = (*m_res)->as_double(i);
-        if (!st::core::is_finite_data(y) || (*p_res)->is_missing(i)) continue;
-        if (op_col && op_col->is_missing(i)) continue;
-        const std::string p = (*p_res)->as_string(i);
-        const std::string o = op_col ? op_col->as_string(i) : "Op1";
-        gd.parts.push_back(p);
-        gd.operators.push_back(o);
-        gd.values.push_back(y);
-        gd.cells[{p, o}].push_back(y);
-        pset.insert(p);
-        oset.insert(o);
+        if (part_col && (i >= part_col->size() || part_col->is_missing(i))) continue;
+        const std::string part = part_col ? part_col->as_string(i) : std::to_string(i + 1);
+        for (size_t j = 0; j < cols.size(); ++j) {
+            const double y = i < cols[j]->size() ? cols[j]->as_double(i) : std::numeric_limits<double>::quiet_NaN();
+            if (st::core::is_finite_data(y)) out.push_back({i, part, ops[j / trials], y});
+        }
+    }
+    return out;
+}
+
+OptionSpec operators_option() {
+    return {"Operators", "Number of Operators (one row per part)", OptionKind::Int, 0, 0.0, 100.0, true, {},
+            "Only for data with one row per part: the number of appraisers. Consecutive measurement columns in equal groups "
+            "belong to the same appraiser. 0 when the data have Part and Operator columns."};
+}
+
+Result<GageData> extract_gage_data(const DataBook& db, const ProcedureRequest& req) {
+    auto readings = read_gage_study(db, req);
+    if (!readings) return readings.error();
+
+    GageData gd;
+    std::set<std::string> pset, oset;
+    for (const auto& r : *readings) {
+        gd.parts.push_back(r.part);
+        gd.operators.push_back(r.op);
+        gd.values.push_back(r.value);
+        gd.cells[{r.part, r.op}].push_back(r.value);
+        pset.insert(r.part);
+        oset.insert(r.op);
     }
     gd.unique_parts.assign(pset.begin(), pset.end());
     gd.unique_ops.assign(oset.begin(), oset.end());
@@ -85,7 +165,72 @@ Result<GageData> extract_gage_data(const DataBook& db, const ProcedureRequest& r
     return gd;
 }
 
-ProcedureOutput make_grr_output(
+// The ANOVA and range methods need the same number of trials in every part x operator cell.
+std::optional<st::core::Error> require_balanced(const GageData& gd, const std::string& advice) {
+    if (gd.b < 2) {
+        return st::core::make_error(ErrorCode::InsufficientData,
+                                    "Need at least 2 operators to estimate reproducibility.");
+    }
+    if (gd.balanced) return std::nullopt;
+    std::string cells;
+    int listed = 0;
+    for (const auto& p : gd.unique_parts) {
+        for (const auto& o : gd.unique_ops) {
+            const auto it = gd.cells.find({p, o});
+            const size_t n = it == gd.cells.end() ? 0 : it->second.size();
+            if (n == gd.r_max) continue;
+            if (++listed <= 5) {
+                cells += (cells.empty() ? "" : ", ");
+                cells += "part " + p + " / operator " + o + " has " + std::to_string(n);
+            }
+        }
+    }
+    if (listed > 5) cells += ", and " + std::to_string(listed - 5) + " more cells";
+    return st::core::make_error(ErrorCode::InvalidArgument,
+        "This method needs the same number of trials in every part x operator cell. Expected " +
+        std::to_string(gd.r_max) + ", but " + cells + "." + advice);
+}
+
+// Sums of squares below this are rounding noise of the measured values.
+double noise_floor(const std::vector<double>& values) {
+    double magnitude = 0.0;
+    for (double v : values) magnitude = std::max(magnitude, std::abs(v));
+    return 1e-28 * static_cast<double>(values.size()) * magnitude * magnitude;
+}
+
+// d2* of Duncan (1986) for the average of t ranges of s values each, by the approximation
+// the specification gives: d2* = d2 (1 + 1/(4v)), v = 1 / (-2 + 2 sqrt(1 + 2 (d3/d2)^2 / t)).
+double d2_star(size_t s, size_t t) {
+    const int size = static_cast<int>(s);
+    const double cv = const_d3(size) / const_d2(size);
+    const double inv_v = -2.0 + 2.0 * std::sqrt(1.0 + 2.0 * cv * cv / static_cast<double>(t));
+    return const_d2(size) * (1.0 + 0.25 * inv_v);
+}
+
+struct FTest {
+    double ms{0.0};
+    CellValue f{std::monostate{}};
+    CellValue p{std::monostate{}};
+    std::optional<double> p_value;
+};
+
+// F ratio with its upper tail. A zero denominator gives F = infinity and p = 0; 0/0 is not computable.
+FTest f_test(double ms, double df, double ms_den, double df_den) {
+    FTest t;
+    t.ms = ms;
+    if (!(df > 0.0) || !(df_den > 0.0) || (ms == 0.0 && ms_den == 0.0)) return t;
+    if (ms_den == 0.0) {
+        t.f = std::numeric_limits<double>::infinity();
+        t.p_value = 0.0;
+    } else {
+        t.f = ms / ms_den;
+        t.p_value = ms == 0.0 ? 1.0 : st::math::f_sf(ms / ms_den, df, df_den);
+    }
+    t.p = *t.p_value;
+    return t;
+}
+
+Result<ProcedureOutput> make_grr_output(
     const std::string& id,
     const std::string& title,
     double var_ev, double var_av, double var_int, double var_pv,
@@ -99,15 +244,21 @@ ProcedureOutput make_grr_output(
     const double var_op_total = var_av + var_int;
     const double var_grr = var_ev + var_op_total;
     const double var_tv = var_grr + var_pv;
+    if (!(var_tv > 0.0)) {
+        return st::core::make_error(ErrorCode::InsufficientData,
+            "The measurements show no variation, so the measurement system cannot be assessed.");
+    }
 
     const double sd_ev = std::sqrt(var_ev);
     const double sd_av = std::sqrt(var_av);
     const double sd_int = std::sqrt(var_int);
     const double sd_grr = std::sqrt(var_grr);
     const double sd_pv = std::sqrt(var_pv);
-    const double sd_tv = std::sqrt(std::max(1e-18, var_tv));
+    const double sd_tv = std::sqrt(var_tv);
 
-    const int ndc = (sd_grr > 0.0) ? std::max(1, static_cast<int>(std::floor(1.41 * sd_pv / sd_grr))) : 999;
+    // Not computable without measurement variation.
+    const std::optional<double> ndc =
+        (sd_grr > 0.0) ? std::optional<double>(std::max(1.0, std::floor(1.41 * sd_pv / sd_grr))) : std::nullopt;
 
     TableOutput vt;
     vt.key = "components";
@@ -145,10 +296,16 @@ ProcedureOutput make_grr_output(
     out.scalars["pct_study_var_grr"] = pct_grr_sv;
     if (std::isfinite(pct_grr_tol)) out.scalars["pct_tol_grr"] = pct_grr_tol;
     out.scalars["pct_contrib_grr"] = (var_tv > 0.0) ? 100.0 * var_grr / var_tv : 0.0;
-    out.scalars["ndc"] = static_cast<double>(ndc);
+    if (ndc) {
+        out.scalars["ndc"] = *ndc;
+        vt.footnotes.push_back("Number of distinct categories (ndc): " + fmt_num(*ndc, 6));
+    } else {
+        out.warnings.push_back("Repeated measurements are identical. The gage resolution may be too coarse to show "
+                               "measurement error, and the number of distinct categories is not computable.");
+    }
     out.alert_status = (pct_grr_sv > 30.0) ? "alert" : (pct_grr_sv > 10.0 ? "warning" : "ok");
     out.analysis_summary = title + ": %StudyVar(GRR) = " + fmt_num(pct_grr_sv) + "%, ndc = " +
-                           std::to_string(ndc) + " (" +
+                           (ndc ? fmt_num(*ndc, 6) : std::string("not computable")) + " (" +
                            std::string(pct_grr_sv <= 10.0 ? "Acceptable" : (pct_grr_sv <= 30.0 ? "Marginal" : "Unacceptable")) + ").";
     vt.summary_text = out.analysis_summary;
     for (auto& t : extra_tables) out.tables.push_back(std::move(t));
@@ -209,11 +366,13 @@ public:
 
     Result<ProcedureOutput> run(const DataBook&, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        const int parts = std::clamp(req.option_int("Parts", 10), 2, 50);
-        const int ops = std::clamp(req.option_int("Operators", 3), 1, 10);
-        const int reps = std::clamp(req.option_int("Replicates", 2), 1, 10);
-        const bool randomize = req.option_bool("Randomize", true);
-        const uint32_t seed = static_cast<uint32_t>(std::max(0, req.option_int("Seed", 42)));
+        OptionReader opt(req);
+        const int parts = opt.integer("Parts", 10, 2, 50);
+        const int ops = opt.integer("Operators", 3, 1, 10);
+        const int reps = opt.integer("Replicates", 2, 1, 10);
+        const bool randomize = opt.flag("Randomize", true);
+        const uint32_t seed = static_cast<uint32_t>(opt.integer("Seed", 42, 0, 1000000));
+        if (opt.failed()) return opt.error();
 
         std::mt19937 rng(seed);
         struct Trial { int rep; int op; int part; };
@@ -277,14 +436,15 @@ public:
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Measurement", "Measurement Column", InputKind::NumericColumn, true, "Measured values.", ""},
-            {"Part", "Part Column", InputKind::AnyColumn, true, "Part identifiers.", ""},
-            {"Operator", "Operator Column", InputKind::AnyColumn, true, "Operator/appraiser identifiers.", ""}
+            {"Measurement", "Measurement Column(s)", InputKind::NumericColumnList, true, "Measured values. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part identifiers. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator/appraiser identifiers. Leave blank with one row per part.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
+            operators_option(),
             {"StudyVarMult", "Study Variation Multiplier", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."},
             {"Tolerance", "Tolerance (USL - LSL, optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."},
             {"AlphaInteraction", "Interaction Alpha to Pool", OptionKind::Double, 0.05, 0.001, 0.5, true, {}, "Pools interaction into error if p > alpha."}
@@ -301,102 +461,81 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req, true);
+        auto gd_res = extract_gage_data(db, req);
         if (!gd_res) return gd_res.error();
         const auto& gd = *gd_res;
-        if (gd.b < 2 || gd.r_min < 1) {
-            return st::core::make_error(ErrorCode::InsufficientData, "Need at least 2 parts, 2 operators, and 1 observation per cell.");
-        }
+        if (const auto err = require_balanced(gd, " Use the GLM method for unbalanced data.")) return *err;
 
-        const double k_mult = req.option_double("StudyVarMult", 6.0);
-        const auto tol = opt_double_if_present(req, "Tolerance");
-        const double alpha_int = req.option_double("AlphaInteraction", 0.05);
+        OptionReader opt(req);
+        const double k_mult = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
+        const auto tol = opt.optional_positive("Tolerance");
+        const double alpha_int = opt.number("AlphaInteraction", 0.05, 0.001, 0.5);
+        if (opt.failed()) return opt.error();
 
         const double N = static_cast<double>(gd.values.size());
         const double da = static_cast<double>(gd.a);
         const double db_op = static_cast<double>(gd.b);
-        const double dr = N / (da * db_op);
+        const double dr = static_cast<double>(gd.r_min);
 
-        double grand_sum = 0.0;
-        std::map<std::string, double> p_sum, o_sum;
-        std::map<std::string, size_t> p_cnt, o_cnt;
+        const double g_mean = st::math::compute_summary_stats(gd.values).mean;
+        std::map<std::string, double> p_mean, o_mean;
         for (size_t i = 0; i < gd.values.size(); ++i) {
-            grand_sum += gd.values[i];
-            p_sum[gd.parts[i]] += gd.values[i];
-            o_sum[gd.operators[i]] += gd.values[i];
-            ++p_cnt[gd.parts[i]];
-            ++o_cnt[gd.operators[i]];
+            p_mean[gd.parts[i]] += (gd.values[i] - g_mean) / (db_op * dr);
+            o_mean[gd.operators[i]] += (gd.values[i] - g_mean) / (da * dr);
         }
-        const double g_mean = grand_sum / N;
+        const double noise = noise_floor(gd.values);
+        const auto clean = [&](double ss) { return ss <= noise ? 0.0 : ss; };
 
-        double ss_part = 0.0, ss_op = 0.0, ss_err = 0.0, ss_tot = 0.0, ss_cell = 0.0;
-        for (const auto& p : gd.unique_parts) {
-            const double diff = p_sum[p] / static_cast<double>(p_cnt[p]) - g_mean;
-            ss_part += static_cast<double>(p_cnt[p]) * diff * diff;
+        // Effects are deviations from the grand mean.
+        double ss_part = 0.0, ss_op = 0.0, ss_int = 0.0, ss_err = 0.0;
+        for (const auto& [p, m] : p_mean) ss_part += db_op * dr * m * m;
+        for (const auto& [o, m] : o_mean) ss_op += da * dr * m * m;
+        for (const auto& [key, vals] : gd.cells) {
+            const double cmean = st::math::compute_summary_stats(vals).mean;
+            const double effect = (cmean - g_mean) - p_mean[key.first] - o_mean[key.second];
+            ss_int += dr * effect * effect;
+            for (double v : vals) ss_err += (v - cmean) * (v - cmean);
         }
-        for (const auto& o : gd.unique_ops) {
-            const double diff = o_sum[o] / static_cast<double>(o_cnt[o]) - g_mean;
-            ss_op += static_cast<double>(o_cnt[o]) * diff * diff;
-        }
-        for (const auto& cell_entry : gd.cells) {
-            const auto& vals = cell_entry.second;
-            double csum = 0.0;
-            for (double v : vals) csum += v;
-            const double cmean = csum / static_cast<double>(vals.size());
-            ss_cell += static_cast<double>(vals.size()) * (cmean - g_mean) * (cmean - g_mean);
-            for (double v : vals) {
-                ss_err += (v - cmean) * (v - cmean);
-                ss_tot += (v - g_mean) * (v - g_mean);
-            }
-        }
-        const double ss_int = std::max(0.0, ss_cell - ss_part - ss_op);
+        ss_part = clean(ss_part);
+        ss_op = clean(ss_op);
+        ss_int = clean(ss_int);
+        ss_err = clean(ss_err);
         const double df_part = da - 1.0;
         const double df_op = db_op - 1.0;
-        const double df_int = (da - 1.0) * (db_op - 1.0);
-        const double df_err = std::max(0.0, N - da * db_op);
+        const double df_int = df_part * df_op;
+        const double df_err = N - da * db_op;
+        const double ms_err = (df_err > 0.0) ? ss_err / df_err : 0.0;
 
-        const double ms_part = ss_part / df_part;
-        const double ms_op = ss_op / df_op;
-        const double ms_int = (df_int > 0.0) ? ss_int / df_int : 0.0;
-        const double ms_err = (df_err > 0.0) ? ss_err / df_err : ms_int;
+        const FTest t_int = f_test(ss_int / df_int, df_int, ms_err, df_err);
+        // Without replicates the interaction is the only estimate of repeatability.
+        const bool pool_int = !t_int.p_value || *t_int.p_value > alpha_int;
+        const double ms_den = pool_int ? (ss_err + ss_int) / (df_err + df_int) : t_int.ms;
+        const double df_den = pool_int ? df_err + df_int : df_int;
+        const FTest t_part = f_test(ss_part / df_part, df_part, ms_den, df_den);
+        const FTest t_op = f_test(ss_op / df_op, df_op, ms_den, df_den);
 
-        double f_int = (ms_err > 0.0 && df_err > 0.0) ? ms_int / ms_err : 0.0;
-        double p_int = (df_err > 0.0 && df_int > 0.0 && f_int > 0.0) ? (1.0 - st::math::f_cdf(f_int, df_int, df_err)) : 1.0;
-        const bool pool_int = (df_err > 0.0 && p_int > alpha_int);
-
-        double var_ev = 0.0, var_int = 0.0, var_av = 0.0, var_pv = 0.0;
-        double f_part = 0.0, f_op = 0.0, p_part = 1.0, p_op = 1.0;
-        if (pool_int || df_err <= 0.0) {
-            const double ms_rep_pool = (ss_err + ss_int) / std::max(1.0, df_err + df_int);
-            var_ev = ms_rep_pool;
-            var_int = 0.0;
-            var_av = std::max(0.0, (ms_op - ms_rep_pool) / (da * dr));
-            var_pv = std::max(0.0, (ms_part - ms_rep_pool) / (db_op * dr));
-            f_part = ms_part / std::max(1e-18, ms_rep_pool);
-            f_op = ms_op / std::max(1e-18, ms_rep_pool);
-            p_part = 1.0 - st::math::f_cdf(f_part, df_part, df_err + df_int);
-            p_op = 1.0 - st::math::f_cdf(f_op, df_op, df_err + df_int);
-        } else {
-            var_ev = ms_err;
-            var_int = std::max(0.0, (ms_int - ms_err) / dr);
-            var_av = std::max(0.0, (ms_op - ms_int) / (da * dr));
-            var_pv = std::max(0.0, (ms_part - ms_int) / (db_op * dr));
-            f_part = ms_part / std::max(1e-18, ms_int);
-            f_op = ms_op / std::max(1e-18, ms_int);
-            p_part = 1.0 - st::math::f_cdf(f_part, df_part, df_int);
-            p_op = 1.0 - st::math::f_cdf(f_op, df_op, df_int);
-        }
+        const double var_ev = pool_int ? ms_den : ms_err;
+        const double var_int = pool_int ? 0.0 : (t_int.ms - ms_err) / dr;
+        const double var_av = (t_op.ms - ms_den) / (da * dr);
+        const double var_pv = (t_part.ms - ms_den) / (db_op * dr);
 
         TableOutput anova;
         anova.key = "anova";
         anova.title = "Two-Way ANOVA Table";
         anova.headers = {"Source", "DF", "SS", "MS", "F", "p-value"};
-        anova.rows.push_back({"Part", static_cast<int64_t>(df_part), ss_part, ms_part, f_part, p_part});
-        anova.rows.push_back({"Operator", static_cast<int64_t>(df_op), ss_op, ms_op, f_op, p_op});
-        anova.rows.push_back({"Part x Operator", static_cast<int64_t>(df_int), ss_int, ms_int, f_int, p_int});
-        anova.rows.push_back({"Repeatability (Error)", static_cast<int64_t>(df_err), ss_err, ms_err, std::monostate{}, std::monostate{}});
-        anova.rows.push_back({"Total", static_cast<int64_t>(N - 1.0), ss_tot, std::monostate{}, std::monostate{}, std::monostate{}});
-        if (pool_int) anova.footnotes.push_back("Part x Operator interaction pooled into error term (p > " + fmt_num(alpha_int, 3) + ").");
+        anova.rows.push_back({"Part", static_cast<int64_t>(df_part), ss_part, t_part.ms, t_part.f, t_part.p});
+        anova.rows.push_back({"Operator", static_cast<int64_t>(df_op), ss_op, t_op.ms, t_op.f, t_op.p});
+        anova.rows.push_back({"Part x Operator", static_cast<int64_t>(df_int), ss_int, t_int.ms, t_int.f, t_int.p});
+        anova.rows.push_back({"Repeatability (Error)", static_cast<int64_t>(df_err), ss_err,
+                              df_err > 0.0 ? CellValue{ms_err} : CellValue{std::monostate{}}, std::monostate{}, std::monostate{}});
+        anova.rows.push_back({"Total", static_cast<int64_t>(N - 1.0), ss_part + ss_op + ss_int + ss_err,
+                              std::monostate{}, std::monostate{}, std::monostate{}});
+        if (df_err <= 0.0) {
+            anova.footnotes.push_back("There is one trial per cell, so repeatability is estimated from the "
+                                      "Part x Operator interaction and the two cannot be separated.");
+        } else if (pool_int) {
+            anova.footnotes.push_back("Part x Operator interaction pooled into error term (p > " + fmt_num(alpha_int, 3) + ").");
+        }
 
         return make_grr_output("GAGE_ANOVA", "Gage R&R (ANOVA Method)", var_ev, var_av, var_int, var_pv,
                                k_mult, tol, {std::move(anova)});
@@ -421,14 +560,15 @@ public:
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Measurement", "Measurement Column", InputKind::NumericColumn, true, "Measured values.", ""},
-            {"Part", "Part Column", InputKind::AnyColumn, true, "Part IDs.", ""},
-            {"Operator", "Operator Column", InputKind::AnyColumn, true, "Operator IDs.", ""}
+            {"Measurement", "Measurement Column(s)", InputKind::NumericColumnList, true, "Measured values. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator IDs. Leave blank with one row per part.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
+            operators_option(),
             {"StudyVarMult", "Study Variation Multiplier", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."},
             {"Tolerance", "Tolerance (USL - LSL, optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."}
         };
@@ -443,56 +583,42 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req, true);
+        auto gd_res = extract_gage_data(db, req);
         if (!gd_res) return gd_res.error();
         const auto& gd = *gd_res;
-        const double k_mult = req.option_double("StudyVarMult", 6.0);
-        const auto tol = opt_double_if_present(req, "Tolerance");
+        OptionReader opt(req);
+        const double k_mult = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
+        const auto tol = opt.optional_positive("Tolerance");
+        if (opt.failed()) return opt.error();
 
-        // R-bar bar (average range across all Part x Operator cells)
+        if (const auto err = require_balanced(gd, " Use the GLM method for unbalanced data.")) return *err;
+        const size_t r = gd.r_min;
+        if (r < 2) {
+            return st::core::make_error(ErrorCode::InsufficientData,
+                "Need at least 2 trials per part and operator to estimate repeatability.");
+        }
+
+        // Repeatability from the average range of the part x operator cells.
         double r_sum = 0.0;
-        int cell_cnt = 0;
-        double trials_sum = 0.0;
-        for (const auto& cell_entry : gd.cells) {
-            const auto& vals = cell_entry.second;
-            if (vals.size() >= 2) {
-                auto ss = st::math::compute_summary_stats(vals);
-                r_sum += ss.range;
-                trials_sum += static_cast<double>(vals.size());
-                ++cell_cnt;
-            }
-        }
-        const double r_bar_bar = (cell_cnt > 0) ? r_sum / static_cast<double>(cell_cnt) : 0.0;
-        const int avg_r = std::max(2, static_cast<int>(std::llround(cell_cnt > 0 ? trials_sum / cell_cnt : 2.0)));
-        const double ev = r_bar_bar / const_d2(avg_r);
+        for (const auto& entry : gd.cells) r_sum += st::math::compute_summary_stats(entry.second).range;
+        const double cells = static_cast<double>(gd.a * gd.b);
+        const double ev = r_sum / cells / d2_star(r, gd.a * gd.b);
 
-        // X_diff (range of operator means)
-        std::vector<double> op_means;
-        for (const auto& o : gd.unique_ops) {
-            double s = 0.0;
-            size_t c = 0;
-            for (size_t i = 0; i < gd.values.size(); ++i) {
-                if (gd.operators[i] == o) { s += gd.values[i]; ++c; }
+        // Range of the averages taken over one factor.
+        const auto range_of_means = [&](const std::vector<std::string>& levels, const std::vector<std::string>& codes) {
+            std::map<std::string, double> sums;
+            for (size_t i = 0; i < codes.size(); ++i) sums[codes[i]] += gd.values[i];
+            const double n = static_cast<double>(gd.values.size() / levels.size());
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (const auto& entry : sums) {
+                lo = std::min(lo, entry.second / n);
+                hi = std::max(hi, entry.second / n);
             }
-            if (c > 0) op_means.push_back(s / static_cast<double>(c));
-        }
-        const double x_diff = (op_means.size() >= 2) ? st::math::compute_summary_stats(op_means).range : 0.0;
-        const double k2 = 1.0 / const_d2(std::max(2, static_cast<int>(gd.b)));
-        const double av2 = (x_diff * k2) * (x_diff * k2) - (ev * ev) / (static_cast<double>(gd.a) * static_cast<double>(avg_r));
-
-        // Rp (range of part means)
-        std::vector<double> part_means;
-        for (const auto& p : gd.unique_parts) {
-            double s = 0.0;
-            size_t c = 0;
-            for (size_t i = 0; i < gd.values.size(); ++i) {
-                if (gd.parts[i] == p) { s += gd.values[i]; ++c; }
-            }
-            if (c > 0) part_means.push_back(s / static_cast<double>(c));
-        }
-        const double rp = st::math::compute_summary_stats(part_means).range;
-        const double k3 = 1.0 / const_d2(std::max(2, static_cast<int>(gd.a)));
-        const double pv = rp * k3;
+            return hi - lo;
+        };
+        const double av = range_of_means(gd.unique_ops, gd.operators) / d2_star(gd.b, 1);
+        const double av2 = av * av - ev * ev / static_cast<double>(gd.a * r);
+        const double pv = range_of_means(gd.unique_parts, gd.parts) / d2_star(gd.a, 1);
 
         return make_grr_output("GAGE_AVGRANGE", "Gage R&R (Average and Range)",
                                ev * ev, std::max(0.0, av2), 0.0, pv * pv, k_mult, tol);
@@ -517,14 +643,15 @@ public:
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Measurement", "Measurement Column", InputKind::NumericColumn, true, "Measured values.", ""},
-            {"Part", "Part Column", InputKind::AnyColumn, true, "Part IDs.", ""},
-            {"Operator", "Operator Column", InputKind::AnyColumn, true, "Operator IDs.", ""}
+            {"Measurement", "Measurement Column(s)", InputKind::NumericColumnList, true, "Measured values. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator IDs. Leave blank with one row per part.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
+            operators_option(),
             {"StudyVarMult", "Study Variation Multiplier", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."},
             {"Tolerance", "Tolerance (optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."}
         };
@@ -537,30 +664,31 @@ public:
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req, true);
+        auto gd_res = extract_gage_data(db, req);
         if (!gd_res) return gd_res.error();
         const auto& gd = *gd_res;
-        const double k_mult = req.option_double("StudyVarMult", 6.0);
-        const auto tol = opt_double_if_present(req, "Tolerance");
+        OptionReader opt(req);
+        const double k_mult = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
+        const auto tol = opt.optional_positive("Tolerance");
+        if (opt.failed()) return opt.error();
 
-        double r_sum = 0.0;
-        int cnt = 0;
-        std::vector<double> part_means;
-        for (const auto& p : gd.unique_parts) {
-            std::vector<double> vals;
-            for (size_t i = 0; i < gd.values.size(); ++i) {
-                if (gd.parts[i] == p) vals.push_back(gd.values[i]);
-            }
-            if (vals.size() >= 2) {
-                const auto ss = st::math::compute_summary_stats(vals);
-                r_sum += ss.range;
-                part_means.push_back(ss.mean);
-                ++cnt;
-            }
+        if (const auto err = require_balanced(gd, "")) return *err;
+        if (gd.r_min != 1) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The range method needs exactly one measurement of each part by each operator. "
+                "Use the average and range or the ANOVA method for repeated trials.");
         }
-        if (cnt == 0) return st::core::make_error(ErrorCode::InsufficientData, "Need at least 2 readings per part.");
-        const double r_bar = r_sum / static_cast<double>(cnt);
-        const double sd_grr = r_bar / const_d2(std::max(2, static_cast<int>(gd.b)));
+        double r_sum = 0.0;
+        for (const auto& p : gd.unique_parts) {
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (const auto& o : gd.unique_ops) {
+                const double v = gd.cells.at({p, o}).front();
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            r_sum += hi - lo;
+        }
+        const double sd_grr = r_sum / static_cast<double>(gd.a) / d2_star(gd.b, gd.a);
         const double sd_tv = st::math::compute_summary_stats(gd.values).stddev;
         const double var_pv = std::max(0.0, sd_tv * sd_tv - sd_grr * sd_grr);
 
@@ -578,7 +706,7 @@ public:
         return {
             "GAGE_GLM", "Gage R&R (GLM Method)",
             "SPC/Gage Studies/Gage R&R (GLM)", "SPC",
-            "Gage R&R variance components via General Linear Model (REML/Method-of-Moments) handling unbalanced designs.",
+            "Gage R&R variance components from a general linear model (Henderson method 3), for balanced and unbalanced studies.",
             "Gage Studies - GLM Method.md",
             {"spc", "gage", "grr", "glm", "unbalanced"},
             {"GRR_GLM"}
@@ -587,87 +715,157 @@ public:
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Measurement", "Measurement Column", InputKind::NumericColumn, true, "Measured values.", ""},
-            {"Part", "Part Column", InputKind::AnyColumn, true, "Part IDs.", ""},
-            {"Operator", "Operator Column", InputKind::AnyColumn, true, "Operator IDs.", ""}
+            {"Measurement", "Measurement Column(s)", InputKind::NumericColumnList, true, "Measured values. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator IDs. Leave blank with one row per part.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
+            operators_option(),
             {"StudyVarMult", "Study Variation Multiplier", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."},
-            {"Tolerance", "Tolerance (optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."}
+            {"Tolerance", "Tolerance (optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Optional tolerance width."},
+            {"IncludeInteraction", "Include Part x Operator Interaction", OptionKind::Bool, false, 0.0, 0.0, false, {},
+             "Estimates the interaction separately; needs repeated trials."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
-        return {{"components", "Variance Components", OutputKind::Table, true, {}},
+        return {{"anova", "ANOVA Table", OutputKind::Table, true, {}},
+                {"components", "Variance Components", OutputKind::Table, true, {}},
                 {"plot", "Study Variation Chart", OutputKind::Plot, true, {}}};
     }
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req, true);
+        auto gd_res = extract_gage_data(db, req);
         if (!gd_res) return gd_res.error();
         const auto& gd = *gd_res;
-        const double k_mult = req.option_double("StudyVarMult", 6.0);
-        const auto tol = opt_double_if_present(req, "Tolerance");
+        OptionReader opt(req);
+        const double k_mult = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
+        const auto tol = opt.optional_positive("Tolerance");
+        const bool interaction = opt.flag("IncludeInteraction", false);
+        if (opt.failed()) return opt.error();
 
-        // Fit additive fixed-effect GLM y = mu + alpha_i + beta_j + eps using dummy coding
-        const size_t n = gd.values.size();
-        const size_t p_cols = 1 + (gd.a > 1 ? gd.a - 1 : 0) + (gd.b > 1 ? gd.b - 1 : 0);
-        if (n <= p_cols) return st::core::make_error(ErrorCode::InsufficientData, "Insufficient observations for GLM.");
-
-        std::unordered_map<std::string, size_t> p_idx, o_idx;
-        for (size_t i = 0; i < gd.unique_parts.size(); ++i) p_idx[gd.unique_parts[i]] = i;
-        for (size_t i = 0; i < gd.unique_ops.size(); ++i) o_idx[gd.unique_ops[i]] = i;
-
-        Eigen::MatrixXd X = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(p_cols));
-        Eigen::VectorXd y(static_cast<Eigen::Index>(n));
-        for (size_t i = 0; i < n; ++i) {
-            const Eigen::Index r = static_cast<Eigen::Index>(i);
-            X(r, 0) = 1.0;
-            const size_t pi = p_idx[gd.parts[i]];
-            if (pi > 0) X(r, static_cast<Eigen::Index>(pi)) = 1.0;
-            const size_t oi = o_idx[gd.operators[i]];
-            if (oi > 0) X(r, static_cast<Eigen::Index>(gd.a + oi - 1)) = 1.0;
-            y(r) = gd.values[i];
+        if (gd.b < 2) {
+            return st::core::make_error(ErrorCode::InsufficientData, "Need at least 2 operators to estimate reproducibility.");
         }
-        auto ols = st::math::fit_ols(X, y, true);
-        if (!ols) return ols.error();
 
-        // Residual variance estimates EV
-        const double var_ev = ols->mse;
-
-        // Compute Type I/III sequential SS for Part (given Op) and Op (given Part)
-        Eigen::MatrixXd X_op = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(1 + (gd.b > 1 ? gd.b - 1 : 0)));
-        Eigen::MatrixXd X_pt = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(1 + (gd.a > 1 ? gd.a - 1 : 0)));
-        for (size_t i = 0; i < n; ++i) {
-            const Eigen::Index r = static_cast<Eigen::Index>(i);
-            X_op(r, 0) = 1.0; X_pt(r, 0) = 1.0;
-            const size_t pi = p_idx[gd.parts[i]];
-            if (pi > 0) X_pt(r, static_cast<Eigen::Index>(pi)) = 1.0;
-            const size_t oi = o_idx[gd.operators[i]];
-            if (oi > 0) X_op(r, static_cast<Eigen::Index>(oi)) = 1.0;
+        // Work with cell means: the design is constant within a cell.
+        struct Cell { size_t part; size_t op; double n; double dev; };  // dev = mean - grand mean
+        std::map<std::string, size_t> p_idx, o_idx;
+        for (const auto& p : gd.unique_parts) p_idx.emplace(p, p_idx.size());
+        for (const auto& o : gd.unique_ops) o_idx.emplace(o, o_idx.size());
+        const double g_mean = st::math::compute_summary_stats(gd.values).mean;
+        std::vector<Cell> cells;
+        std::vector<double> np(gd.a, 0.0), no(gd.b, 0.0), sp(gd.a, 0.0), so(gd.b, 0.0);
+        Eigen::MatrixXd counts = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(gd.a), static_cast<Eigen::Index>(gd.b));
+        double ss_pure = 0.0;
+        for (const auto& [key, vals] : gd.cells) {
+            const double mean = st::math::compute_summary_stats(vals).mean;
+            for (double v : vals) ss_pure += (v - mean) * (v - mean);
+            const Cell c{p_idx[key.first], o_idx[key.second], static_cast<double>(vals.size()), mean - g_mean};
+            np[c.part] += c.n;
+            no[c.op] += c.n;
+            sp[c.part] += c.n * c.dev;
+            so[c.op] += c.n * c.dev;
+            counts(static_cast<Eigen::Index>(c.part), static_cast<Eigen::Index>(c.op)) = c.n;
+            cells.push_back(c);
         }
-        auto ols_op = st::math::fit_ols(X_op, y, true);
-        auto ols_pt = st::math::fit_ols(X_pt, y, true);
-        const double ss_part_adj = ols_op ? std::max(0.0, ols_op->sse - ols->sse) : 0.0;
-        const double ss_op_adj = ols_pt ? std::max(0.0, ols_pt->sse - ols->sse) : 0.0;
-        const double ms_part = (gd.a > 1) ? ss_part_adj / static_cast<double>(gd.a - 1) : 0.0;
-        const double ms_op = (gd.b > 1) ? ss_op_adj / static_cast<double>(gd.b - 1) : 0.0;
-        const double eff_n_per_part = static_cast<double>(n) / static_cast<double>(gd.a);
-        const double eff_n_per_op = static_cast<double>(n) / static_cast<double>(gd.b);
 
-        const double var_pv = std::max(0.0, (ms_part - var_ev) / eff_n_per_part);
-        const double var_av = std::max(0.0, (ms_op - var_ev) / eff_n_per_op);
+        // Operator columns with the part effects removed; U is an orthonormal basis of their span.
+        const auto m = static_cast<Eigen::Index>(cells.size());
+        const auto b = static_cast<Eigen::Index>(gd.b);
+        Eigen::MatrixXd Z(m, b);
+        Eigen::VectorXd y(m), y_within(m);
+        for (Eigen::Index i = 0; i < m; ++i) {
+            const Cell& c = cells[static_cast<size_t>(i)];
+            const double w = std::sqrt(c.n);
+            for (Eigen::Index o = 0; o < b; ++o) {
+                Z(i, o) = w * ((o == static_cast<Eigen::Index>(c.op) ? 1.0 : 0.0) -
+                               counts(static_cast<Eigen::Index>(c.part), o) / np[c.part]);
+            }
+            y(i) = w * c.dev;
+            y_within(i) = w * (c.dev - sp[c.part] / np[c.part]);
+        }
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(Z);
+        qr.setThreshold(1e-9);
+        if (m < b || qr.rank() < b - 1) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The design is not connected: some operators share no parts with the others, so operator and part "
+                "effects cannot be separated.");
+        }
+        const Eigen::MatrixXd U = qr.householderQ() * Eigen::MatrixXd::Identity(m, b - 1);
+        const Eigen::VectorXd proj = U.transpose() * y_within;
 
-        return make_grr_output("GAGE_GLM", "Gage R&R (GLM Method)", var_ev, var_av, 0.0, var_pv, k_mult, tol);
+        const double noise = noise_floor(gd.values);
+        const auto clean = [&](double ss) { return ss <= noise ? 0.0 : ss; };
+        double ss_p_raw = 0.0, ss_o_raw = 0.0;
+        for (size_t i = 0; i < gd.a; ++i) ss_p_raw += sp[i] * sp[i] / np[i];
+        for (size_t i = 0; i < gd.b; ++i) ss_o_raw += so[i] * so[i] / no[i];
+        const double ss_op = clean(proj.squaredNorm());                        // operators given parts
+        const double ss_part = clean(ss_p_raw + proj.squaredNorm() - ss_o_raw);  // parts given operators
+        const double ss_int = clean((y_within - U * proj).squaredNorm());
+        ss_pure = clean(ss_pure);
+
+        const double N = static_cast<double>(gd.values.size());
+        const double df_part = static_cast<double>(gd.a - 1);
+        const double df_op = static_cast<double>(gd.b - 1);
+        const double df_int = static_cast<double>(m) - df_part - df_op - 1.0;
+        const double df_pure = N - static_cast<double>(m);
+        if (interaction && (df_int <= 0.0 || df_pure <= 0.0)) {
+            return st::core::make_error(ErrorCode::InsufficientData,
+                "The Part x Operator interaction cannot be estimated: repeated trials and at least one spare "
+                "part x operator cell are needed.");
+        }
+        const double df_err = interaction ? df_pure : df_pure + df_int;
+        if (df_err <= 0.0) {
+            return st::core::make_error(ErrorCode::InsufficientData, "Too few observations to estimate repeatability.");
+        }
+        const double ss_err = interaction ? ss_pure : ss_pure + ss_int;
+        const double var_ev = ss_err / df_err;
+
+        // Expected sums of squares: E[SS] = df * var_ev + (coefficients below) * component.
+        double part_part = N, op_op = N, int_int = 0.0, int_part = 0.0, int_op = 0.0;
+        for (Eigen::Index i = 0; i < m; ++i) {
+            const Cell& c = cells[static_cast<size_t>(i)];
+            const double h_part = c.n / np[c.part], h_op = c.n / no[c.op], h_u = U.row(i).squaredNorm();
+            part_part -= c.n * h_op;
+            op_op -= c.n * h_part;
+            int_int += c.n * (1.0 - h_part - h_u);
+            int_part += c.n * (h_part + h_u - h_op);
+            int_op += c.n * h_u;
+        }
+        const double var_int = interaction ? (ss_int - df_int * var_ev) / int_int : 0.0;
+        const double var_pv = (ss_part - df_part * var_ev - int_part * var_int) / part_part;
+        const double var_av = (ss_op - df_op * var_ev - int_op * var_int) / op_op;
+
+        const FTest t_int = interaction ? f_test(ss_int / df_int, df_int, var_ev, df_err) : FTest{};
+        const double ms_den = interaction ? t_int.ms : var_ev;
+        const double df_den = interaction ? df_int : df_err;
+        const FTest t_part = f_test(ss_part / df_part, df_part, ms_den, df_den);
+        const FTest t_op = f_test(ss_op / df_op, df_op, ms_den, df_den);
+        TableOutput anova;
+        anova.key = "anova";
+        anova.title = "ANOVA Table (each effect adjusted for the other)";
+        anova.headers = {"Source", "DF", "SS", "MS", "F", "p-value"};
+        anova.rows.push_back({"Part", static_cast<int64_t>(df_part), ss_part, t_part.ms, t_part.f, t_part.p});
+        anova.rows.push_back({"Operator", static_cast<int64_t>(df_op), ss_op, t_op.ms, t_op.f, t_op.p});
+        if (interaction) {
+            anova.rows.push_back({"Part x Operator", static_cast<int64_t>(df_int), ss_int, t_int.ms, t_int.f, t_int.p});
+            anova.footnotes.push_back("Parts and operators are tested against the interaction mean square"
+                                      + std::string(gd.balanced ? "." : "; with unbalanced data these tests are approximate."));
+        }
+        anova.rows.push_back({"Repeatability (Error)", static_cast<int64_t>(df_err), ss_err, var_ev, std::monostate{}, std::monostate{}});
+
+        return make_grr_output("GAGE_GLM", "Gage R&R (GLM Method)", var_ev, var_av, var_int, var_pv, k_mult, tol,
+                               {std::move(anova)});
     }
 };
 
 // =============================================================================
-// 6. GAGE_ANALYTIC — Attribute / Analytic Gage Method (Bias & Repeatability)
+// 6. GAGE_ANALYTIC — Attribute Gage Study, Analytic Method (Bias & Repeatability)
 // =============================================================================
 class GageAnalyticProc final : public IProcedure {
 public:
@@ -675,7 +873,7 @@ public:
         return {
             "GAGE_ANALYTIC", "Gage Analytic Method",
             "SPC/Gage Studies/Gage Analytic Method", "SPC",
-            "Estimates attribute gage bias and repeatability using probit/logistic regression of pass/fail probability vs reference value.",
+            "Bias and repeatability of an attribute gage from a normal probability plot of acceptance rate versus reference value.",
             "Gage Studies - Analytic Method.md",
             {"spc", "gage", "analytic", "attribute", "bias"},
             {}
@@ -685,21 +883,25 @@ public:
     std::vector<InputFieldSpec> inputs() const override {
         return {
             {"Reference", "Reference Value Column", InputKind::NumericColumn, true, "Known reference value of parts.", ""},
-            {"AcceptCount", "Accept Count (or 0/1)", InputKind::NumericColumn, true, "Number accepted out of Trials.", ""},
-            {"Trials", "Trials Column", InputKind::NumericColumn, false, "Total trials per part (default option).", ""}
+            {"AcceptCount", "Accept Count", InputKind::NumericColumn, true, "Number accepted out of Trials.", ""},
+            {"Trials", "Trials Column", InputKind::NumericColumn, false, "Trials per part; the fixed number below is used when blank.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
-            {"Trials", "Fixed Trials per Part", OptionKind::Double, 20.0, 1.0, 10000.0, true, {}, "Trials per part if column omitted."},
-            {"Tolerance", "Specification Limit / Reference", OptionKind::Double, 0.0, -1e9, 1e9, true, {}, "Target transition limit."}
+            {"Trials", "Fixed Trials per Part", OptionKind::Int, 20, 1.0, 10000.0, true, {}, "Trials per part if column omitted."},
+            {"LSL", "Lower Spec Limit (optional)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Compared with the 50% point when acceptance rises with the reference value."},
+            {"USL", "Upper Spec Limit (optional)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Compared with the 50% point when acceptance falls with the reference value."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {{"summary", "Analytic Gage Summary", OutputKind::Table, true, {}},
-                {"plot", "Acceptance Probability Curve", OutputKind::Plot, true, {}}};
+                {"plot", "Acceptance Probability Curve", OutputKind::Plot, true, {}},
+                {"performance_plot", "Gage Performance Plot", OutputKind::Plot, true, {}}};
     }
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
@@ -708,63 +910,162 @@ public:
         if (!r_res) return r_res.error();
         auto a_res = require_column(db, req, "AcceptCount");
         if (!a_res) return a_res.error();
-        const std::string t_name = req.input_str("Trials");
-        const auto* t_col = t_name.empty() ? nullptr : db.resolve_column(t_name);
-        const double fixed_t = std::max(1.0, req.option_double("Trials", 20.0));
+        auto t_res = optional_column(db, req, "Trials");
+        if (!t_res) return t_res.error();
+        OptionReader opt(req);
+        const int fixed_t = opt.integer("Trials", 20, 1, 10000);
+        const auto lsl = opt.optional("LSL");
+        const auto usl = opt.optional("USL");
+        if (lsl && usl && *usl <= *lsl) opt.fail("USL must be greater than LSL.");
+        if (opt.failed()) return opt.error();
 
-        std::vector<double> xref, prob, zprob;
-        const size_t nrows = std::min((*r_res)->size(), (*a_res)->size());
+        struct Item { double x; double a; double m; };
+        std::vector<Item> items;
+        size_t nrows = std::min((*r_res)->size(), (*a_res)->size());
+        if (*t_res) nrows = std::min(nrows, (*t_res)->size());
         for (size_t i = 0; i < nrows; ++i) {
             if (req.is_row_excluded(i)) continue;
-            const double xv = (*r_res)->as_double(i);
-            const double av = (*a_res)->as_double(i);
-            const double tv = t_col ? t_col->as_double(i) : fixed_t;
-            if (!st::core::is_finite_data(xv) || !st::core::is_finite_data(av) || !st::core::is_finite_data(tv) || tv <= 0.0) continue;
-            const double p = av / tv;
-            xref.push_back(xv);
-            prob.push_back(p);
-            const double pc = std::clamp(p, 0.5 / (tv + 1.0), 1.0 - 0.5 / (tv + 1.0));
-            zprob.push_back(st::math::normal_quantile(pc));
+            const Item it{(*r_res)->as_double(i), (*a_res)->as_double(i), *t_res ? (*t_res)->as_double(i) : fixed_t};
+            if (!st::core::is_finite_data(it.x) || !st::core::is_finite_data(it.a) || !st::core::is_finite_data(it.m)) continue;
+            if (!(it.m >= 1.0) || it.a < 0.0 || it.a > it.m || it.a != std::floor(it.a) || it.m != std::floor(it.m)) {
+                return st::core::make_error(ErrorCode::InvalidArgument,
+                    "Row " + std::to_string(i + 1) + ": the accept count (" + fmt_num(it.a) +
+                    ") must be a whole number between 0 and the number of trials (" + fmt_num(it.m) + ").");
+            }
+            items.push_back(it);
         }
-        if (xref.size() < 3) return st::core::make_error(ErrorCode::InsufficientData, "Need at least 3 reference levels.");
+        std::sort(items.begin(), items.end(), [](const Item& l, const Item& r) { return l.x < r.x; });
 
-        Eigen::MatrixXd X(static_cast<Eigen::Index>(xref.size()), 2);
-        Eigen::VectorXd y(static_cast<Eigen::Index>(xref.size()));
-        for (size_t i = 0; i < xref.size(); ++i) {
-            X(static_cast<Eigen::Index>(i), 0) = 1.0;
-            X(static_cast<Eigen::Index>(i), 1) = xref[i];
-            y(static_cast<Eigen::Index>(i)) = zprob[i];
+        // Does acceptance rise or fall with the reference value?
+        double sum_x = 0.0, sum_p = 0.0, trend = 0.0;
+        for (const Item& it : items) {
+            sum_x += it.x;
+            sum_p += it.a / it.m;
         }
-        auto ols = st::math::fit_ols(X, y, true);
-        if (!ols) return ols.error();
+        const double n_items = static_cast<double>(items.size());
+        for (const Item& it : items) trend += (it.x - sum_x / n_items) * (it.a / it.m - sum_p / n_items);
+        const bool rising = trend > 0.0;
 
-        const double slope = ols->beta(1);
-        const double intercept = ols->beta(0);
-        const double mu_50 = (std::abs(slope) > 1e-12) ? (-intercept / slope) : 0.0;
-        const double sigma_gage = (std::abs(slope) > 1e-12) ? (1.0 / std::abs(slope)) : 0.0;
-        const double target = req.option_double("Tolerance", mu_50);
-        const double bias = mu_50 - target;
+        // Innermost items that were always rejected or always accepted.
+        std::optional<size_t> reject_end, accept_end;
+        size_t partial = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].a == 0.0) {
+                if (rising || !reject_end) reject_end = i;
+            } else if (items[i].a == items[i].m) {
+                if (!rising || !accept_end) accept_end = i;
+            } else {
+                ++partial;
+            }
+        }
+        if (!reject_end || !accept_end || partial == 0) {
+            return st::core::make_error(ErrorCode::InsufficientData,
+                "The analytic method needs at least one part rejected on every trial, one accepted on every trial, "
+                "and parts in between with some acceptances and some rejections.");
+        }
+
+        // Acceptance probabilities of the AIAG manual; items outside the two end points are not used.
+        std::vector<double> xs, zs, xref, prob;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const Item& it = items[i];
+            const double rate = it.a / it.m;
+            xref.push_back(it.x);
+            prob.push_back(rate);
+            double p = 0.5;
+            if (it.a == 0.0) {
+                if (i != *reject_end) continue;
+                p = 0.5 / it.m;
+            } else if (it.a == it.m) {
+                if (i != *accept_end) continue;
+                p = 1.0 - 0.5 / it.m;
+            } else if (rate < 0.5) {
+                p = (it.a + 0.5) / it.m;
+            } else if (rate > 0.5) {
+                p = (it.a - 0.5) / it.m;
+            }
+            xs.push_back(it.x);
+            zs.push_back(st::math::normal_quantile(p));
+        }
+        const auto sx = st::math::compute_summary_stats(xs);
+        const auto sz = st::math::compute_summary_stats(zs);
+        double sxz = 0.0;
+        for (size_t i = 0; i < xs.size(); ++i) sxz += (xs[i] - sx.mean) * (zs[i] - sz.mean);
+        const double df = static_cast<double>(xs.size() - 1);
+        const double slope = sx.variance > 0.0 ? sxz / (df * sx.variance) : 0.0;
+        if (!(rising ? slope > 0.0 : slope < 0.0)) {
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The probability of acceptance does not change steadily with the reference value, so no line can be fitted.");
+        }
+        const double intercept = sz.mean - slope * sx.mean;
+        const double r_squared = slope * slope * sx.variance / sz.variance;
+        const double p50 = -intercept / slope;
+        const double z995 = st::math::normal_quantile(0.995);
+        const double repeatability = 2.0 * z995 / std::abs(slope);
 
         ProcedureOutput out;
         out.procedure_id = "GAGE_ANALYTIC";
         out.title = "Gage Analytic Method";
-        out.scalars["mu_50"] = mu_50;
-        out.scalars["bias"] = bias;
-        out.scalars["sigma_gage"] = sigma_gage;
-        out.scalars["r_squared"] = ols->r_squared;
+        out.scalars["mu_50"] = p50;
+        out.scalars["slope"] = slope;
+        out.scalars["intercept"] = intercept;
+        out.scalars["sigma_gage"] = 1.0 / std::abs(slope);
+        out.scalars["repeatability"] = repeatability;
+        out.scalars["r_squared"] = r_squared;
         out.alert_status = "ok";
-        out.analysis_summary = "Probit analytic gage study: 50% threshold=" + fmt_num(mu_50) +
-                               ", bias=" + fmt_num(bias) + ", repeatability sigma=" + fmt_num(sigma_gage) + ".";
+        std::vector<std::pair<std::string, CellValue>> kv = {
+            {"Reference Levels", static_cast<int64_t>(items.size())},
+            {"Innermost Reference With No Rejections", items[*accept_end].x},
+            {"Innermost Reference With No Acceptances", items[*reject_end].x},
+            {"Z-Score Intercept", intercept},
+            {"Z-Score Slope", slope},
+            {"R-Squared (%)", 100.0 * r_squared},
+            {"Reference at P(Accept) = 0.5", p50},
+            {"Reference at P(Accept) = 0.005", (-z995 - intercept) / slope},
+            {"Reference at P(Accept) = 0.995", (z995 - intercept) / slope},
+            {"Repeatability (unadjusted)", repeatability}
+        };
+        std::string bias_text;
+        const auto limit = rising ? lsl : usl;
+        const bool aiag = std::all_of(items.begin(), items.end(), [](const Item& it) { return it.m == 20.0; });
+        // The AIAG adjustment factor 1.08 and the t statistic apply to 20 trials per part only.
+        const double adjusted = repeatability / 1.08;
+        if (aiag) {
+            out.scalars["repeatability_adjusted"] = adjusted;
+            kv.push_back({"Repeatability (adjusted)", adjusted});
+        }
+        if (limit) {
+            const double bias = *limit - p50;
+            out.scalars["bias"] = bias;
+            kv.push_back({"Comparison Spec Limit", *limit});
+            kv.push_back({"Estimated Bias", bias});
+            bias_text = ", bias=" + fmt_num(bias);
+            if (aiag) {
+                const double t = 31.3 * std::abs(bias) / adjusted;
+                const double p = 2.0 * st::math::t_cdf(-t, 19.0);
+                out.scalars["t_stat"] = t;
+                out.scalars["p_value"] = p;
+                kv.push_back({"AIAG t-Statistic", t});
+                kv.push_back({"Bias p-Value", p});
+                if (p < 0.05) out.alert_status = "warning";
+            }
+        } else {
+            out.warnings.push_back(std::string("Bias is not computed: enter the ") + (rising ? "lower" : "upper") +
+                                   " specification limit, the one these reference values span.");
+        }
+        if (partial < 6) {
+            out.warnings.push_back("Only " + std::to_string(partial) +
+                                   " parts have both acceptances and rejections; at least 6 are recommended.");
+        }
+        out.analysis_summary = "Analytic gage study: 50% acceptance at " + fmt_num(p50) + bias_text +
+                               ", repeatability=" + fmt_num(repeatability) + ".";
+        out.tables.push_back(make_kv_table("summary", "Analytic Gage Summary", kv, out.analysis_summary));
 
-        out.tables.push_back(make_kv_table("summary", "Analytic Gage Summary", {
-            {"Reference Levels", static_cast<int64_t>(xref.size())},
-            {"50% Acceptance Threshold", mu_50},
-            {"Target Limit", target},
-            {"Estimated Bias", bias},
-            {"Gage Repeatability (sigma)", sigma_gage},
-            {"Probit R-Squared", ols->r_squared}
-        }, out.analysis_summary));
-
+        std::vector<double> gx, gy;
+        for (int i = 0; i <= 100; ++i) {
+            const double x = items.front().x + (items.back().x - items.front().x) * i / 100.0;
+            gx.push_back(x);
+            gy.push_back(st::math::normal_cdf(intercept + slope * x));
+        }
         PlotSpec plot;
         plot.key = "plot";
         plot.title = "Analytic Gage Acceptance Curve";
@@ -772,13 +1073,101 @@ public:
         plot.x_label = "Reference Value";
         plot.y_label = "P(Accept)";
         plot.series.push_back({"Observed P(Accept)", PlotKind::Scatter, xref, prob, {}, {}, {}, {}, {}, {}, {}, "#2563EB", "solid", 1.0, 6.0, true, false});
+        plot.series.push_back({"Fitted P(Accept)", PlotKind::Line, gx, gy, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "solid", 2.0, 0.0, false, true});
+        if (limit) plot.ref_lines.push_back({false, *limit, "Spec limit = " + fmt_num(*limit), "#F59E0B", "dash"});
         out.plots.push_back(std::move(plot));
+
+        if (lsl && usl) {
+            // The errors are taken to have the same spread and bias around both limits, so parts are
+            // accepted between LSL - bias and USL - bias.
+            const double shift = out.scalars["bias"], s = std::abs(slope);
+            const double from = *lsl - shift - 3.5 / s, to = *usl - shift + 3.5 / s;
+            std::vector<double> px, py;
+            for (int i = 0; i <= 200; ++i) {
+                const double x = from + (to - from) * i / 200.0;
+                px.push_back(x);
+                py.push_back(std::max(0.0, st::math::normal_cdf(s * (x - *lsl + shift)) - st::math::normal_cdf(s * (x - *usl + shift))));
+            }
+            PlotSpec perf;
+            perf.key = "performance_plot";
+            perf.title = "Gage Performance Plot";
+            perf.subtitle = "Bias = " + fmt_num(shift, 6) + (aiag ? ", Adj. Repeatability = " + fmt_num(adjusted, 6)
+                                                                   : ", Repeatability = " + fmt_num(repeatability, 6));
+            perf.kind = PlotKind::Line;
+            perf.x_label = "Reference Value";
+            perf.y_label = "P(Accept)";
+            perf.series.push_back({"P(Accept)", PlotKind::Line, px, py, {}, {}, {}, {}, {}, {}, {}, "#2563EB", "solid", 2.0, 0.0, false, true});
+            perf.ref_lines.push_back({false, *lsl, "LSL = " + fmt_num(*lsl), "#DC2626", "solid"});
+            perf.ref_lines.push_back({false, *usl, "USL = " + fmt_num(*usl), "#DC2626", "solid"});
+            out.plots.push_back(std::move(perf));
+        }
         return out;
     }
 };
 
 // =============================================================================
-// 7. GAGE_RISK — Gage Misclassification Risk Analysis
+// Attribute studies: 0/1 appraisals of each part by each operator
+// =============================================================================
+struct AppraisalStudy {
+    std::vector<std::string> parts;
+    std::vector<std::string> operators;
+    std::vector<std::vector<std::vector<int>>> rating;  // [part][operator][trial]
+    std::vector<double> reference;                      // per part; empty when no column was given
+    size_t trials{0};
+};
+
+Result<AppraisalStudy> extract_appraisals(const DataBook& db, const ProcedureRequest& req, bool binary_reference) {
+    auto readings = read_gage_study(db, req);
+    if (!readings) return readings.error();
+    auto r_res = optional_column(db, req, "Reference");
+    if (!r_res) return r_res.error();
+    const auto* ref = *r_res;
+
+    AppraisalStudy st;
+    std::map<std::string, size_t> p_idx, o_idx;
+    const auto row_error = [](size_t row, const std::string& what) {
+        return st::core::make_error(ErrorCode::InvalidArgument, "Row " + std::to_string(row + 1) + ": " + what);
+    };
+    for (const auto& [i, part, op, v] : *readings) {
+        if (v != 0.0 && v != 1.0) return row_error(i, "appraisals must be 1 (acceptable) or 0 (unacceptable).");
+        const auto [p, new_part] = p_idx.emplace(part, st.parts.size());
+        const auto [o, new_op] = o_idx.emplace(op, st.operators.size());
+        if (new_op) st.operators.push_back(o->first);
+        if (new_part) {
+            st.parts.push_back(part);
+            st.rating.emplace_back();
+        }
+        if (ref) {
+            const double rv = i < ref->size() ? ref->as_double(i) : std::numeric_limits<double>::quiet_NaN();
+            if (!st::core::is_finite_data(rv)) return row_error(i, "the reference value of part " + part + " is missing.");
+            if (binary_reference && rv != 0.0 && rv != 1.0) return row_error(i, "reference values must be 1 or 0.");
+            if (new_part) {
+                st.reference.push_back(rv);
+            } else if (st.reference[p->second] != rv) {
+                return row_error(i, "part " + part + " has more than one reference value.");
+            }
+        }
+        auto& by_op = st.rating[p->second];
+        if (by_op.size() <= o->second) by_op.resize(o->second + 1);
+        by_op[o->second].push_back(static_cast<int>(v));
+    }
+    if (st.parts.size() < 2) return st::core::make_error(ErrorCode::InsufficientData, "Need appraisals of at least 2 parts.");
+    st.trials = st.rating.front().front().size();
+    if (st.trials == 0) st.trials = 1;
+    for (size_t p = 0; p < st.parts.size(); ++p) {
+        st.rating[p].resize(st.operators.size());
+        for (size_t o = 0; o < st.operators.size(); ++o) {
+            if (st.rating[p][o].size() == st.trials) continue;
+            return st::core::make_error(ErrorCode::InvalidArgument,
+                "The study must be balanced: part " + st.parts[p] + " / operator " + st.operators[o] + " has " +
+                std::to_string(st.rating[p][o].size()) + " trials instead of " + std::to_string(st.trials) + ".");
+        }
+    }
+    return st;
+}
+
+// =============================================================================
+// 7. GAGE_RISK — Attribute Gage Study, Risk Analysis Method
 // =============================================================================
 class GageRiskProc final : public IProcedure {
 public:
@@ -786,90 +1175,241 @@ public:
         return {
             "GAGE_RISK", "Gage Risk Analysis",
             "SPC/Gage Studies/Gage Risk Analysis", "SPC",
-            "Computes false-reject (producer risk) and false-accept (consumer risk) misclassification probabilities given process and gage sigma.",
+            "Attribute agreement study: repeatability, reproducibility and agreement with a reference, miss and false alarm rates, and Cohen's kappa.",
             "Gage Studies - Risk Analysis Method.md",
-            {"spc", "gage", "risk", "producer", "consumer"},
+            {"spc", "gage", "risk", "attribute agreement", "kappa"},
             {}
         };
     }
 
-    std::vector<InputFieldSpec> inputs() const override { return {}; }
-
-    std::vector<OptionSpec> options() const override {
+    std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"ProcessMean", "Process Mean", OptionKind::Double, 0.0, -1e9, 1e9, true, {}, "True product mean."},
-            {"ProcessSigma", "Process Std Dev", OptionKind::Double, 1.0, 1e-6, 1e9, true, {}, "True product sigma."},
-            {"GageSigma", "Gage Std Dev (GRR)", OptionKind::Double, 0.25, 1e-6, 1e9, true, {}, "Measurement error sigma."},
-            {"LSL", "Lower Spec Limit (LSL)", OptionKind::Double, -3.0, -1e9, 1e9, true, {}, "Lower spec limit."},
-            {"USL", "Upper Spec Limit (USL)", OptionKind::Double, 3.0, -1e9, 1e9, true, {}, "Upper spec limit."}
+            {"Measurement", "Appraisal Column(s) (1/0)", InputKind::NumericColumnList, true, "1 = judged acceptable, 0 = judged unacceptable. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator/appraiser IDs. Leave blank with one row per part.", ""},
+            {"Reference", "Reference Column (1/0)", InputKind::NumericColumn, false, "True condition of the part; without it only operators are compared.", ""}
         };
     }
 
-    std::vector<OutputPaneSpec> outputs() const override {
-        return {{"summary", "Risk Analysis Summary", OutputKind::Table, true, {}}};
+    std::vector<OptionSpec> options() const override {
+        return {operators_option(), {"Confidence", "Confidence Level", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Level of the confidence intervals."}};
     }
 
-    Result<ProcedureOutput> run(const DataBook&, const ProcedureRequest& req, JobContext& job) const override {
-        if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        const double mu = req.option_double("ProcessMean", 0.0);
-        const double sp = std::max(1e-9, req.option_double("ProcessSigma", 1.0));
-        const double sg = std::max(1e-9, req.option_double("GageSigma", 0.25));
-        const double lsl = req.option_double("LSL", -3.0);
-        const double usl = req.option_double("USL", 3.0);
-        if (usl <= lsl) return st::core::make_error(ErrorCode::InvalidArgument, "USL must exceed LSL.");
+    std::vector<OutputPaneSpec> outputs() const override {
+        return {{"effectiveness", "Measurement System Effectiveness", OutputKind::Table, true, {}},
+                {"repeatability", "Repeatability by Operator", OutputKind::Table, true, {}},
+                {"reference", "Operators versus Reference", OutputKind::Table, true, {}},
+                {"operators", "Operators Summary", OutputKind::Table, true, {}},
+                {"kappa", "Interrater Comparison", OutputKind::Table, true, {}},
+                {"plot", "Agreement Plot", OutputKind::Plot, true, {}}};
+    }
 
-        // Numerical quadrature over true value X ~ N(mu, sp^2)
-        constexpr int kSteps = 400;
-        const double lo = mu - 5.5 * sp;
-        const double hi = mu + 5.5 * sp;
-        const double dx = (hi - lo) / kSteps;
-        double p_good_accept = 0.0, p_good_reject = 0.0, p_bad_accept = 0.0, p_bad_reject = 0.0;
-        for (int i = 0; i < kSteps; ++i) {
-            const double x = lo + (i + 0.5) * dx;
-            const double fx = st::math::normal_pdf(x, mu, sp) * dx;
-            const double p_acc = st::math::normal_cdf(usl, x, sg) - st::math::normal_cdf(lsl, x, sg);
-            const bool is_good = (x >= lsl && x <= usl);
-            if (is_good) {
-                p_good_accept += fx * p_acc;
-                p_good_reject += fx * (1.0 - p_acc);
-            } else {
-                p_bad_accept += fx * p_acc;
-                p_bad_reject += fx * (1.0 - p_acc);
+    Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
+        if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
+        OptionReader opt(req);
+        const double conf = opt.number("Confidence", 0.95, 0.5, 0.9999);
+        if (opt.failed()) return opt.error();
+        auto st_res = extract_appraisals(db, req, true);
+        if (!st_res) return st_res.error();
+        const auto& st = *st_res;
+        const size_t np = st.parts.size(), no = st.operators.size();
+        const bool has_ref = !st.reference.empty();
+
+        const std::string cl = fmt_num(100.0 * conf, 4) + "% C.L.";
+        // Matched, score and exact binomial limits, in percent.
+        struct Score { double pct; double lo; double hi; };
+        const auto score = [&](size_t matched, size_t inspected) {
+            const double x = static_cast<double>(matched), n = static_cast<double>(inspected), a = 0.5 * (1.0 - conf);
+            return Score{100.0 * x / n,
+                         x > 0.0 ? 100.0 * st::math::beta_quantile(a, x, n - x + 1.0) : 0.0,
+                         x < n ? 100.0 * st::math::beta_quantile(1.0 - a, x + 1.0, n - x) : 100.0};
+        };
+        const auto score_row = [&](const std::string& name, size_t matched, size_t inspected) {
+            const Score s = score(matched, inspected);
+            return std::vector<CellValue>{name, static_cast<int64_t>(inspected), static_cast<int64_t>(matched), s.pct, s.lo, s.hi};
+        };
+
+        std::vector<size_t> repeat(no, 0), match_ref(no, 0), false_pos(no, 0), false_neg(no, 0), correct(no, 0),
+            misses(no, 0), alarms(no, 0);
+        size_t reproduced = 0, all_match = 0, bad_parts = 0;
+        for (size_t p = 0; p < np; ++p) {
+            const int first = st.rating[p][0][0];
+            const int truth = has_ref ? static_cast<int>(st.reference[p]) : 0;
+            if (has_ref && truth == 0) ++bad_parts;
+            bool all_same = true;
+            for (size_t o = 0; o < no; ++o) {
+                const auto& r = st.rating[p][o];
+                const bool same = std::all_of(r.begin(), r.end(), [&](int v) { return v == r[0]; });
+                all_same = all_same && same && r[0] == first;
+                if (same) ++repeat[o];
+                if (!has_ref) continue;
+                if (same) ++(r[0] == truth ? match_ref : (r[0] == 1 ? false_pos : false_neg))[o];
+                for (int v : r) ++(v == truth ? correct : (truth == 0 ? misses : alarms))[o];
+            }
+            if (all_same) {
+                ++reproduced;
+                if (has_ref && first == truth) ++all_match;
             }
         }
-        const double alpha_cond = (p_good_accept + p_good_reject > 0.0) ? p_good_reject / (p_good_accept + p_good_reject) : 0.0;
-        const double beta_cond = (p_bad_accept + p_bad_reject > 0.0) ? p_bad_accept / (p_bad_accept + p_bad_reject) : 0.0;
+        const size_t good_parts = np - bad_parts;
 
         ProcedureOutput out;
         out.procedure_id = "GAGE_RISK";
         out.title = "Gage Risk Analysis";
-        out.scalars["false_reject_pct"] = p_good_reject * 100.0;
-        out.scalars["false_accept_pct"] = p_bad_accept * 100.0;
-        out.scalars["producer_risk"] = alpha_cond;
-        out.scalars["consumer_risk"] = beta_cond;
-        out.scalars["pt_ratio"] = sg / sp;
-        out.alert_status = (p_bad_accept > 0.01) ? "alert" : (p_good_reject > 0.02 ? "warning" : "ok");
-        out.analysis_summary = "Gage risk: P(False Reject)=" + fmt_num(p_good_reject * 100.0) +
-                               "%, P(False Accept)=" + fmt_num(p_bad_accept * 100.0) + "%.";
+        TableOutput eff;
+        eff.key = "effectiveness";
+        eff.title = "Measurement System Effectiveness";
+        eff.headers = {"Statistic", "Inspected", "Matched", "Score (%)", "Lower " + cl, "Upper " + cl};
+        size_t repeat_total = 0;
+        for (size_t v : repeat) repeat_total += v;
+        if (st.trials > 1) {
+            eff.rows.push_back(score_row("Repeatability", repeat_total, np * no));
+            out.scalars["repeatability_pct"] = score(repeat_total, np * no).pct;
+        } else {
+            eff.footnotes.push_back("Repeatability needs at least 2 trials.");
+        }
+        eff.rows.push_back(score_row("Reproducibility", reproduced, np));
+        out.scalars["reproducibility_pct"] = score(reproduced, np).pct;
+        if (has_ref) {
+            eff.rows.push_back(score_row("Versus Reference", all_match, np));
+            out.scalars["reference_pct"] = score(all_match, np).pct;
+        }
 
-        out.tables.push_back(make_kv_table("summary", "Misclassification Risk Summary", {
-            {"Process Mean", mu},
-            {"Process Sigma", sp},
-            {"Gage Sigma (GRR)", sg},
-            {"Sigma Ratio (GRR/PV)", sg / sp},
-            {"P(Good & Accept) %", p_good_accept * 100.0},
-            {"P(Good & Reject) — False Alarm %", p_good_reject * 100.0},
-            {"P(Bad & Accept) — Escape %", p_bad_accept * 100.0},
-            {"P(Bad & Reject) %", p_bad_reject * 100.0},
-            {"Conditional Producer Risk (P(Rej|Good))", alpha_cond},
-            {"Conditional Consumer Risk (P(Acc|Bad))", beta_cond}
-        }, out.analysis_summary));
+        std::vector<TableOutput> by_operator;
+        PlotSeries points;
+        points.name = "Score";
+        points.kind = PlotKind::Scatter;
+        points.show_markers = true;
+        if (st.trials > 1) {
+            TableOutput rep;
+            rep.key = "repeatability";
+            rep.title = "Repeatability by Operator";
+            rep.headers = {"Operator", "Inspected", "Matched", "Score (%)", "Lower " + cl, "Upper " + cl};
+            for (size_t o = 0; o < no; ++o) rep.rows.push_back(score_row(st.operators[o], repeat[o], np));
+            by_operator.push_back(std::move(rep));
+        }
+        bool acceptable = true;
+        if (has_ref) {
+            TableOutput vs, sum;
+            vs.key = "reference";
+            vs.title = "Operators versus Reference";
+            vs.headers = {"Operator", "Inspected", "Matched", "False Positives", "False Negatives", "Score (%)", "Lower " + cl, "Upper " + cl};
+            sum.key = "operators";
+            sum.title = "Operators Summary";
+            sum.headers = {"Operator", "Score (%)", "Correct Appraisal (%)", "Miss Rate (%)", "False Alarm Rate (%)"};
+            sum.footnotes = {"AIAG guideline: score at least 90%, miss rate at most 2%, false alarm rate at most 5%."};
+            for (size_t o = 0; o < no; ++o) {
+                const Score s = score(match_ref[o], np);
+                vs.rows.push_back({st.operators[o], static_cast<int64_t>(np), static_cast<int64_t>(match_ref[o]),
+                                   static_cast<int64_t>(false_pos[o]), static_cast<int64_t>(false_neg[o]), s.pct, s.lo, s.hi});
+                const auto rate = [&](size_t count, size_t parts) {
+                    return parts == 0 ? CellValue{std::monostate{}}
+                                      : CellValue{100.0 * static_cast<double>(count) / static_cast<double>(parts * st.trials)};
+                };
+                sum.rows.push_back({st.operators[o], s.pct, rate(correct[o], np), rate(misses[o], bad_parts), rate(alarms[o], good_parts)});
+                // Compared as counts, so that exactly 90% or 2% or 5% passes.
+                acceptable = acceptable && match_ref[o] * 10 >= np * 9 && misses[o] * 50 <= bad_parts * st.trials &&
+                             alarms[o] * 20 <= good_parts * st.trials;
+            }
+            if (bad_parts == 0) out.warnings.push_back("No part has reference 0, so the miss rate is not computable.");
+            if (good_parts == 0) out.warnings.push_back("No part has reference 1, so the false alarm rate is not computable.");
+            by_operator.push_back(std::move(vs));
+            by_operator.push_back(std::move(sum));
+        } else {
+            out.warnings.push_back("No reference column was given, so only agreement among operators is reported.");
+        }
+        for (size_t o = 0; o < no && (has_ref || st.trials > 1); ++o) {
+            const Score s = score(has_ref ? match_ref[o] : repeat[o], np);
+            points.x.push_back(static_cast<double>(o + 1));
+            points.y.push_back(s.pct);
+            points.lower.push_back(s.lo);
+            points.upper.push_back(s.hi);
+            points.labels.push_back(st.operators[o]);
+        }
+
+        // Cohen's kappa for every pair of operators and for each operator against the reference.
+        TableOutput kap;
+        kap.key = "kappa";
+        kap.title = "Interrater Comparison (Cohen's Kappa)";
+        kap.headers = {"Rater 1", "Rater 2", "Both 0", "0 / 1", "1 / 0", "Both 1", "Kappa", "Lower " + cl, "Upper " + cl};
+        kap.footnotes = {"Kappa above 0.75 indicates good to excellent agreement; below 0.40, poor agreement."};
+        const double z = st::math::normal_quantile(0.5 + 0.5 * conf);
+        for (size_t i = 0; i < no; ++i) {
+            for (size_t j = i + 1; j < no + (has_ref ? 1 : 0); ++j) {
+                double t[2][2] = {{0.0, 0.0}, {0.0, 0.0}};
+                for (size_t p = 0; p < np; ++p) {
+                    for (size_t k = 0; k < st.trials; ++k) {
+                        const int other = j < no ? st.rating[p][j][k] : static_cast<int>(st.reference[p]);
+                        t[st.rating[p][i][k]][other] += 1.0;
+                    }
+                }
+                std::vector<CellValue> row = {st.operators[i], j < no ? st.operators[j] : std::string("Reference"),
+                                              t[0][0], t[0][1], t[1][0], t[1][1]};
+                if (const auto k = cohen_kappa(t)) {
+                    row.insert(row.end(), {k->first, k->first - z * k->second, std::min(1.0, k->first + z * k->second)});
+                    out.scalars["kappa_" + st.operators[i] + "_" + (j < no ? st.operators[j] : std::string("Reference"))] = k->first;
+                } else {
+                    row.insert(row.end(), {std::string("not computable"), std::monostate{}, std::monostate{}});
+                }
+                kap.rows.push_back(std::move(row));
+            }
+        }
+
+        out.alert_status = has_ref ? (acceptable ? "ok" : "warning") : "ok";
+        out.analysis_summary = "Attribute agreement (" + std::to_string(no) + " operators, " + std::to_string(np) + " parts, " +
+                               std::to_string(st.trials) + " trials): all appraisals agree on " + std::to_string(reproduced) +
+                               " parts" + (has_ref ? " and match the reference on " + std::to_string(all_match) : std::string()) + ".";
+        eff.summary_text = out.analysis_summary;
+        out.tables.push_back(std::move(eff));
+        for (auto& t : by_operator) out.tables.push_back(std::move(t));
+        if (!kap.rows.empty()) out.tables.push_back(std::move(kap));
+        if (!points.x.empty()) {
+            PlotSpec plot;
+            plot.key = "plot";
+            plot.title = "Agreement Plot";
+            plot.kind = PlotKind::Scatter;
+            plot.x_label = "Operator";
+            plot.y_label = has_ref ? "Score versus Reference (%)" : "Repeatability Score (%)";
+            for (size_t o = 0; o < points.x.size(); ++o) {
+                PlotSeries bar;
+                bar.name = o == 0 ? cl : std::string();
+                bar.kind = PlotKind::Line;
+                bar.x = {points.x[o], points.x[o]};
+                bar.y = {points.lower[o], points.upper[o]};
+                bar.color = "#64748B";
+                bar.show_line = true;
+                bar.show_markers = false;
+                plot.series.push_back(std::move(bar));
+            }
+            plot.series.push_back(std::move(points));
+            out.plots.push_back(std::move(plot));
+        }
         return out;
+    }
+
+private:
+    // Kappa and its large-sample standard error (Agresti 2002, p. 434).
+    static std::optional<std::pair<double, double>> cohen_kappa(const double (&t)[2][2]) {
+        const double n = t[0][0] + t[0][1] + t[1][0] + t[1][1];
+        const double row[2] = {(t[0][0] + t[0][1]) / n, (t[1][0] + t[1][1]) / n};
+        const double col[2] = {(t[0][0] + t[1][0]) / n, (t[0][1] + t[1][1]) / n};
+        const double po = (t[0][0] + t[1][1]) / n;
+        const double pe = row[0] * col[0] + row[1] * col[1];
+        if (!(pe < 1.0)) return std::nullopt;  // both raters gave one and the same answer throughout
+        double diag = 0.0, all = 0.0;
+        for (int i = 0; i < 2; ++i) {
+            diag += t[i][i] / n * (row[i] + col[i]);
+            for (int j = 0; j < 2; ++j) all += t[i][j] / n * (col[i] + row[j]) * (col[i] + row[j]);
+        }
+        const double q = 1.0 - pe;
+        const double var = (po * (1.0 - po) / (q * q) + 2.0 * (1.0 - po) * (2.0 * po * pe - diag) / (q * q * q) +
+                            (1.0 - po) * (1.0 - po) * (all - 4.0 * pe * pe) / (q * q * q * q)) / n;
+        return std::make_pair((po - pe) / q, std::sqrt(std::max(0.0, var)));
     }
 };
 
 // =============================================================================
-// 8. GAGE_SIGNAL — Gage Signal Theory (SNR, Discrimination Ratio, ICC)
+// 8. GAGE_SIGNAL — Attribute Gage Study, Signal Theory Method
 // =============================================================================
 class GageSignalProc final : public IProcedure {
 public:
@@ -877,76 +1417,125 @@ public:
         return {
             "GAGE_SIGNAL", "Gage Signal Theory Method",
             "SPC/Gage Studies/Gage Signal Theory", "SPC",
-            "Computes signal-to-noise ratio (SNR), intraclass correlation (ICC), and discrimination ratio (DR) for a measurement system.",
+            "Estimates %GRR of an attribute gage from the widths of the uncertain (Region II) areas around the specification limits.",
             "Gage Studies - Signal Theory Method.md",
-            {"spc", "gage", "signal", "snr", "discrimination ratio"},
+            {"spc", "gage", "signal", "attribute", "region ii"},
             {}
         };
     }
 
     std::vector<InputFieldSpec> inputs() const override {
         return {
-            {"Measurement", "Measurement Column", InputKind::NumericColumn, true, "Measured values.", ""},
-            {"Part", "Part Column", InputKind::AnyColumn, true, "Part IDs.", ""}
+            {"Measurement", "Appraisal Column(s) (1/0)", InputKind::NumericColumnList, true, "1 = judged acceptable, 0 = judged unacceptable. One column, or several columns with one row per part.", ""},
+            {"Part", "Part Column", InputKind::AnyColumn, false, "Part IDs. Optional only with one row per part.", ""},
+            {"Operator", "Operator Column", InputKind::AnyColumn, false, "Operator/appraiser IDs. Leave blank with one row per part.", ""},
+            {"Reference", "Reference Value Column", InputKind::NumericColumn, true, "Measured value of the critical variable for each part.", ""}
+        };
+    }
+
+    std::vector<OptionSpec> options() const override {
+        return {
+            operators_option(),
+            {"Tolerance", "Tolerance (USL - LSL, optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Needed for %GRR."},
+            {"StudyVarMult", "Sigma Intervals (K)", OptionKind::Double, 6.0, 1.0, 10.0, true, {}, "Typically 5.15 or 6.0."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
-        return {{"summary", "Signal Theory Summary", OutputKind::Table, true, {}}};
+        return {{"summary", "Region II Areas", OutputKind::Table, true, {}},
+                {"plot", "Signal Theory Plot", OutputKind::Plot, true, {}}};
     }
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
-        auto gd_res = extract_gage_data(db, req, false);
-        if (!gd_res) return gd_res.error();
-        const auto& gd = *gd_res;
+        OptionReader opt(req);
+        const auto tol = opt.optional_positive("Tolerance");
+        const double k = opt.number("StudyVarMult", 6.0, 1.0, 10.0);
+        if (opt.failed()) return opt.error();
+        if (auto ref = require_column(db, req, "Reference"); !ref) return ref.error();
+        auto st_res = extract_appraisals(db, req, false);
+        if (!st_res) return st_res.error();
+        const auto& st = *st_res;
 
-        // One-way ANOVA between parts vs within parts
-        std::map<std::string, std::vector<double>> by_part;
-        for (size_t i = 0; i < gd.values.size(); ++i) by_part[gd.parts[i]].push_back(gd.values[i]);
-        const double gmean = st::math::compute_summary_stats(gd.values).mean;
-        double ss_b = 0.0, ss_w = 0.0;
-        const double N = static_cast<double>(gd.values.size());
-        const double k = static_cast<double>(by_part.size());
-        for (const auto& entry : by_part) {
-            const auto& vals = entry.second;
-            const auto ss = st::math::compute_summary_stats(vals);
-            ss_b += static_cast<double>(vals.size()) * (ss.mean - gmean) * (ss.mean - gmean);
-            for (double v : vals) ss_w += (v - ss.mean) * (v - ss.mean);
+        std::vector<double> rejects(st.parts.size(), 0.0);
+        const double total = static_cast<double>(st.operators.size() * st.trials);
+        constexpr double kInf = std::numeric_limits<double>::infinity();
+        double accept_lo = kInf, accept_hi = -kInf;
+        for (size_t p = 0; p < st.parts.size(); ++p) {
+            for (const auto& r : st.rating[p]) rejects[p] += static_cast<double>(std::count(r.begin(), r.end(), 0));
+            if (rejects[p] == 0.0) {
+                accept_lo = std::min(accept_lo, st.reference[p]);
+                accept_hi = std::max(accept_hi, st.reference[p]);
+            }
         }
-        const double df_b = std::max(1.0, k - 1.0);
-        const double df_w = std::max(1.0, N - k);
-        const double ms_b = ss_b / df_b;
-        const double ms_w = ss_w / df_w;
-        const double n_avg = N / k;
-        const double var_e = ms_w;
-        const double var_p = std::max(0.0, (ms_b - ms_w) / n_avg);
-        const double var_t = var_p + var_e;
-        const double icc = (var_t > 0.0) ? var_p / var_t : 0.0;
-        const double snr = (var_e > 0.0) ? std::sqrt(var_p / var_e) : 999.0;
-        const double dr = (var_e > 0.0) ? std::sqrt(2.0 * var_p / var_e + 1.0) : 999.0;
+        double reject_lo = -kInf, reject_hi = kInf;
+        for (size_t p = 0; p < st.parts.size(); ++p) {
+            if (rejects[p] < total) continue;
+            if (st.reference[p] < accept_lo) reject_lo = std::max(reject_lo, st.reference[p]);
+            if (st.reference[p] > accept_hi) reject_hi = std::min(reject_hi, st.reference[p]);
+        }
+        const bool upper = std::isfinite(reject_hi), lower = std::isfinite(reject_lo);
+        if (!std::isfinite(accept_lo) || (!upper && !lower)) {
+            return st::core::make_error(ErrorCode::InsufficientData,
+                "Need at least one part accepted on every trial and, below or above it, one rejected on every trial.");
+        }
 
+        TableOutput tbl;
+        tbl.key = "summary";
+        tbl.title = "Region II Areas";
+        tbl.headers = {"Specification Limit", "Last Accepted by All", "First Rejected by All", "Region II Width"};
+        double width = 0.0;
         ProcedureOutput out;
+        if (upper) {
+            tbl.rows.push_back({"Upper", accept_hi, reject_hi, reject_hi - accept_hi});
+            width += reject_hi - accept_hi;
+            out.scalars["width_upper"] = reject_hi - accept_hi;
+        }
+        if (lower) {
+            tbl.rows.push_back({"Lower", accept_lo, reject_lo, accept_lo - reject_lo});
+            width += accept_lo - reject_lo;
+            out.scalars["width_lower"] = accept_lo - reject_lo;
+        }
+        if (upper && lower) {
+            width *= 0.5;
+        } else {
+            out.warnings.push_back("The parts cover only one specification limit; the result rests on that side alone.");
+        }
+        tbl.rows.push_back({"Average", std::monostate{}, std::monostate{}, width});
+
         out.procedure_id = "GAGE_SIGNAL";
         out.title = "Gage Signal Theory Method";
-        out.scalars["icc"] = icc;
-        out.scalars["snr"] = snr;
-        out.scalars["discrimination_ratio"] = dr;
-        out.scalars["var_part"] = var_p;
-        out.scalars["var_error"] = var_e;
-        out.alert_status = (dr < 2.0) ? "alert" : (dr < 4.0 ? "warning" : "ok");
-        out.analysis_summary = "Signal theory: ICC=" + fmt_num(icc) + ", SNR=" + fmt_num(snr) +
-                               ", Discrimination Ratio=" + fmt_num(dr) + ".";
+        out.scalars["region2_width"] = width;
+        out.alert_status = "ok";
+        out.analysis_summary = "Signal theory: average Region II width=" + fmt_num(width, 6);
+        if (tol) {
+            // The Region II width covers 99% of the measurement error, 5.15 sigma.
+            const double pct = 100.0 * k * (width / 5.15) / *tol;
+            out.scalars["pct_grr"] = pct;
+            out.alert_status = pct > 30.0 ? "alert" : (pct > 10.0 ? "warning" : "ok");
+            out.analysis_summary += ", %GRR=" + fmt_num(pct) + "% of tolerance";
+            tbl.footnotes.push_back("Tolerance = " + fmt_num(*tol) + "; %GRR = " + fmt_num(pct, 6) + "% based on a " +
+                                    fmt_num(k) + " sigma spread.");
+        } else {
+            out.warnings.push_back("Enter the tolerance to compute %GRR.");
+        }
+        out.analysis_summary += ".";
+        tbl.summary_text = out.analysis_summary;
+        out.tables.push_back(std::move(tbl));
 
-        out.tables.push_back(make_kv_table("summary", "Signal Theory Metrics", {
-            {"Parts (k)", static_cast<int64_t>(k)},
-            {"Total Measurements (N)", static_cast<int64_t>(N)},
-            {"Part Variance (Signal)", var_p},
-            {"Gage Variance (Noise)", var_e},
-            {"Intraclass Correlation (ICC)", icc},
-            {"Signal-to-Noise Ratio (SNR)", snr},
-            {"Discrimination Ratio (DR)", dr}
-        }, out.analysis_summary));
+        PlotSpec plot;
+        plot.key = "plot";
+        plot.title = "Signal Theory Plot";
+        plot.kind = PlotKind::Scatter;
+        plot.x_label = "Reference Value";
+        plot.y_label = "Rejections (of " + fmt_num(total, 6) + ")";
+        plot.series.push_back({"Parts", PlotKind::Scatter, st.reference, rejects, {}, {}, {}, {}, {}, st.parts, {}, "#2563EB", "solid", 1.0, 6.0, true, false});
+        for (const auto& [on, a, b] : {std::tuple{lower, reject_lo, accept_lo}, std::tuple{upper, accept_hi, reject_hi}}) {
+            if (!on) continue;
+            plot.ref_lines.push_back({false, a, "Region II", "#94A3B8", "dash"});
+            plot.ref_lines.push_back({false, b, "", "#94A3B8", "dash"});
+        }
+        out.plots.push_back(std::move(plot));
         return out;
     }
 };
@@ -970,50 +1559,90 @@ public:
     std::vector<InputFieldSpec> inputs() const override {
         return {
             {"Reference", "Reference Value Column", InputKind::NumericColumn, true, "Master/reference values.", ""},
-            {"Measurement", "Measured Value Column", InputKind::NumericColumn, true, "Observed gage measurements.", ""}
+            {"Measurement", "Measured Value Column(s)", InputKind::NumericColumnList, true,
+             "Observed gage measurements: one column, or several columns with one row per part.", ""}
         };
     }
 
     std::vector<OptionSpec> options() const override {
         return {
-            {"Tolerance", "Tolerance / Process Variation (optional)", OptionKind::String, "", 0.0, 0.0, false, {}, "Used for %Linearity and %Bias."}
+            {"Tolerance", "Process Variation (optional)", OptionKind::String, "", 0.0, 0.0, false, {},
+             "Range of normal process variation, used for %Linearity and %Bias. Blank uses the range of the reference values."},
+            {"Confidence", "Confidence Level", OptionKind::Double, 0.95, 0.5, 0.9999, true, {}, "Level of the confidence band and of the prediction limits in the accuracy plot."}
         };
     }
 
     std::vector<OutputPaneSpec> outputs() const override {
         return {{"summary", "Linearity & Bias Summary", OutputKind::Table, true, {}},
-                {"plot", "Linearity Plot", OutputKind::Plot, true, {}}};
+                {"lackfit", "Lack-of-Fit Test", OutputKind::Table, true, {}},
+                {"plot", "Linearity Plot", OutputKind::Plot, true, {}},
+                {"accuracy_plot", "Accuracy Plot", OutputKind::Plot, true, {}}};
     }
 
     Result<ProcedureOutput> run(const DataBook& db, const ProcedureRequest& req, JobContext& job) const override {
         if (job.is_cancelled()) return st::core::make_error(ErrorCode::Cancelled, "Cancelled");
         auto ref_res = require_column(db, req, "Reference");
         if (!ref_res) return ref_res.error();
-        auto m_res = require_column(db, req, "Measurement");
-        if (!m_res) return m_res.error();
-        const auto paired = extract_paired_numeric(**ref_res, **m_res, req);
+        const auto names = req.input_list("Measurement");
+        if (names.empty()) return st::core::make_error(ErrorCode::InvalidArgument, "Missing required input column: Measurement");
+        OptionReader opt(req);
+        const auto given = opt.optional_positive("Tolerance");
+        const double conf = opt.number("Confidence", 0.95, 0.5, 0.9999);
+        if (opt.failed()) return opt.error();
+        PairedXY paired;
+        for (const auto& name : names) {
+            const auto* column = db.resolve_column(name);
+            if (!column) return st::core::make_error(ErrorCode::InvalidArgument, "Column not found: " + name);
+            const auto one = extract_paired_numeric(**ref_res, *column, req);
+            paired.x.insert(paired.x.end(), one.x.begin(), one.x.end());
+            paired.y.insert(paired.y.end(), one.y.begin(), one.y.end());
+        }
         const size_t n = paired.x.size();
         if (n < 3) return st::core::make_error(ErrorCode::InsufficientData, "Need at least 3 paired observations.");
 
+        const auto sx = st::math::compute_summary_stats(paired.x);
+        if (!(sx.range > 0.0)) {
+            return st::core::make_error(ErrorCode::InsufficientData,
+                "All reference values are equal, so linearity cannot be estimated.");
+        }
+        const double process_variation = given.value_or(sx.range);
         std::vector<double> bias(n);
-        Eigen::MatrixXd X(static_cast<Eigen::Index>(n), 2);
-        Eigen::VectorXd y(static_cast<Eigen::Index>(n));
+        std::map<double, std::vector<double>> by_ref;
         for (size_t i = 0; i < n; ++i) {
             bias[i] = paired.y[i] - paired.x[i];
-            X(static_cast<Eigen::Index>(i), 0) = 1.0;
-            X(static_cast<Eigen::Index>(i), 1) = paired.x[i];
-            y(static_cast<Eigen::Index>(i)) = bias[i];
+            by_ref[paired.x[i]].push_back(bias[i]);
         }
-        auto ols = st::math::fit_ols(X, y, true);
-        if (!ols) return ols.error();
-
-        const auto tol = opt_double_if_present(req, "Tolerance");
+        const double noise = std::max(noise_floor(paired.x), noise_floor(paired.y));
+        const auto clean = [&](double ss) { return ss <= noise ? 0.0 : ss; };
         const double avg_bias = st::math::compute_summary_stats(bias).mean;
-        const double slope = ols->beta(1);
-        const double intercept = ols->beta(0);
-        const double linearity = (tol && *tol > 0.0) ? std::abs(slope) * (*tol) : std::numeric_limits<double>::quiet_NaN();
-        const double pct_lin = (tol && *tol > 0.0) ? std::abs(slope) * 100.0 : std::numeric_limits<double>::quiet_NaN();
-        const double pct_bias = (tol && *tol > 0.0) ? std::abs(avg_bias) / (*tol) * 100.0 : std::numeric_limits<double>::quiet_NaN();
+        double sxx = 0.0, sxy = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            sxx += (paired.x[i] - sx.mean) * (paired.x[i] - sx.mean);
+            sxy += (paired.x[i] - sx.mean) * (bias[i] - avg_bias);
+        }
+        const double ss_model = clean(sxy * sxy / sxx);
+        const double slope = ss_model > 0.0 ? sxy / sxx : 0.0;
+        const double intercept = avg_bias - slope * sx.mean;
+        double sse = 0.0, ss_pure = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double e = (bias[i] - avg_bias) - slope * (paired.x[i] - sx.mean);
+            sse += e * e;
+        }
+        for (const auto& entry : by_ref) {
+            const double mean = st::math::compute_summary_stats(entry.second).mean;
+            for (double v : entry.second) ss_pure += (v - mean) * (v - mean);
+        }
+        sse = clean(sse);
+        ss_pure = clean(ss_pure);
+        const double df = static_cast<double>(n) - 2.0;
+        const double mse = sse / df;
+        const FTest model = f_test(ss_model, 1.0, mse, df);
+        const double df_pure = static_cast<double>(n - by_ref.size());
+        const double df_lack = static_cast<double>(by_ref.size()) - 2.0;
+
+        const double linearity = std::abs(slope) * process_variation;
+        const double pct_lin = std::abs(slope) * 100.0;
+        const double pct_bias = 100.0 * std::abs(avg_bias) / process_variation;
 
         ProcedureOutput out;
         out.procedure_id = "GAGELINEARITY";
@@ -1021,34 +1650,72 @@ public:
         out.scalars["slope"] = slope;
         out.scalars["intercept"] = intercept;
         out.scalars["avg_bias"] = avg_bias;
-        out.scalars["slope_pvalue"] = ols->p_value(1);
-        out.scalars["r_squared"] = ols->r_squared;
-        if (std::isfinite(linearity)) out.scalars["linearity"] = linearity;
-        if (std::isfinite(pct_lin)) out.scalars["pct_linearity"] = pct_lin;
-        out.alert_status = (ols->p_value(1) < 0.05) ? "warning" : "ok";
-        out.analysis_summary = "Bias = " + fmt_num(intercept) + " + " + fmt_num(slope) +
-                               "*Ref (R^2=" + fmt_num(ols->r_squared) +
-                               ", p_slope=" + fmt_num(ols->p_value(1)) + ").";
+        out.scalars["linearity"] = linearity;
+        out.scalars["pct_linearity"] = pct_lin;
+        out.scalars["pct_bias"] = pct_bias;
+        out.scalars["process_variation"] = process_variation;
+        const bool varies = ss_model + sse > 0.0;
+        const double r_squared = varies ? ss_model / (ss_model + sse) : 0.0;
+        if (varies) out.scalars["r_squared"] = r_squared;
+        if (model.p_value) out.scalars["slope_pvalue"] = *model.p_value;
+        out.alert_status = (model.p_value && *model.p_value < 0.05) ? "warning" : "ok";
+        const std::string p_text = model.p_value ? fmt_num(*model.p_value) : std::string("not computable");
+        out.analysis_summary = "Bias = " + fmt_num(intercept) + " + " + fmt_num(slope) + "*Ref (" +
+                               (varies ? "R^2=" + fmt_num(r_squared) + ", " : std::string()) + "p_slope=" + p_text +
+                               "); %Linearity=" + fmt_num(pct_lin) + ", %Bias=" + fmt_num(pct_bias) + ".";
 
         std::vector<std::pair<std::string, CellValue>> kv = {
             {"Observations (n)", static_cast<int64_t>(n)},
             {"Average Bias", avg_bias},
             {"Intercept", intercept},
-            {"Slope (Linearity Error)", slope},
-            {"Slope SE", ols->std_error(1)},
-            {"Slope t-stat", ols->t_stat(1)},
-            {"Slope p-value", ols->p_value(1)},
-            {"R-Squared", ols->r_squared}
+            {"Slope (Linearity Error)", slope}
         };
-        if (std::isfinite(linearity)) {
-            kv.push_back({"Linearity (|slope|*Tol)", linearity});
-            kv.push_back({"% Linearity", pct_lin});
-            kv.push_back({"% Bias", pct_bias});
+        if (mse > 0.0) {
+            kv.push_back({"Slope SE", std::sqrt(mse / sxx)});
+            kv.push_back({"Slope t-stat", slope / std::sqrt(mse / sxx)});
         }
+        kv.push_back({"Slope p-value", model.p_value ? CellValue{*model.p_value} : CellValue{p_text}});
+        if (varies) kv.push_back({"R-Squared", r_squared});
+        kv.push_back({given ? "Process Variation" : "Process Variation (range of references)", process_variation});
+        kv.push_back({"Linearity (|slope| * process variation)", linearity});
+        kv.push_back({"% Linearity", pct_lin});
+        kv.push_back({"% Bias", pct_bias});
         out.tables.push_back(make_kv_table("summary", "Linearity & Bias Summary", kv, out.analysis_summary));
 
-        std::vector<double> fit_y(n);
-        for (size_t i = 0; i < n; ++i) fit_y[i] = ols->fitted(static_cast<Eigen::Index>(i));
+        TableOutput lof;
+        lof.key = "lackfit";
+        lof.title = "Analysis of Variance with Lack-of-Fit";
+        lof.headers = {"Source", "SS", "DF", "MS", "F", "p-value"};
+        lof.rows.push_back({"Model", ss_model, static_cast<int64_t>(1), ss_model, model.f, model.p});
+        lof.rows.push_back({"Residual", sse, static_cast<int64_t>(df), mse, std::monostate{}, std::monostate{}});
+        if (df_pure > 0.0 && df_lack > 0.0) {
+            const double ss_lack = clean(std::max(0.0, sse - ss_pure));
+            const FTest lack = f_test(ss_lack / df_lack, df_lack, ss_pure / df_pure, df_pure);
+            lof.rows.push_back({"Lack-of-Fit", ss_lack, static_cast<int64_t>(df_lack), lack.ms, lack.f, lack.p});
+            lof.rows.push_back({"Pure Error", ss_pure, static_cast<int64_t>(df_pure), ss_pure / df_pure, std::monostate{}, std::monostate{}});
+            if (lack.p_value) out.scalars["lack_of_fit_pvalue"] = *lack.p_value;
+        } else {
+            lof.footnotes.push_back("The lack-of-fit test needs repeated measurements and at least 3 reference values.");
+        }
+        lof.rows.push_back({"Total (Corr.)", ss_model + sse, static_cast<int64_t>(n - 1), std::monostate{}, std::monostate{}, std::monostate{}});
+        out.tables.push_back(std::move(lof));
+
+        // Fitted line with its confidence band, and the average bias at each reference value.
+        std::vector<double> gx, fit, lo, hi, rx, rmean;
+        const double t = st::math::t_quantile(0.5 + 0.5 * conf, df);
+        for (int i = 0; i <= 50; ++i) {
+            const double x = sx.minimum + sx.range * i / 50.0;
+            const double half = t * std::sqrt(mse * (1.0 / static_cast<double>(n) + (x - sx.mean) * (x - sx.mean) / sxx));
+            gx.push_back(x);
+            fit.push_back(intercept + slope * x);
+            lo.push_back(fit.back() - half);
+            hi.push_back(fit.back() + half);
+        }
+        for (const auto& entry : by_ref) {
+            rx.push_back(entry.first);
+            rmean.push_back(st::math::compute_summary_stats(entry.second).mean);
+        }
+        const std::string band = fmt_num(100.0 * conf, 4) + "% confidence limit";
         PlotSpec plot;
         plot.key = "plot";
         plot.title = "Gage Linearity Plot (Bias vs Reference)";
@@ -1056,9 +1723,38 @@ public:
         plot.x_label = "Reference";
         plot.y_label = "Bias (Measured - Reference)";
         plot.series.push_back({"Observed Bias", PlotKind::Scatter, paired.x, bias, {}, {}, {}, {}, {}, {}, {}, "#2563EB", "solid", 1.0, 6.0, true, false});
-        plot.series.push_back({"Regression Fit", PlotKind::Line, paired.x, fit_y, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "solid", 2.0, 0.0, false, true});
+        plot.series.push_back({"Average Bias", PlotKind::Scatter, rx, rmean, {}, {}, {}, {}, {}, {}, {}, "#16A34A", "solid", 1.0, 8.0, true, false});
+        plot.series.push_back({"Regression Fit", PlotKind::Line, gx, fit, {}, {}, {}, {}, {}, {}, {}, "#1D4ED8", "solid", 2.0, 0.0, false, true});
+        plot.series.push_back({"Lower " + band, PlotKind::Line, gx, lo, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "dash", 1.0, 0.0, false, true});
+        plot.series.push_back({"Upper " + band, PlotKind::Line, gx, hi, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "dash", 1.0, 0.0, false, true});
         plot.ref_lines.push_back({true, 0.0, "Zero Bias", "#16A34A", "dash"});
         out.plots.push_back(std::move(plot));
+
+        // Accuracy = reference - measured, with prediction limits for single measurements.
+        std::vector<double> accuracy, acc_mean, acc_fit, acc_lo, acc_hi;
+        for (double v : bias) accuracy.push_back(-v);
+        for (double v : rmean) acc_mean.push_back(-v);
+        for (size_t i = 0; i < gx.size(); ++i) {
+            const double half = t * std::sqrt(mse * (1.0 + 1.0 / static_cast<double>(n) + (gx[i] - sx.mean) * (gx[i] - sx.mean) / sxx));
+            acc_fit.push_back(-fit[i]);
+            acc_lo.push_back(-fit[i] - half);
+            acc_hi.push_back(-fit[i] + half);
+        }
+        const std::string pred = fmt_num(100.0 * conf, 4) + "% prediction limit";
+        PlotSpec acc;
+        acc.key = "accuracy_plot";
+        acc.title = "Accuracy Plot";
+        acc.subtitle = "Y = " + fmt_num(-intercept, 6) + " + " + fmt_num(-slope, 6) + "*X";
+        acc.kind = PlotKind::Scatter;
+        acc.x_label = "Reference";
+        acc.y_label = "Accuracy (Reference - Measured)";
+        acc.series.push_back({"Accuracy", PlotKind::Scatter, paired.x, accuracy, {}, {}, {}, {}, {}, {}, {}, "#2563EB", "solid", 1.0, 6.0, true, false});
+        acc.series.push_back({"Average Accuracy", PlotKind::Scatter, rx, acc_mean, {}, {}, {}, {}, {}, {}, {}, "#16A34A", "solid", 1.0, 8.0, true, false});
+        acc.series.push_back({"Regression Fit", PlotKind::Line, gx, acc_fit, {}, {}, {}, {}, {}, {}, {}, "#1D4ED8", "solid", 2.0, 0.0, false, true});
+        acc.series.push_back({"Lower " + pred, PlotKind::Line, gx, acc_lo, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "dash", 1.0, 0.0, false, true});
+        acc.series.push_back({"Upper " + pred, PlotKind::Line, gx, acc_hi, {}, {}, {}, {}, {}, {}, {}, "#DC2626", "dash", 1.0, 0.0, false, true});
+        acc.ref_lines.push_back({true, 0.0, "Zero", "#16A34A", "dash"});
+        out.plots.push_back(std::move(acc));
         return out;
     }
 };

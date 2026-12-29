@@ -1,8 +1,11 @@
 st_add_library(proc_relate
     SOURCES
         src/relate_register.cpp
+        src/relate_fit.cpp
         src/relate_regression.cpp
+        src/relate_nonlinear.cpp
         src/relate_glm.cpp
+        src/relate_counts.cpp
         src/relate_multivar.cpp
         src/relate_ml_text.cpp
     HEADERS

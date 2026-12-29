@@ -1,6 +1,8 @@
 st_add_catch2_test(proc_forecast_life_tests
     SOURCES
         test_forecast_life.cpp
+        test_forecast_life_reference.cpp
+        test_forecast_life_models.cpp
     DEPS
         proc_forecast_life
     LABELS
