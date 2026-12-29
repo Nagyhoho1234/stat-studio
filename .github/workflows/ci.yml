@@ -100,7 +100,7 @@ jobs:
             os: ubuntu-24.04
             qt_arch: linux_gcc_64
             conda: >-
-              gxx_linux-64=16 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
+              tinyxml2=11 gxx_linux-64=16 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
               xcb-util-keysyms xcb-util-renderutil xcb-util-wm
             # With -O3, GCC reports uninitialized variables inside Boost.Math that are none.
             configure: -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
@@ -112,6 +112,7 @@ jobs:
             conda: ''
             configure: >-
               -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
+              -Dtinyxml2_DIR=$PWD/build/tinyxml2/lib/cmake/tinyxml2
     defaults:
       run:
         shell: bash -el {0}
@@ -137,7 +138,7 @@ jobs:
           condarc: |
             channels: [conda-forge]
           create-args: >-
-            cmake ninja libboost-devel=1.93 eigen=5.0 fast_float catch2=3 nlohmann_json tinyxml2=11
+            cmake ninja libboost-devel=1.93 eigen=5.0 fast_float catch2=3 nlohmann_json
             python=3.12 numpy scipy pandas statsmodels scikit-learn matplotlib-base r-base=4.6 r-ggplot2 r-jsonlite
             ${{ matrix.conda }}
       - uses: hendrikmuhs/ccache-action@v1.2
@@ -147,6 +148,16 @@ jobs:
       - name: Select Xcode
         if: runner.os == 'macOS'
         run: sudo xcode-select -s "${{ matrix.xcode }}"
+      - name: Build tinyxml2 as a static library for macOS 13.3
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p build/tx
+          curl -sSfL --retry 3 -o build/tx.tar.gz https://github.com/leethomason/tinyxml2/archive/refs/tags/11.0.0.tar.gz
+          echo "5556deb5081fb246ee92afae73efd943c889cef0cafea92b0b82422d6a18f289  build/tx.tar.gz" | shasum -a 256 -c
+          tar -xzf build/tx.tar.gz -C build/tx --strip-components 1
+          cmake -S build/tx -B build/tx/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -Dtinyxml2_BUILD_TESTING=OFF \
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 "-DCMAKE_INSTALL_PREFIX=$PWD/build/tinyxml2"
+          cmake --build build/tx/b --target install
       - name: Configure
         run: >-
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
