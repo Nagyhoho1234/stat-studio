@@ -102,6 +102,8 @@ jobs:
             conda: >-
               gxx_linux-64=16 libgl-devel libegl-devel libopengl-devel xcb-util xcb-util-cursor xcb-util-image
               xcb-util-keysyms xcb-util-renderutil xcb-util-wm
+            # With -O3, GCC reports uninitialized variables inside Boost.Math that are none.
+            configure: -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
           - name: macOS (Apple Clang)
             id: macos
             os: macos-26
