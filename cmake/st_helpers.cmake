@@ -21,6 +21,10 @@ endif()
 # ---- flag targets -----------------------------------------------------------
 add_library(st_common_flags INTERFACE)
 target_compile_features(st_common_flags INTERFACE cxx_std_23)
+# std::thread needs libpthread before glibc 2.34.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(st_common_flags INTERFACE Threads::Threads)
 if(MSVC)
     target_compile_options(st_common_flags INTERFACE
         /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor /EHsc /bigobj
